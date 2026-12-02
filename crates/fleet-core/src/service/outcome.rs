@@ -58,7 +58,13 @@ const PR_FIELDS: &str =
      headRefOid,reviewDecision,mergeStateStatus,isDraft,mergedAt,additions,deletions";
 /// The fields an older `gh` without `closingIssuesReferences` (or `--jq`)
 /// still answers: the probe falls back to them.
-const PR_FIELDS_BASIC: &str = "url,statusCheckRollup";
+/// An older `gh` answers everything else too; only
+/// `closingIssuesReferences` (and the diffstat) are new. Asking for the
+/// url and checks alone threw the evidence away: no `state`, no head, so a
+/// host with a distribution `gh` never saw a PR merge and the shepherd had
+/// no reading (w17-6).
+const PR_FIELDS_BASIC: &str = "url,statusCheckRollup,headRefName,title,state,\
+     headRefOid,reviewDecision,mergeStateStatus,isDraft,mergedAt";
 
 /// One session's probe result. `pr_url == None` means "no open PR for this
 /// branch" (gh exited non-zero) — the caller clears a stale link.
@@ -364,7 +370,7 @@ pub fn pr_info_from_json(json: &str) -> PrInfo {
     // Only a `gh` that answered the detection fields gives signals; the
     // basic fallback's answer leaves the stored ones alone.
     let signals = v
-        .get("headRefName")
+        .get("closingIssuesReferences")
         .is_some()
         .then(|| crate::service::work::detect::PrSignals::from_gh_json(&v));
     let evidence = v
@@ -853,10 +859,25 @@ mod tests {
         ] {
             assert!(PR_FIELDS.contains(f), "{f} is asked for");
             assert!(
-                !PR_FIELDS_BASIC.contains(f),
-                "the old-gh fallback stays basic"
+                PR_FIELDS_BASIC.contains(f),
+                "the old-gh fallback keeps the evidence fields (w17-6)"
             );
         }
+        for f in ["closingIssuesReferences", "body", "additions", "deletions"] {
+            assert!(!PR_FIELDS_BASIC.contains(f), "{f} is what an old gh lacks");
+        }
+        assert!(!PR_FIELDS_BASIC.contains(char::is_whitespace));
+        // A basic answer still yields the state and the head, and leaves
+        // the stored detection signals alone.
+        let basic = pr_info_from_json(
+            r#"{"url":"https://github.com/o/r/pull/1","statusCheckRollup":[],
+                "headRefName":"b","state":"MERGED","headRefOid":"abc"}"#,
+        );
+        assert!(basic.signals.is_none());
+        assert_eq!(
+            basic.evidence.as_ref().and_then(|e| e.state.as_deref()),
+            Some("MERGED")
+        );
         assert!(script.contains("git rev-parse HEAD"));
         assert!(script.contains("git rev-list --count '@{u}..HEAD'"));
         assert!(script.contains("git diff --quiet HEAD --"));

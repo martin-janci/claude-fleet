@@ -313,7 +313,19 @@ fn substitute_toml(
     Some((text_out, changed, toml_keys_hold_placeholders(&doc)))
 }
 
-/// Substitute `${NAME}` in every UTF-8 file body and every string leaf of
+/// True for a file under a skill's directory other than its `SKILL.md`:
+/// `…/skills/<name>/scripts/x.sh`, `…/skills/<name>/notes.md`.
+fn is_skill_resource(path: &str) -> bool {
+    let mut parts = path.split('/').skip_while(|p| *p != "skills").skip(2);
+    match (parts.next(), parts.next()) {
+        (None, _) => false,
+        (Some(file), None) => file != "SKILL.md",
+        (Some(_), Some(_)) => true,
+    }
+}
+
+/// Substitute `${NAME}` in every UTF-8 file body (a skill's resource files
+/// excepted, see [`is_skill_resource`]) and every string leaf of
 /// every merge value in `plan`. A file whose path ends in `.toml` is
 /// substituted as TOML (`substitute_toml`): only string values, re-serialized
 /// — and if it does not parse, as raw text with a plan warning. Non-UTF-8
@@ -335,6 +347,12 @@ pub fn substitute(plan: &RenderPlan, values: &BTreeMap<String, String>) -> Subst
         .files
         .iter()
         .map(|f| match std::str::from_utf8(&f.bytes) {
+            // A skill's resource file (a script, a template) is the asset's
+            // own content, not a place a catalog secret belongs: its
+            // `${HOME}` or `${CLAUDE_PLUGIN_ROOT}` is shell text, and a
+            // `${GITHUB_TOKEN}` in it must reach the host as written, never
+            // with the fleet's token baked in (review w13-1).
+            Ok(_) if is_skill_resource(&f.path) => f.clone(),
             Ok(text) => {
                 let as_toml = if f.path.ends_with(".toml") && text.contains("${") {
                     let parsed = substitute_toml(text, values, &mut missing);
@@ -504,6 +522,36 @@ mod tests {
         assert!(out.secret_merge_files.contains("~/.claude/settings.json"));
 
         assert_eq!(out.missing, vec!["MISSING_NAME".to_string()]);
+    }
+
+    /// w13-1: a skill's resource is not substituted and its `${NAME}`s are
+    /// not missing secrets; the skill's own body still is.
+    #[test]
+    fn substitute_leaves_a_skills_resource_files_as_written() {
+        let mut plan = RenderPlan::default();
+        let script = b"curl -H \"Authorization: Bearer ${TOKEN}\" \"${HOME}/.cache\"".to_vec();
+        plan.files.push(FileWrite {
+            path: "~/.claude/skills/s/scripts/pr.sh".into(),
+            bytes: script.clone(),
+        });
+        plan.files.push(FileWrite {
+            path: "~/.claude/skills/s/notes.md".into(),
+            bytes: b"see ${PWD}".to_vec(),
+        });
+        plan.files.push(FileWrite {
+            path: "~/.claude/skills/s/SKILL.md".into(),
+            bytes: b"use ${TOKEN}".to_vec(),
+        });
+        let out = substitute(&plan, &values(&[("TOKEN", "sekret")]));
+        let files = &out.plan.inner().files;
+        assert_eq!(files[0].bytes, script, "the token is not baked in");
+        assert_eq!(files[1].bytes, b"see ${PWD}".to_vec());
+        assert_eq!(files[2].bytes, b"use sekret".to_vec());
+        assert!(out.missing.is_empty(), "{:?}", out.missing);
+        assert_eq!(
+            out.secret_files.iter().collect::<Vec<_>>(),
+            vec!["~/.claude/skills/s/SKILL.md"]
+        );
     }
 
     #[test]

@@ -109,6 +109,7 @@ pub fn plan_merges(
         if head.is_empty()
             || tried.contains(&(c.session_id, head.clone()))
             || stored_refusal(c).is_some()
+            || super::stale_reading(c, now)
             || validate_pr_url(&url).is_err()
         {
             continue;

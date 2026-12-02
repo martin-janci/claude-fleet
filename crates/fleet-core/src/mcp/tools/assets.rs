@@ -39,8 +39,10 @@ impl FleetTools {
         hosts.")]
     pub(super) async fn scan_assets(
         &self,
+        Extension(caller): Extension<Caller>,
         Parameters(p): Parameters<ScanAssetsParams>,
     ) -> Result<CallToolResult, McpError> {
+        require_fleet_wide(&caller, &self.store, "scan_assets")?;
         audit(
             "scan_assets",
             &format!("host_alias={}", p.host_alias.as_deref().unwrap_or("*")),
@@ -119,8 +121,10 @@ impl FleetTools {
         catalog) unless allow_unlayered is set. Nothing is written.")]
     pub(super) async fn plan_sync(
         &self,
+        Extension(caller): Extension<Caller>,
         Parameters(p): Parameters<PlanSyncParams>,
     ) -> Result<CallToolResult, McpError> {
+        require_fleet_wide(&caller, &self.store, "plan_sync")?;
         audit(
             "plan_sync",
             &format!(
@@ -515,7 +519,11 @@ impl FleetTools {
     #[tool(description = "The catalog's layer definitions (layers/*.yaml) \
         and each host's role + active contexts. Read-only. Needs a loaded \
         catalog: catalog_admin {action: load} (configure first).")]
-    pub(super) async fn list_layers(&self) -> Result<CallToolResult, McpError> {
+    pub(super) async fn list_layers(
+        &self,
+        Extension(caller): Extension<Caller>,
+    ) -> Result<CallToolResult, McpError> {
+        require_every_catalog_reader(&caller, "list_layers")?;
         audit("list_layers", "");
         catalog::ensure_fresh_blocking(&self.store)
             .await
@@ -532,8 +540,10 @@ impl FleetTools {
         {action: load} (configure first).")]
     pub(super) async fn resolve_preview(
         &self,
+        Extension(caller): Extension<Caller>,
         Parameters(p): Parameters<ResolvePreviewParams>,
     ) -> Result<CallToolResult, McpError> {
+        require_every_catalog_reader(&caller, "resolve_preview")?;
         audit("resolve_preview", &format!("host_alias={}", p.host_alias));
         catalog::ensure_fresh_blocking(&self.store)
             .await
@@ -550,7 +560,11 @@ impl FleetTools {
         assets by the exact set of hosts they are on: the largest group \
         becomes 'core'; single-host assets come back separately for triage. \
         Read-only.")]
-    pub(super) async fn propose_layers(&self) -> Result<CallToolResult, McpError> {
+    pub(super) async fn propose_layers(
+        &self,
+        Extension(caller): Extension<Caller>,
+    ) -> Result<CallToolResult, McpError> {
+        require_fleet_wide(&caller, &self.store, "propose_layers")?;
         audit("propose_layers", "");
         catalog::ensure_fresh_blocking(&self.store)
             .await
@@ -851,6 +865,48 @@ pub(crate) fn listing_scope(caller: &Caller) -> catalog::ListingScope {
 
 /// Who may see every catalog — its name, paths, remotes, grantees and
 /// assets, across orgs: the master, or a person's own unbound full device.
+/// The gate of the stand-alone fleet-wide asset tools (`plan_sync`,
+/// `scan_assets`, `propose_layers`): what their `catalog_admin` twins ask,
+/// the personal catalog's grant (review w13-5). They scan every host over
+/// SSH and answer every org's hosts, assets and secret names, so a per-host
+/// token, an org-bound client or a teammate's ungranted device is refused.
+fn require_fleet_wide(
+    caller: &Caller,
+    store: &std::sync::Mutex<Store>,
+    tool: &str,
+) -> Result<(), McpError> {
+    if may_admin_catalog(caller, store, catalog::catalogs::PERSONAL)? {
+        return Ok(());
+    }
+    Err(mcp_err(
+        "E_FORBIDDEN",
+        format!(
+            "{tool} needs the master token or a paired client granted the asset catalog \
+             ({} refused); on the hub: fleet-hub client grant <name> assets",
+            caller.label()
+        ),
+        None,
+    ))
+}
+
+/// The gate of `list_layers` and `resolve_preview`: they name every host's
+/// role and every catalog's assets, so they are for the audience of
+/// `list_catalogs` ([`may_list_every_catalog`]) only (review w13-5).
+fn require_every_catalog_reader(caller: &Caller, tool: &str) -> Result<(), McpError> {
+    if may_list_every_catalog(caller) {
+        return Ok(());
+    }
+    Err(mcp_err(
+        "E_FORBIDDEN",
+        format!(
+            "{tool} needs the master token or a full paired client bound to no org \
+             ({} refused)",
+            caller.label()
+        ),
+        None,
+    ))
+}
+
 /// The one rule behind both `list_catalogs` (`Touches::Nothing` in
 /// `catalog_admin`) and [`listing_scope`], so the two audiences cannot
 /// drift apart (final review, minor 3).
