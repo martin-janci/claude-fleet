@@ -2853,6 +2853,17 @@ pub async fn restart_session(
         // it, before the pane starts. A row with nothing to repair has no
         // directory fleet knows, and is relaunched where it ran.
         let runs_claude = agent == crate::store::AGENT_CLAUDE && kind != "shell";
+        // The repository was moved on the host and the pane followed it:
+        // the conversation goes along before `claude --resume` looks for it
+        // there. A failure refuses the relaunch; the pane keeps running.
+        if let (Some(rep), Some(id)) = (
+            repaired
+                .as_ref()
+                .filter(|r| runs_claude && r.moved_from.is_some()),
+            claude_id.as_deref(),
+        ) {
+            super::lost_found::carry_transcript(ssh, &args.host_alias, &rep.cwd, id).await?;
+        }
         if let Some(rep) = repaired.as_ref().filter(|_| runs_claude) {
             crate::service::folder_trust::carry_for_launch(
                 ssh.as_ref(),
@@ -3388,7 +3399,19 @@ pub async fn recreate_session(
     // whose directory is gone). Orphans (no project) keep the plain
     // resolution.
     let cwd = match recreate_workspace(sess.id, &sess.host_alias, store, ssh).await {
-        Ok(cwd) => cwd,
+        Ok(rep) => {
+            // A repository moved on the host, followed while the pane was
+            // still alive: its conversation goes along (see `restart_session`).
+            if let (true, Some(id)) = (
+                rep.moved_from.is_some()
+                    && sess.agent == crate::store::AGENT_CLAUDE
+                    && sess.kind != "shell",
+                sess.claude_session_id.as_deref(),
+            ) {
+                super::lost_found::carry_transcript(ssh, &sess.host_alias, &rep.cwd, id).await?;
+            }
+            rep.cwd
+        }
         Err(e) if e.code == codes::E_NOREPO => {
             resolve_cwd_source(cwd_src, &sess.host_alias, ssh).await?
         }
@@ -3470,7 +3493,7 @@ async fn recreate_workspace(
     host_alias: &str,
     store: &Mutex<Store>,
     ssh: &Arc<SshClient>,
-) -> Result<String, IpcError> {
+) -> Result<crate::service::repair::RepairReport, IpcError> {
     use crate::service::repair::{ensure_session_workspace, repair_session, Entry};
     let first = match ensure_session_workspace(session_id, Entry::Recreate, store, ssh).await {
         Err(e) if e.code == codes::E_REPO_MISSING && host_alias != "local" => {
@@ -3480,10 +3503,10 @@ async fn recreate_workspace(
         other => other,
     };
     match first {
-        Ok(rep) => Ok(rep.cwd),
+        Ok(rep) => Ok(rep),
         Err(e) if e.code == codes::E_REPAIR_REQUIRED => {
             tracing::info!(session_id, why = %e.message, "[recreate] running the explicit workspace repair");
-            Ok(repair_session(session_id, true, store, ssh).await?.cwd)
+            repair_session(session_id, true, store, ssh).await
         }
         Err(e) => Err(e),
     }

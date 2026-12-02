@@ -545,6 +545,40 @@ impl Store {
             .optional()?)
     }
 
+    /// The event of `session_id` WRITTEN last among `kinds`, whatever its
+    /// `at` says. For a reader that asks "what happened after what" — a
+    /// request and the event that settles it — where the wall clock is no
+    /// witness: it may step back between the two writes (NTP, a VM's time
+    /// sync), and [`Self::newest_session_event_of`] then still names the
+    /// request. Retention keeps the `MAX(id)` row of each kind
+    /// (`store/work_retention.rs`).
+    pub fn last_written_session_event_of(
+        &self,
+        session_id: i64,
+        kinds: &[&str],
+    ) -> Result<Option<SessionEvent>, crate::ipc_error::IpcError> {
+        let list = serde_json::to_string(kinds).unwrap_or_else(|_| "[]".into());
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, session_id, at, kind, detail, claude_session_id FROM session_events \
+                 WHERE session_id = ?1 AND kind IN (SELECT value FROM json_each(?2)) \
+                 ORDER BY id DESC LIMIT 1",
+                rusqlite::params![session_id, list],
+                |row| {
+                    Ok(SessionEvent {
+                        id: row.get(0)?,
+                        session_id: row.get(1)?,
+                        at: row.get(2)?,
+                        kind: row.get(3)?,
+                        detail: row.get(4)?,
+                        claude_session_id: row.get(5)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
     /// Return the newest-first event timeline for a session, capped at `limit`.
     /// Ordering is `at DESC, id DESC` so events inserted within the same second
     /// still come back in insertion order (newest first).

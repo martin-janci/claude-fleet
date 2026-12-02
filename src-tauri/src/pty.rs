@@ -1513,6 +1513,21 @@ mod tests {
         assert!(opts.contains("ServerAliveInterval=15"), "{opts}");
     }
 
+    /// The pane is a terminal with a person at it, so ssh asks about a host
+    /// key this machine has not recorded instead of failing: with
+    /// `BatchMode=yes` the pane showed only "Host key verification failed."
+    /// for a host the desktop itself had never dialled.
+    #[test]
+    fn a_remote_attach_lets_ssh_ask_about_an_unknown_host_key() {
+        for mux in [true, false] {
+            let ssh = SshClient::new_with_mux(mux);
+            let argv = attach_argv_with(None, "ssh", "h", "s", &attach_mux_opts(&ssh, "h"));
+            let line = argv.join(" ");
+            assert!(!line.contains("BatchMode"), "{line}");
+            assert!(!line.contains("StrictHostKeyChecking"), "{line}");
+        }
+    }
+
     // ---- environment ----
 
     fn env_from(pairs: &[(&str, &str)]) -> HashMap<String, String> {

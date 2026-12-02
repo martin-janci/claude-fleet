@@ -246,6 +246,13 @@ pub struct Probe {
     pub tmux_cwd: Option<String>,
     /// Only meaningful with `tmux_cwd`: that directory exists on the host.
     pub tmux_cwd_exists: bool,
+    /// Reported only when the expected root holds no checkout and the pane
+    /// is alive: the main checkout of the repository the pane sits in, the
+    /// pane's own checkout (the same path in the main checkout) and that
+    /// repository's `origin`. See [`follow_pane_checkout`].
+    pub pane_root: Option<String>,
+    pub pane_top: Option<String>,
+    pub pane_origin: Option<String>,
     /// `test -e || test -L` on the worktree path. `None` when the probe did
     /// not report it (truncated or older output): never read as "absent".
     pub wt_entry_exists: Option<bool>,
@@ -320,7 +327,7 @@ canon() {{
   if [ "$_c" = "/" ] && [ -n "$_r" ]; then _c=""; fi
   printf '%s%s\n' "$_c" "$_r"
 }}
-# A convention-derived worktree path is only a guess: hosts use either
+{pane_fn}# A convention-derived worktree path is only a guess: hosts use either
 # layout. Take the first of `.worktrees/<name>`, `.claude/worktrees/<name>`
 # that exists or that git has registered (in either path form).
 if [ "$guess" = 1 ] && [ -n "$name" ]; then
@@ -366,9 +373,13 @@ if ! command -v tmux >/dev/null 2>&1; then
 elif tmux has-session -t "=$sess" >/dev/null 2>&1; then
   echo tmux_alive=1
   echo tmux_dead=0
-  cwd="$(tmux -u display-message -p -t "=$sess" '#{{pane_current_path}}' 2>/dev/null)"
+  # A PANE target: `=name:` (`tmux::exact_pane`). The session form `=name`
+  # finds no pane on tmux 3.4 and prints an empty line.
+  cwd="$(tmux -u display-message -p -t "=$sess:" '#{{pane_current_path}}' 2>/dev/null)"
   echo "tmux_cwd=$cwd"
   if [ -n "$cwd" ]; then echo "tmux_cwd_exists=$(yn test -d "$cwd")"; fi
+  # No checkout at the expected root: say which one the live pane sits in.
+  if [ -n "$cwd" ] && [ ! -e "$root/.git" ]; then pane_checkout "$cwd"; fi
 else
   echo tmux_alive=0
   err="$(tmux list-sessions 2>&1 >/dev/null)"; rc=$?
@@ -386,8 +397,37 @@ done
 exit 0
 "#,
         marker = WORKTREES_MARKER,
+        pane_fn = PANE_CHECKOUT_SH,
     )
 }
+
+/// Shell function `pane_checkout <dir>`: prints `pane_top` (the checkout
+/// `<dir>` is in), `pane_root` (that repository's main checkout) and
+/// `pane_origin` (its `origin`); the first two empty when `<dir>` is in no
+/// repository. git answers all of it in a healthy checkout. In a linked
+/// worktree whose repository was MOVED it answers nothing (the worktree's
+/// `.git` link still names the old location), so the checkout is then the
+/// nearest ancestor holding a `.git` entry, and the main checkout is read
+/// off the two layouts fleet creates (`<main>/.worktrees/…`,
+/// `<main>/.claude/worktrees/…`) and kept only when it is a repository.
+/// Read-only.
+const PANE_CHECKOUT_SH: &str = r#"pane_checkout() {
+  _top="$(git -C "$1" rev-parse --show-toplevel 2>/dev/null)"
+  _main="$(git -C "$1" worktree list --porcelain 2>/dev/null | sed -n '1s/^worktree //p')"
+  if [ -z "$_top" ] || [ -z "$_main" ]; then
+    _top="$1"; _main=""
+    while [ "$_top" != "/" ] && [ "$_top" != "." ] && [ ! -e "$_top/.git" ]; do _top="$(dirname -- "$_top")"; done
+    case "$_top" in
+      */.claude/worktrees/*) _main="${_top%%/.claude/worktrees/*}" ;;
+      */.worktrees/*) _main="${_top%%/.worktrees/*}" ;;
+    esac
+    if [ -z "$_main" ] || [ ! -d "$_main/.git" ]; then _top=""; _main=""; fi
+  fi
+  echo "pane_top=$_top"
+  echo "pane_root=$_main"
+  if [ -n "$_main" ]; then echo "pane_origin=$(git -C "$_main" remote get-url origin 2>/dev/null)"; fi
+}
+"#;
 
 /// Parse the probe script's stdout.
 pub fn parse_probe(stdout: &str) -> Probe {
@@ -435,6 +475,12 @@ pub fn parse_probe(stdout: &str) -> Probe {
                 p.tmux_cwd = (!v.is_empty()).then(|| v.to_string());
             }
             "tmux_cwd_exists" => p.tmux_cwd_exists = flag(v),
+            "pane_root" => p.pane_root = (!v.is_empty()).then(|| v.to_string()),
+            "pane_top" => p.pane_top = (!v.is_empty()).then(|| v.to_string()),
+            "pane_origin" => {
+                let v = v.trim();
+                p.pane_origin = (!v.is_empty()).then(|| v.to_string());
+            }
             "root_canon" => p.root_canon = (!v.is_empty()).then(|| v.to_string()),
             "wt_canon" => p.wt_canon = (!v.is_empty()).then(|| v.to_string()),
             "wt_path" => p.wt_path = (!v.is_empty()).then(|| v.to_string()),
@@ -645,6 +691,12 @@ pub struct AutoContext {
     /// The parent `(dev, inode)` recorded while this worktree was healthy
     /// (keyed by host + canonical path). `None`: never recorded.
     pub recorded_parent_fp: Option<(u64, u64)>,
+    /// The spec was moved onto the checkout the live pane sits in
+    /// ([`follow_pane_checkout`]): the repository was moved on the host, so
+    /// a worktree's stale `.git` link is the expected leftover of that move
+    /// and `git worktree repair` (which rewrites the two link files and
+    /// nothing else) runs automatically.
+    pub checkout_moved: bool,
 }
 
 /// When an AUTOMATIC run may drop this worktree's own stale registration
@@ -797,6 +849,71 @@ fn vanished_guard(p: &Probe, r: &RegisteredWorktree, ctx: AutoContext) -> Vanish
     }
 }
 
+/// The spec moved onto the checkout the session's live pane sits in, when
+/// the expected root holds none. Pure.
+///
+/// A remote host's root is derived from the `projects.*` settings, which
+/// say where fleet CLONES, not where a checkout is today: after
+/// `~/projects/<repo>` was moved under `~/projects/github.com/<owner>/` with
+/// its session running, every restart and login switch refused
+/// `E_REPO_MISSING` and the only advice was to re-clone (apollo,
+/// 2026-12-02). The pane is followed only when its repository is this
+/// project's: `origin` must be the GitHub repository `identity` names
+/// ([`fetch_repo_identity`]), so a pane that wandered into another
+/// repository, or a project without an identity, changes nothing. `local`
+/// never applies: its root is the scanned checkout itself.
+///
+/// [`fetch_repo_identity`]: crate::service::sessions::fetch_repo_identity
+fn follow_pane_checkout(
+    spec: &WorkspaceSpec,
+    p: &Probe,
+    identity: Option<&str>,
+) -> Option<WorkspaceSpec> {
+    use crate::repo_url::parse_repo_url;
+    if spec.host_alias == "local" || p.root_git || !p.tmux_alive {
+        return None;
+    }
+    let (root, top) = (p.pane_root.as_deref()?, p.pane_top.as_deref()?);
+    if norm(root) == norm(&spec.project_root)
+        || crate::validate::remote_worktree_path("pane checkout", root).is_err()
+        || crate::validate::remote_worktree_path("pane checkout", top).is_err()
+    {
+        return None;
+    }
+    // A bare `owner/repo` parses too, but as a git remote that is a local
+    // relative path, not GitHub.
+    let origin = p.pane_origin.as_deref()?;
+    let (want, got) = (parse_repo_url(identity?)?, parse_repo_url(origin)?);
+    if !origin.contains("github.com")
+        || !want.0.eq_ignore_ascii_case(&got.0)
+        || !want.1.eq_ignore_ascii_case(&got.1)
+    {
+        return None;
+    }
+    let worktree = spec.worktree.as_ref().map(|w| {
+        if norm(top) == norm(root) {
+            // The pane is in the main checkout: the worktree is still only
+            // known by name, now under the real root.
+            WorktreeSpec {
+                path: format!("{root}/.claude/worktrees/{}", w.name),
+                path_is_guess: true,
+                ..w.clone()
+            }
+        } else {
+            WorktreeSpec {
+                path: top.to_string(),
+                path_is_guess: false,
+                ..w.clone()
+            }
+        }
+    });
+    Some(WorkspaceSpec {
+        project_root: root.to_string(),
+        worktree,
+        ..spec.clone()
+    })
+}
+
 /// Decide the fix. Pure: every branch of this function is covered by a unit
 /// test with a hand-built [`Probe`]. Refusals (`Err`) apply in every policy;
 /// explicit-only steps are deferred under [`Policy::Auto`]. Without an
@@ -816,12 +933,28 @@ pub fn plan_with(
     ctx: AutoContext,
 ) -> Result<Plan, IpcError> {
     if !p.root_exists || !p.root_git || !p.root_gitdir_ok {
+        // The live pane sits in a repository [`follow_pane_checkout`] did
+        // not take (another origin, or none it could compare): say where,
+        // so a moved checkout is not answered with "re-clone it" alone.
+        let moved = p
+            .pane_root
+            .as_deref()
+            .filter(|at| p.tmux_alive && norm(at) != norm(&spec.project_root))
+            .map(|at| {
+                format!(
+                    ". This session's pane is running in a checkout at {at}: if the \
+                     repository was moved there, move it back to {} (Recreate clones a \
+                     fresh copy instead and leaves that one where it is)",
+                    spec.project_root
+                )
+            })
+            .unwrap_or_default();
         return Err(refuse(
             codes::E_REPO_MISSING,
             format!(
                 "project repository is missing or not a git checkout at {} on {} — \
                  it is never recreated by mkdir; restore or re-clone it (on a remote host, \
-                 a new session or Recreate clones it automatically)",
+                 a new session or Recreate clones it automatically){moved}",
                 spec.project_root, spec.host_alias
             ),
         ));
@@ -971,16 +1104,18 @@ pub fn plan_with(
                     Some(_) if p.wt_exists && !p.wt_empty && p.wt_git => {
                         // (c) registered and present but the `.git` link is
                         // stale (moved repo / rewritten admin dir).
-                        warnings.push(format!(
-                            "{} is registered but its git link is stale; only an explicit \
-                             repair runs git worktree repair",
-                            w.path
-                        ));
+                        if !ctx.checkout_moved {
+                            warnings.push(format!(
+                                "{} is registered but its git link is stale; only an explicit \
+                                 repair runs git worktree repair",
+                                w.path
+                            ));
+                        }
                         git.push((
                             Step::RepairLinks {
                                 path: w.path.clone(),
                             },
-                            false,
+                            ctx.checkout_moved,
                         ));
                         w.path.clone()
                     }
@@ -1077,16 +1212,18 @@ pub fn plan_with(
                     None if p.wt_git => {
                         // (c) a checkout with a `.git` file that git no
                         // longer lists: explicit re-link; verify decides.
-                        warnings.push(format!(
-                            "{} has a .git link git no longer lists; Repair workspace \
-                             re-links it",
-                            w.path
-                        ));
+                        if !ctx.checkout_moved {
+                            warnings.push(format!(
+                                "{} has a .git link git no longer lists; Repair workspace \
+                                 re-links it",
+                                w.path
+                            ));
+                        }
                         git.push((
                             Step::RepairLinks {
                                 path: w.path.clone(),
                             },
-                            false,
+                            ctx.checkout_moved,
                         ));
                         w.path.clone()
                     }
@@ -1527,6 +1664,14 @@ pub struct RepairReport {
     /// Set when our registered worktree directory was found missing: which
     /// conditions of the automatic stale-entry removal held.
     pub vanished_guard: Option<VanishedGuard>,
+    /// Set when the repository was found MOVED on the host: the root the
+    /// settings name, where there is no checkout any more. `project_root`
+    /// and `cwd` are then the live pane's own checkout
+    /// ([`follow_pane_checkout`]), and a caller about to relaunch the agent
+    /// there carries its transcript along first (Claude Code files a
+    /// conversation under the directory it started in).
+    #[serde(default)]
+    pub moved_from: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1865,7 +2010,31 @@ async fn ensure_workspace_reporting(
     progress: &RepairReporter<'_>,
 ) -> Result<RepairReport, IpcError> {
     progress.advance(RepairStep::Check);
-    let probe = run_probe(exec, spec).await?;
+    let mut probe = run_probe(exec, spec).await?;
+    // No checkout where the settings put it, but the live pane sits in one
+    // of this repository: it was moved, and that checkout is the workspace.
+    let followed = match (spec.project_id, &probe.pane_root) {
+        (Some(pid), Some(_)) => {
+            let identity = crate::service::sessions::fetch_repo_identity(&*lock(store)?, pid)?;
+            follow_pane_checkout(spec, &probe, identity.as_deref())
+        }
+        _ => None,
+    };
+    let moved_from = followed.as_ref().map(|_| spec.project_root.clone());
+    let spec = match &followed {
+        Some(moved) => {
+            tracing::info!(
+                host = %spec.host_alias,
+                session = %spec.tmux_name,
+                expected = %spec.project_root,
+                found = %moved.project_root,
+                "[repair] no checkout at the expected root; following the live pane's"
+            );
+            probe = run_probe(exec, moved).await?;
+            moved
+        }
+        None => spec,
+    };
     record_healthy_fingerprint(store, spec, &probe);
     // Read the rows under the store lock; canonicalize local paths only after
     // it is released (the filesystem can hang on a dead NFS mount, and a hung
@@ -1876,6 +2045,7 @@ async fn ensure_workspace_reporting(
     };
     let ctx = AutoContext {
         allow_auto_unregister,
+        checkout_moved: moved_from.is_some(),
         ..auto_context_from(spec, snap, local_canon)
     };
     let fix = plan_with(spec, &probe, policy, ctx).map_err(|e| fail(store, spec, e))?;
@@ -1905,7 +2075,14 @@ async fn ensure_workspace_reporting(
         worktree_row_updated: false,
         sibling_session_ids: siblings,
         vanished_guard: fix.vanished_guard.clone(),
+        moved_from: moved_from.clone(),
     };
+    if let Some(from) = &moved_from {
+        report.warnings.push(format!(
+            "the repository was moved on {} from {from} to {}; using it where it is",
+            spec.host_alias, spec.project_root
+        ));
+    }
     if fix.needs_explicit_repair {
         // Nothing git-side runs automatically; the caller decides.
         return Ok(report);
@@ -2168,6 +2345,15 @@ async fn ensure_workspace_reporting(
                 }
             }
         }
+        // A followed worktree is recorded as this host's own row, which is
+        // where the next repair reads its root from (`spec_for_session_with`)
+        // once the pane is no longer there to follow.
+        if let (Some(_), Some(w), Some(pid)) = (&moved_from, &spec.worktree, spec.project_id) {
+            if !w.path_is_guess {
+                let branch = final_branch.clone().unwrap_or_else(|| w.branch.clone());
+                s.upsert_worktree_on(&spec.host_alias, pid, &w.name, &fix.cwd, Some(&branch))?;
+            }
+        }
         if let Some(sid) = spec.session_id {
             if report.tmux.as_deref() == Some("created") {
                 s.restore_session(sid)?;
@@ -2302,6 +2488,8 @@ fn auto_context_from(
         // Set by the caller (`ensure_workspace_with`).
         allow_auto_unregister: false,
         recorded_parent_fp,
+        // Set by the caller too, once it followed a moved checkout.
+        checkout_moved: false,
     }
 }
 
@@ -3006,7 +3194,7 @@ mod tests {
         assert!(script.contains("sess='a;b'"), "{script}");
         assert!(script.contains("br='feat'"));
         assert!(script.contains("tmux has-session -t \"=$sess\""));
-        assert!(script.contains("#{pane_current_path}"));
+        assert!(script.contains(r#"-t "=$sess:" '#{pane_current_path}'"#));
         assert!(script.contains("worktree list --porcelain"));
         assert!(script.contains("then echo wt_entry_exists=1; else echo wt_entry_exists=0; fi"));
         assert!(script.contains("wt_parent_exists=$(yn test -d \"$(dirname -- \"$wt\")\")"));
@@ -3688,6 +3876,363 @@ mod tests {
         tmux_cwd=/repo/.claude/worktrees/feat\ntmux_cwd_exists=0\n@@worktrees\n\
         worktree /repo\nHEAD a\nbranch refs/heads/main\n\n\
         worktree /repo/.claude/worktrees/feat\nHEAD b\nbranch refs/heads/feat\nprunable gone\n";
+
+    const PANE_REPO: &str = "/home/me/projects/github.com/Sales-Twins/sales-twins-app";
+
+    /// A remote session whose repository was moved on the host, from the
+    /// root the settings name to [`PANE_REPO`], with its pane still running
+    /// in the worktree: store, spec and the first probe's answer. `origin`
+    /// is what the moved checkout's `origin` says.
+    fn moved_session(origin: &str) -> (Mutex<Store>, WorkspaceSpec, String) {
+        let s = Store::open_in_memory().unwrap();
+        s.upsert_host("apollo").unwrap();
+        let pid = s
+            .upsert_project("Sales-Twins", "sales-twins-app", "/local/sta")
+            .unwrap();
+        let sid = s
+            .upsert_session("st-fix", "apollo", Some(pid), None, 1, 1, "running", None)
+            .unwrap();
+        let spec = WorkspaceSpec {
+            host_alias: "apollo".into(),
+            tmux_name: "st-fix".into(),
+            project_root: "/home/me/projects/sales-twins-app".into(),
+            worktree: Some(WorktreeSpec {
+                name: "fix-x".into(),
+                path: "/home/me/projects/sales-twins-app/.claude/worktrees/fix-x".into(),
+                branch: "fix-x".into(),
+                path_is_guess: true,
+                row_is_local: false,
+            }),
+            base_branch: None,
+            pane_cmd: "cl".into(),
+            session_id: Some(sid),
+            project_id: Some(pid),
+        };
+        let first = format!(
+            "root_exists=0\nroot_git=0\nroot_gitdir_ok=0\nwt_exists=0\ntmux_alive=1\n\
+             tmux_cwd={PANE_REPO}/.worktrees/fix-x\ntmux_cwd_exists=1\n\
+             pane_top={PANE_REPO}/.worktrees/fix-x\npane_root={PANE_REPO}\n\
+             pane_origin={origin}\n@@worktrees\n"
+        );
+        (Mutex::new(s), spec, first)
+    }
+
+    /// The moved checkout as the second probe finds it: the worktree's
+    /// `.git` link works (`linked`) or still names the old location.
+    fn moved_probe(linked: bool) -> String {
+        let (ok, listed) = if linked {
+            (1, format!("{PANE_REPO}/.worktrees/fix-x"))
+        } else {
+            (
+                0,
+                "/home/me/projects/sales-twins-app/.worktrees/fix-x\nprunable gone".to_string(),
+            )
+        };
+        format!(
+            "wt_path={PANE_REPO}/.worktrees/fix-x\nroot_exists=1\nroot_git=1\n\
+             root_gitdir_ok=1\nroot_canon={PANE_REPO}\nwt_canon={PANE_REPO}/.worktrees/fix-x\n\
+             wt_exists=1\nwt_entry_exists=1\nwt_git=1\nwt_gitdir_ok={ok}\nbranch_local=1\n\
+             default_branch=main\ntmux_alive=1\ntmux_cwd={PANE_REPO}/.worktrees/fix-x\n\
+             tmux_cwd_exists=1\n@@worktrees\nworktree {PANE_REPO}\nHEAD a\n\
+             branch refs/heads/main\n\nworktree {listed}\nHEAD b\nbranch refs/heads/fix-x\n"
+        )
+    }
+
+    /// The login switch on apollo (2026-12-02): the checkout fleet had cloned
+    /// to `~/projects/sales-twins-app` was moved under
+    /// `~/projects/github.com/Sales-Twins/` with its session still running,
+    /// and the restart refused `E_REPO_MISSING`, advising a re-clone. The
+    /// live pane's own checkout, of the same repository, is the workspace:
+    /// the worktree's stale link is re-linked without asking, the report
+    /// says the repository moved, and the host's own worktree row records
+    /// where it is now.
+    #[tokio::test]
+    async fn a_repository_moved_under_a_live_pane_is_followed_and_relinked() {
+        let (store, spec, first) = moved_session("git@github.com:sales-twins/Sales-Twins-App.git");
+        let exec = FakeExec::new(vec![
+            ok(&first),
+            ok(&moved_probe(false)),
+            ok(""),
+            ok(&moved_probe(true)),
+        ]);
+        let rep = ensure_workspace(&spec, AUTO, Vec::new(), &store, &exec)
+            .await
+            .unwrap();
+        assert_eq!(rep.project_root, PANE_REPO);
+        assert_eq!(rep.cwd, format!("{PANE_REPO}/.worktrees/fix-x"));
+        assert_eq!(
+            rep.moved_from.as_deref(),
+            Some("/home/me/projects/sales-twins-app")
+        );
+        assert!(!rep.needs_explicit_repair, "{rep:?}");
+        assert_eq!(
+            rep.actions,
+            vec![format!(
+                "git worktree repair -- {PANE_REPO}/.worktrees/fix-x"
+            )]
+        );
+        let scripts = exec.scripts();
+        assert!(scripts[1].contains(&format!("root='{PANE_REPO}'")));
+        assert!(scripts[1].contains(&format!("wt='{PANE_REPO}/.worktrees/fix-x'")));
+        assert!(
+            scripts[2].contains(&format!("git -C '{PANE_REPO}' worktree repair --")),
+            "{}",
+            scripts[2]
+        );
+        let s = store.lock().unwrap();
+        let rows = s.list_worktrees_on_host("apollo").unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].name, "fix-x");
+        assert_eq!(rows[0].path, format!("{PANE_REPO}/.worktrees/fix-x"));
+    }
+
+    /// Already healthy where it was moved to (a main-checkout session, or
+    /// links someone repaired): followed, nothing applied.
+    #[tokio::test]
+    async fn a_moved_repository_with_working_links_needs_no_step() {
+        let (store, spec, first) = moved_session("https://github.com/Sales-Twins/sales-twins-app");
+        let exec = FakeExec::new(vec![ok(&first), ok(&moved_probe(true))]);
+        let rep = ensure_workspace(&spec, AUTO, Vec::new(), &store, &exec)
+            .await
+            .unwrap();
+        assert!(rep.actions.is_empty() && rep.healthy, "{rep:?}");
+        assert!(rep.moved_from.is_some());
+        assert!(
+            rep.warnings
+                .iter()
+                .any(|w| w.contains("was moved on apollo")),
+            "{:?}",
+            rep.warnings
+        );
+    }
+
+    /// A pane sitting in some OTHER repository (or one whose origin cannot
+    /// be compared) says nothing about where this project's checkout is:
+    /// the refusal stands after the one probe, and names where the pane is.
+    #[tokio::test]
+    async fn a_pane_in_another_repository_is_not_followed() {
+        for origin in [
+            "git@github.com:someone/else.git",
+            "",
+            "Sales-Twins/sales-twins-app",
+        ] {
+            let (store, spec, first) = moved_session(origin);
+            let exec = FakeExec::new(vec![ok(&first)]);
+            let err = ensure_workspace(&spec, AUTO, Vec::new(), &store, &exec)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, codes::E_REPO_MISSING, "{origin}");
+            assert!(
+                err.message.contains(&format!(
+                    "running in a checkout at {PANE_REPO}: if the repository was moved \
+                     there, move it back to /home/me/projects/sales-twins-app"
+                )),
+                "{origin}: {}",
+                err.message
+            );
+        }
+    }
+
+    /// `local` is never followed (its root is the scanned checkout), nor is
+    /// a pane that is gone; and without a moved checkout a stale link stays
+    /// an explicit repair.
+    #[test]
+    fn following_needs_a_remote_live_pane_and_relinking_needs_the_move() {
+        let (_, spec, first) = moved_session("git@github.com:Sales-Twins/sales-twins-app.git");
+        let id = Some("https://github.com/Sales-Twins/sales-twins-app");
+        let p = parse_probe(&first);
+        assert!(follow_pane_checkout(&spec, &p, id).is_some());
+        assert!(follow_pane_checkout(&spec, &p, None).is_none());
+        let mut local = spec.clone();
+        local.host_alias = "local".into();
+        assert!(follow_pane_checkout(&local, &p, id).is_none());
+        let mut gone = p.clone();
+        gone.tmux_alive = false;
+        assert!(follow_pane_checkout(&spec, &gone, id).is_none());
+        // The plain refusal says nothing about a move it has no sign of.
+        let e = make_plan(&spec, &gone, AUTO).unwrap_err();
+        assert!(
+            e.message.ends_with("clones it automatically)"),
+            "{}",
+            e.message
+        );
+
+        let moved = follow_pane_checkout(&spec, &p, id).unwrap();
+        let stale = parse_probe(&moved_probe(false));
+        let auto = |checkout_moved| {
+            plan_with(
+                &moved,
+                &stale,
+                AUTO,
+                AutoContext {
+                    checkout_moved,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        assert!(!auto(true).needs_explicit_repair);
+        assert!(auto(false).needs_explicit_repair);
+    }
+
+    /// The pane's checkout is asked for only when the expected root holds
+    /// no checkout, so a healthy workspace pays nothing for it.
+    #[test]
+    fn the_probe_asks_for_the_panes_checkout_only_without_a_root() {
+        let script = probe_script(&spec(true));
+        let at = script.find("pane_checkout \"$cwd\"").expect("probed");
+        let guard = script[..at].rfind("if ").unwrap();
+        assert!(
+            script[guard..at].contains(r#"[ ! -e "$root/.git" ]"#),
+            "{}",
+            &script[guard..at]
+        );
+    }
+
+    /// `pane_checkout` against real git: the main checkout from inside it
+    /// and from a linked worktree; after the repository is MOVED, when git
+    /// answers nothing in the worktree, still the (moved) main checkout and
+    /// the worktree's own directory; and nothing outside any repository.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn real_git_pane_checkout_finds_a_moved_repository() {
+        let base = tempfile::TempDir::new().unwrap();
+        let base_dir = std::fs::canonicalize(base.path()).unwrap();
+        let old = base_dir.join("app");
+        init_repo(&old);
+        let wt = ".worktrees/fix/x";
+        git_in(&old, &["worktree", "add", "-q", "-b", "fix/x", wt]);
+        std::fs::create_dir_all(old.join(wt).join("src")).unwrap();
+        let ask = |dir: std::path::PathBuf| async move {
+            let script = format!(
+                "{PANE_CHECKOUT_SH}pane_checkout {}",
+                quote(dir.to_str().unwrap())
+            );
+            let p = parse_probe(&LocalExec.run_script(&script).await.unwrap().stdout);
+            (p.pane_root, p.pane_top)
+        };
+        let s = |p: std::path::PathBuf| Some(p.to_str().unwrap().to_string());
+        assert_eq!(ask(old.clone()).await, (s(old.clone()), s(old.clone())));
+        assert_eq!(
+            ask(old.join(wt).join("src")).await,
+            (s(old.clone()), s(old.join(wt)))
+        );
+
+        let new = base_dir.join("github.com").join("Owner").join("app");
+        std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+        std::fs::rename(&old, &new).unwrap();
+        assert_eq!(ask(new.clone()).await, (s(new.clone()), s(new.clone())));
+        assert_eq!(
+            ask(new.join(wt).join("src")).await,
+            (s(new.clone()), s(new.join(wt)))
+        );
+        assert_eq!(ask(base_dir.clone()).await, (None, None));
+    }
+
+    /// [`LocalExec`] with a tmux that says the session is alive in `cwd`.
+    #[cfg(unix)]
+    struct PaneExec {
+        cwd: String,
+    }
+
+    #[cfg(unix)]
+    #[async_trait]
+    impl RepairExec for PaneExec {
+        async fn run_script(&self, script: &str) -> Result<ScriptOutput, IpcError> {
+            let fake = format!(
+                "tmux() {{ case \"$1\" in has-session) return 0 ;; display-message) echo {} ;; \
+                 esac; }}\n",
+                quote(&self.cwd)
+            );
+            LocalExec.run_script(&format!("{fake}{script}")).await
+        }
+        async fn apply_script(&self, script: &str) -> Result<ScriptOutput, IpcError> {
+            LocalExec.run_script(script).await
+        }
+        async fn tmux_new_session(&self, _: &str, _: &str, _: &str) -> Result<(), IpcError> {
+            panic!("a live pane is never recreated")
+        }
+        async fn tmux_respawn(&self, _: &str, _: &str, _: &str) -> Result<(), IpcError> {
+            panic!("a live pane is never respawned by the automatic repair")
+        }
+    }
+
+    /// The whole recovery against real git: a repository with a linked
+    /// worktree is moved while a pane runs in the worktree. git works in
+    /// neither direction afterwards (the worktree's link names the old
+    /// place, the repository lists the old path); one automatic pass leaves
+    /// the worktree usable where it is, with every file in it untouched.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn real_git_a_moved_repository_is_recovered_under_its_live_pane() {
+        let base = tempfile::TempDir::new().unwrap();
+        let base_dir = std::fs::canonicalize(base.path()).unwrap();
+        let old = base_dir.join("app");
+        init_repo(&old);
+        git_in(
+            &old,
+            &["remote", "add", "origin", "git@github.com:Owner/App.git"],
+        );
+        git_in(
+            &old,
+            &["worktree", "add", "-q", "-b", "fix/x", ".worktrees/fix-x"],
+        );
+        std::fs::write(old.join(".worktrees/fix-x/wip.txt"), "uncommitted").unwrap();
+        let new = base_dir.join("github.com").join("Owner").join("app");
+        std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+        std::fs::rename(&old, &new).unwrap();
+        let wt = new.join(".worktrees/fix-x");
+        let git_ok = |dir: &std::path::Path| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["status", "--short"])
+                .output()
+                .unwrap()
+        };
+        assert!(!git_ok(&wt).status.success(), "the move broke the link");
+
+        let s = Store::open_in_memory().unwrap();
+        s.upsert_host("apollo").unwrap();
+        let pid = s.upsert_project("owner", "app", "/local/app").unwrap();
+        let sid = s
+            .upsert_session("st-fix", "apollo", Some(pid), None, 1, 1, "running", None)
+            .unwrap();
+        let store = Mutex::new(s);
+        let mut spec = local_spec(&old, &old.join(".claude/worktrees/fix-x"), "moved");
+        spec.host_alias = "apollo".into();
+        spec.session_id = Some(sid);
+        spec.project_id = Some(pid);
+        let w = spec.worktree.as_mut().unwrap();
+        w.name = "fix-x".into();
+        w.branch = "fix/x".into();
+        w.path_is_guess = true;
+        w.row_is_local = false;
+        let exec = PaneExec {
+            cwd: wt.to_str().unwrap().to_string(),
+        };
+
+        let rep = ensure_workspace(&spec, AUTO, Vec::new(), &store, &exec)
+            .await
+            .unwrap();
+        assert_eq!(rep.project_root, new.to_str().unwrap());
+        assert_eq!(rep.cwd, wt.to_str().unwrap());
+        assert_eq!(rep.moved_from.as_deref(), old.to_str());
+        assert_eq!(rep.actions.len(), 1, "{rep:?}");
+        let status = git_ok(&wt);
+        assert!(status.status.success(), "git works in the worktree again");
+        assert_eq!(String::from_utf8_lossy(&status.stdout).trim(), "?? wip.txt");
+        assert!(!old.exists(), "nothing is recreated at the old place");
+
+        // A second pass finds it healthy and applies nothing.
+        let again = ensure_workspace(&spec, AUTO, Vec::new(), &store, &exec)
+            .await
+            .unwrap();
+        assert!(
+            again.actions.is_empty() && again.moved_from.is_some(),
+            "{again:?}"
+        );
+    }
 
     #[tokio::test]
     async fn repair_remote_paths_follow_projects_base_path() {
@@ -6280,6 +6825,7 @@ mod tests {
         other_sessions_mapped: Some(false),
         allow_auto_unregister: true,
         recorded_parent_fp: Some((42, 7)),
+        checkout_moved: false,
     };
     /// Never recorded while healthy.
     const NO_FP: AutoContext = AutoContext {

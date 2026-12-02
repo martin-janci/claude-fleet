@@ -451,8 +451,18 @@ impl SshClient {
         control_socket(&dir, host, "-tty")
     }
 
-    /// `mux_opts` for the interactive attach: its own socket, and a keepalive
-    /// that tolerates a 45s stall (Wi-Fi roam, VPN rekey) instead of 10s.
+    /// `mux_opts` for the interactive attach: its own socket, a keepalive
+    /// that tolerates a 45s stall (Wi-Fi roam, VPN rekey) instead of 10s, and
+    /// no `BatchMode`.
+    ///
+    /// The attach is the one ssh call with a person at a terminal, so ssh may
+    /// ask what a probe cannot answer: under `BatchMode=yes` a host whose key
+    /// this machine has not recorded (a host only the hub or an agent had
+    /// reached so far) died with a bare "Host key verification failed."
+    /// instead of ssh's own "Are you sure you want to continue connecting"
+    /// question. `StrictHostKeyChecking` is left at ssh's default (`ask`), so
+    /// a key is recorded only when the user says yes and a CHANGED key is
+    /// still refused.
     ///
     /// Rewrites `mux_opts`'s `-o`/value pairs in place, so it relies on every
     /// entry there being exactly that shape (`chunks_mut(2)`) — true today
@@ -472,8 +482,10 @@ impl SshClient {
         }
         // The attach asks for its terminal itself (`-tt`); the first value
         // ssh reads for an option wins, so `RequestTTY=no` must not be here.
+        // Nor `BatchMode=yes`: the attach lets ssh ask about an unknown host
+        // key in the terminal.
         opts.chunks(2)
-            .filter(|pair| pair[1] != "RequestTTY=no")
+            .filter(|pair| pair[1] != "RequestTTY=no" && pair[1] != "BatchMode=yes")
             .flatten()
             .cloned()
             .collect()
@@ -2246,10 +2258,20 @@ mod tests {
             "{opts}"
         );
         assert!(
-            opts.contains("ControlMaster=auto")
-                && opts.contains("BatchMode=yes")
-                && opts.contains("ConnectTimeout=5"),
+            opts.contains("ControlMaster=auto") && opts.contains("ConnectTimeout=5"),
             "{opts}"
+        );
+        // A person is at this terminal: ssh must be able to ASK about a host
+        // key this machine has not recorded, which `BatchMode=yes` turns into
+        // a bare "Host key verification failed.". Nothing may relax the check
+        // itself.
+        assert!(!opts.contains("BatchMode"), "{opts}");
+        assert!(!opts.contains("StrictHostKeyChecking"), "{opts}");
+        assert!(
+            c.mux_opts_for_pty("h", Duration::from_secs(5))
+                .chunks(2)
+                .all(|p| p[0] == "-o" && p.len() == 2),
+            "still -o/value pairs: {opts}"
         );
         let probe = c.mux_opts("h", Duration::from_secs(5)).join(" ");
         assert!(
@@ -2419,10 +2441,10 @@ mod tests {
         assert!(
             pty.contains("ServerAliveInterval=15")
                 && pty.contains("ServerAliveCountMax=3")
-                && pty.contains("BatchMode=yes")
                 && pty.contains("ConnectTimeout=5"),
             "{pty}"
         );
+        assert!(!pty.contains("BatchMode"), "{pty}");
     }
 
     #[test]

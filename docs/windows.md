@@ -151,6 +151,13 @@ wins. `Match` blocks give their values to no host.
 Whichever `ssh` you use must be able to log in without a prompt
 (`BatchMode=yes`), with its own agent or with an unencrypted key.
 
+The attached terminal is the exception: it runs `ssh` without `BatchMode`,
+so the first time this machine connects to a host, `ssh` asks there whether
+to trust its key. Answer `yes` once and the key is recorded in
+`known_hosts`. That is how you clear `Host key verification failed.` for a
+host the app listed through a hub or an agent before this machine ever
+dialled it.
+
 ## SSH without multiplexing
 
 On macOS and Linux, the app keeps one SSH connection per host open

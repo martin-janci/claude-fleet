@@ -317,6 +317,81 @@ echo '{PLACED}copied'
     )
 }
 
+/// The script that brings transcript `id` along to `cwd`, the directory its
+/// session is about to be relaunched in after its repository was moved on
+/// the host (`repair::RepairReport::moved_from`): `claude --resume` there
+/// reads only the directory Claude Code keys `cwd` by, and starts an empty
+/// conversation when the transcript is not in it. The newest copy filed
+/// anywhere else is copied in, unless the one already there is at least as
+/// new (a session relaunched there earlier writes that one). Prints
+/// `cf-place:copied`, `cf-place:kept`, or `cf-place:none` when the host has
+/// no transcript with that id (a session that never took a prompt); exits 3
+/// when `cwd` is not on the host.
+pub fn carry_script(cwd: &str, id: &str) -> String {
+    format!(
+        r#"set +e
+cwd={cwd}
+id={id}
+[ -n "$HOME" ] || {{ echo 'HOME is not set' >&2; exit 5; }}
+p=$(cd -- "$cwd" 2>/dev/null && pwd -P) || {{ echo "no such directory on this host: $cwd" >&2; exit 3; }}
+enc=$(printf '%s' "$p" | sed 's/[^A-Za-z0-9]/-/g')
+d="$HOME/.claude/projects/$enc"
+dst="$d/$id.jsonl"
+src=
+for f in "$HOME"/.claude/projects/*/"$id.jsonl"; do
+  [ -f "$f" ] || continue
+  [ "$f" = "$dst" ] && continue
+  if [ -z "$src" ] || [ "$f" -nt "$src" ]; then src=$f; fi
+done
+if [ -z "$src" ]; then
+  if [ -e "$dst" ]; then echo '{PLACED}kept'; else echo '{PLACED}none'; fi
+  exit 0
+fi
+if [ -e "$dst" ] && [ ! "$src" -nt "$dst" ]; then echo '{PLACED}kept'; exit 0; fi
+mkdir -p -- "$d" || exit 7
+cp -p -- "$src" "$dst" || exit 7
+echo '{PLACED}copied'
+"#,
+        cwd = quote(cwd),
+        id = quote(id),
+    )
+}
+
+/// Run [`carry_script`] on `host`: `Ok` once `claude --resume` in `cwd` will
+/// find conversation `id` (or the host never had it). An id that is not a
+/// Claude conversation id carries nothing.
+pub(crate) async fn carry_transcript(
+    ssh: &Arc<SshClient>,
+    host: &str,
+    cwd: &str,
+    id: &str,
+) -> Result<(), IpcError> {
+    if crate::validate::claude_session_id(id).is_err() {
+        return Ok(());
+    }
+    let out = reconcile::run_host_script(ssh, host, &carry_script(cwd, id), SCRIPT_TIMEOUT).await?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let answer = stdout.lines().find_map(|l| l.trim().strip_prefix(PLACED));
+    if !out.status.success() || answer.is_none() {
+        return Err(IpcError::new(
+            codes::E_SHELL,
+            format!(
+                "could not bring the conversation along to {cwd} on {host}, so it was not \
+                 relaunched there: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        ));
+    }
+    tracing::info!(
+        host,
+        cwd,
+        id,
+        answer,
+        "[repair] transcript carried to a moved checkout"
+    );
+    Ok(())
+}
+
 /// Copy a found conversation's transcript where `claude --resume` in
 /// `project_id`'s root finds it, for Restore into that project. Returns the
 /// tmux name to resume it under. Records the person's choice against an
@@ -708,6 +783,56 @@ mod tests {
         assert!(!s.contains("mv "), "never moves: {s}");
         assert!(s.contains("'~/'*) root=\"$HOME/"), "expands ~: {s}");
         assert!(s.contains(&format!("id='{ID}'")) || s.contains(&format!("id={ID}")));
+    }
+
+    /// [`carry_script`] on a real filesystem: the newest copy filed under
+    /// another directory is copied where `claude --resume` in `cwd` reads;
+    /// a copy already there is replaced only by a newer one; and a host
+    /// without the transcript carries nothing.
+    #[cfg(unix)]
+    #[test]
+    fn carry_script_brings_the_newest_transcript_to_the_new_directory() {
+        let home = tempfile::TempDir::new().unwrap();
+        let home_dir = std::fs::canonicalize(home.path()).unwrap();
+        let cwd = home_dir.join("projects/github.com/o/app");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let run = || {
+            let out = std::process::Command::new("bash")
+                .args(["-c", &carry_script(cwd.to_str().unwrap(), ID)])
+                .env("HOME", &home_dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        assert_eq!(run(), "cf-place:none");
+
+        let projects = home_dir.join(".claude/projects");
+        let old = projects.join("-old-place").join(format!("{ID}.jsonl"));
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, "one\n").unwrap();
+        assert_eq!(run(), "cf-place:copied");
+        let enc: String = cwd
+            .to_str()
+            .unwrap()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let dst = projects.join(enc).join(format!("{ID}.jsonl"));
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "one\n");
+        assert_eq!(run(), "cf-place:kept");
+
+        // The agent kept writing under the old directory: that is the newer.
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        std::fs::write(&old, "one\ntwo\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        assert_eq!(run(), "cf-place:copied");
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "one\ntwo\n");
     }
 
     #[tokio::test]
