@@ -319,6 +319,11 @@ pub fn import(
 
     let plan_items: BTreeSet<i64> = rows.iter().map(|r| ids[&r.step]).collect();
     let existing = s.item_deps(&plan_items.iter().copied().collect::<Vec<_>>())?;
+    // What each row wants, then every removal before any add (w23-5): a
+    // plan that turns an edge round (`2 needs 1` becomes `1 needs 2`) adds
+    // the new edge while the old one still stood, and the cycle check
+    // refused it half way through the import.
+    let mut wants: Vec<(i64, BTreeSet<i64>)> = Vec::with_capacity(rows.len());
     for r in &rows {
         let item = ids[&r.step];
         let mut want = BTreeSet::new();
@@ -330,17 +335,22 @@ pub fn import(
                 None => out.unknown_needs.push(format!("{} needs {n}", r.step)),
             }
         }
-        for &d in &want {
-            if s.add_item_dep(item, d, "person", &who)? {
-                out.deps_added += 1;
-            }
-        }
-        for e in existing.iter().filter(|e| e.item_id == item) {
+        wants.push((item, want));
+    }
+    for (item, want) in &wants {
+        for e in existing.iter().filter(|e| e.item_id == *item) {
             if plan_items.contains(&e.depends_on)
                 && !want.contains(&e.depends_on)
-                && s.remove_item_dep(item, e.depends_on, &who)?
+                && s.remove_item_dep(*item, e.depends_on, &who)?
             {
                 out.deps_removed += 1;
+            }
+        }
+    }
+    for (item, want) in &wants {
+        for &d in want {
+            if s.add_item_dep(*item, d, "person", &who)? {
+                out.deps_added += 1;
             }
         }
     }

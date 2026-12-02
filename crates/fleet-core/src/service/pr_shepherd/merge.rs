@@ -75,6 +75,60 @@ pub fn stored_refusal(c: &Candidate) -> Option<&'static str> {
     None
 }
 
+/// Why the merge queue would not take `c` this tick, in words for
+/// `pr_shepherd { explain }`, or `None` when it is ready (the lowest PR
+/// number among a project's ready ones goes first). [`plan_merges`] skips
+/// exactly the candidates this names (w17-8).
+pub fn merge_wait(
+    c: &Candidate,
+    tried: &HashSet<(i64, String)>,
+    last_merge: &HashMap<i64, i64>,
+    now: i64,
+) -> Option<String> {
+    if let Some(t) = last_merge
+        .get(&c.project_id)
+        .filter(|t| now - **t < MERGE_SPACING_SECS)
+    {
+        return Some(format!(
+            "spacing: waits {} s more for the project's spacing after its last merge",
+            MERGE_SPACING_SECS - (now - t)
+        ));
+    }
+    let (Some(url), Some(head)) = (c.pr_url.as_deref(), c.evidence.head_oid.as_deref()) else {
+        return Some("no_reading: no PR URL and head commit read yet".into());
+    };
+    if head.is_empty() {
+        return Some("no_reading: no PR URL and head commit read yet".into());
+    }
+    if tried.contains(&(c.session_id, head.to_string())) {
+        return Some(
+            "tried: this head was already tried (merged, failed, or refused within the \
+             last probe period); a new push is tried again"
+                .into(),
+        );
+    }
+    if let Some(word) = stored_refusal(c) {
+        let ev = &c.evidence;
+        return Some(match word {
+            "not_clean" => format!(
+                "not_clean: GitHub's merge state is {} (merged only when CLEAN: required \
+                 reviews, branch rules or a red optional check keep it otherwise)",
+                ev.merge_state.as_deref().unwrap_or("unknown")
+            ),
+            "checks" => "checks: needs at least one check, none pending and none failing".into(),
+            "unpushed" => "unpushed: the worktree has commits the PR does not".into(),
+            other => other.to_string(),
+        });
+    }
+    if super::stale_reading(c, now) {
+        return Some("stale_reading: the stored PR reading is too old".into());
+    }
+    if validate_pr_url(url).is_err() {
+        return Some("bad_url: the PR URL is not one fleet passes to gh".into());
+    }
+    None
+}
+
 /// The PR number from a PR URL, for ordering.
 fn pr_number(url: &str) -> u64 {
     url.rsplit('/')
@@ -97,22 +151,12 @@ pub fn plan_merges(
         if rules.get(&c.project_id).map(|r| r.level.as_str()) != Some("merge") {
             continue;
         }
-        if last_merge
-            .get(&c.project_id)
-            .is_some_and(|t| now - t < MERGE_SPACING_SECS)
-        {
+        if merge_wait(c, tried, last_merge, now).is_some() {
             continue;
         }
         let (Some(url), Some(head)) = (c.pr_url.clone(), c.evidence.head_oid.clone()) else {
             continue;
         };
-        if head.is_empty()
-            || tried.contains(&(c.session_id, head.clone()))
-            || stored_refusal(c).is_some()
-            || validate_pr_url(&url).is_err()
-        {
-            continue;
-        }
         let n = pr_number(&url);
         if best.get(&c.project_id).is_some_and(|(m, _)| *m <= n) {
             continue;

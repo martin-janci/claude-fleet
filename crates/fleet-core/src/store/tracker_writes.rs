@@ -126,6 +126,10 @@ fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TrackerWriteRow> {
     })
 }
 
+/// `tracker_writes.last_error` of a once-only write while it is being sent
+/// ([`Store::mark_tracker_write_sending`]).
+pub const WRITE_SENDING: &str = "sending";
+
 impl Store {
     /// Queue a write, due now. `true` when a row was added; `false` when the
     /// same write is already queued, done or given up.
@@ -207,6 +211,19 @@ impl Store {
                 map_row,
             )
             .optional()?)
+    }
+
+    /// A write that is not idempotent (a comment, a new ticket) is about
+    /// to go out: say so on its row first. A row found still saying it on a
+    /// later pass was sent, or may have been, and its `done` was never
+    /// stored (the hub stopped, the settle failed): it is not sent again
+    /// (w35-2). `false` when the row is no longer pending.
+    pub fn mark_tracker_write_sending(&self, id: i64) -> Result<bool, IpcError> {
+        Ok(self.conn.execute(
+            "UPDATE tracker_writes SET last_error = ?2, updated_at = ?3 \
+             WHERE id = ?1 AND state = 'pending'",
+            rusqlite::params![id, WRITE_SENDING, now_unix()],
+        )? > 0)
     }
 
     /// The write landed.

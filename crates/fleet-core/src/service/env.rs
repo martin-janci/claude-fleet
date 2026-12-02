@@ -538,7 +538,10 @@ pub fn run(
                 }
                 (Some(v), None) => EnvValue::Plain(v.clone()),
             };
-            lock(store)?.set_env_var(&scope, &key, &name, &v)?;
+            let st = lock(store)?;
+            let key = existing_scope_key(&st, &scope, key)?;
+            st.set_env_var(&scope, &key, &name, &v)?;
+            drop(st);
             Ok(serde_json::json!({
                 "set": name,
                 "scope": scope,
@@ -556,6 +559,72 @@ pub fn run(
             codes::E_INVALID,
             format!("unknown action {other:?}: list | set | unset"),
         )),
+    }
+}
+
+/// The stored key for a `set` in `scope`: a host, project or session key
+/// must name one that exists, or the variable is stored, listed and never
+/// applied (`env_for_launch` matches keys byte for byte). A project key is
+/// matched case-insensitively and stored as the project's own `owner/repo`.
+/// `unset` takes any key, so a stale row can still be removed (w13-6).
+fn existing_scope_key(st: &Store, scope: &str, key: String) -> Result<String, IpcError> {
+    let not_found = |what: &str, known: Vec<String>| {
+        let mut known = known;
+        known.sort();
+        known.truncate(20);
+        IpcError::new(
+            codes::E_NOTFOUND,
+            format!(
+                "no {what} {key:?}; known: {}",
+                if known.is_empty() {
+                    "none".to_string()
+                } else {
+                    known.join(", ")
+                }
+            ),
+        )
+    };
+    match scope {
+        "host" => {
+            if key == crate::service::projects::LOCAL_HOST || st.get_host_row(&key)?.is_some() {
+                return Ok(key);
+            }
+            let mut known: Vec<String> = st.list_hosts()?.into_iter().map(|h| h.alias).collect();
+            known.push(crate::service::projects::LOCAL_HOST.to_string());
+            Err(not_found("host", known))
+        }
+        "project" => {
+            let projects = st.list_projects()?;
+            let slugs: Vec<String> = projects
+                .iter()
+                .map(|p| format!("{}/{}", p.owner, p.repo))
+                .collect();
+            if slugs.contains(&key) {
+                return Ok(key);
+            }
+            match slugs.iter().find(|k| k.eq_ignore_ascii_case(&key)) {
+                Some(k) => Ok(k.clone()),
+                None => Err(not_found("project", slugs)),
+            }
+        }
+        "session" => {
+            let exists = key
+                .parse::<i64>()
+                .ok()
+                .map(|id| st.get_session_by_id(id))
+                .transpose()?
+                .flatten()
+                .is_some();
+            if exists {
+                Ok(key)
+            } else {
+                Err(IpcError::new(
+                    codes::E_NOTFOUND,
+                    format!("no session with id {key:?}"),
+                ))
+            }
+        }
+        _ => Ok(key),
     }
 }
 
@@ -842,6 +911,60 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(bogus.code, codes::E_INVALID);
+    }
+
+    #[test]
+    fn set_refuses_a_scope_key_that_names_nothing_and_canonicalises_a_project() {
+        let s = store();
+        let set = |scope: &str, key: &str| EnvVarsArgs {
+            action: "set".into(),
+            scope: Some(scope.into()),
+            scope_key: Some(key.into()),
+            name: Some("NODE_ENV".into()),
+            value: Some("test".into()),
+            r#ref: None,
+            secret: Some(false),
+        };
+        {
+            let st = s.lock().unwrap();
+            st.upsert_host("mercury").unwrap();
+            st.conn_for_test()
+                .execute(
+                    "INSERT INTO projects (owner, repo, base_path) \
+                     VALUES ('acme', 'api', '/p')",
+                    [],
+                )
+                .unwrap();
+        }
+        for (scope, key) in [
+            ("host", "merkury"),
+            ("project", "acme/web"),
+            ("session", "999"),
+        ] {
+            let e = run(&s, &set(scope, key), &MASTER).unwrap_err();
+            assert_eq!(e.code, codes::E_NOTFOUND, "{scope}:{key}");
+        }
+        assert_eq!(
+            run(&s, &set("host", "mercury"), &MASTER).unwrap()["scope_key"],
+            "mercury"
+        );
+        assert_eq!(
+            run(&s, &set("host", "local"), &MASTER).unwrap()["scope_key"],
+            "local"
+        );
+        assert_eq!(
+            run(&s, &set("project", "Acme/Api"), &MASTER).unwrap()["scope_key"],
+            "acme/api"
+        );
+        // A stale key can still be removed.
+        let unset = EnvVarsArgs {
+            action: "unset".into(),
+            scope: Some("host".into()),
+            scope_key: Some("merkury".into()),
+            name: Some("NODE_ENV".into()),
+            ..Default::default()
+        };
+        assert_eq!(run(&s, &unset, &MASTER).unwrap()["removed"], false);
     }
 
     fn person_set(key: Option<&str>, name: &str, value: &str, secret: bool) -> EnvVarsArgs {

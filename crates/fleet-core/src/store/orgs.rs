@@ -630,7 +630,7 @@ impl Store {
     /// refuse first while trackers reference it ([`Store::trackers_of_org`]).
     /// `false` when there was no such org.
     pub fn remove_org(&self, id: i64) -> Result<bool, IpcError> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.immediate_transaction()?;
         // Explicit, not only the FK actions: they need `foreign_keys = ON`.
         // Each host is announced after the commit, so no client keeps the
         // dead org on its row (w06-2).

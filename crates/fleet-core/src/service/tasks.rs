@@ -496,6 +496,31 @@ pub fn cancel_task(s: &Store, task_id: i64, reason: &str) -> Result<TaskRow, Ipc
     Ok(row)
 }
 
+/// [`cancel_task`] pressed by a person. When the task is the implement run
+/// of a mission's member, the item is put on hold in the same lock: a
+/// cancelled attempt counts as failed, so the loop would start a retry at
+/// once, in a second checkout, beside the worker the person just cancelled
+/// and that is still running (w23-2). A hold stops retries, reviews and the
+/// close; Release continues. The mission's own cancel kills its worker
+/// instead and does not come through here.
+pub fn cancel_task_by_person(
+    s: &Store,
+    task_id: i64,
+    reason: &str,
+    actor: &str,
+) -> Result<TaskRow, IpcError> {
+    let row = cancel_task(s, task_id, reason)?;
+    let implement = matches!(row.role.as_deref(), None | Some("implement"));
+    if let (true, Some(item)) = (implement, row.work_item_id) {
+        if s.item_mission(item)?.is_some() {
+            if let Err(e) = s.set_item_hold(item, true, actor) {
+                tracing::warn!(task = row.id, item, error = %e.message, "[tasks] the cancelled run's item could not be put on hold");
+            }
+        }
+    }
+    Ok(row)
+}
+
 /// Complete an open task with the worker's result paragraph. Besides the
 /// row and timeline events, the result is delivered to the requester's inbox
 /// (kind `task_result`, best-effort) so a requester that is not polling
@@ -888,15 +913,36 @@ pub fn list_tasks_for(
     let s = lock(store)?;
     // Converge stale tasks before reporting them (cheap; see sweep_open_tasks).
     let _ = sweep_open_tasks(&s, now_unix());
-    let rows = s.list_tasks(end, state, host, clamp_task_limit(limit))?;
-    let mut kept = Vec::with_capacity(rows.len());
-    for t in rows {
-        if task_visible_in_scope(&s, &t, scope)? {
-            kept.push(t);
+    // The fence runs after the SQL cut, so one page is read on from (w34-4):
+    // a page of 50 newest tasks that are all another person's must not read
+    // as "no tasks" to someone whose own are older. Bounded.
+    let limit = clamp_task_limit(limit) as usize;
+    let mut kept = Vec::with_capacity(limit);
+    let mut offset = 0i64;
+    // Nothing is fenced out for the hub's own reader: its page is the limit.
+    let page = if scope.is_unrestricted() {
+        limit as i64
+    } else {
+        MAX_TASK_PAGE
+    };
+    for _ in 0..LIST_TASKS_MAX_PAGES {
+        let rows = s.list_tasks_page(end, state, host, page, offset)?;
+        let read = rows.len() as i64;
+        for t in rows {
+            if kept.len() < limit && task_visible_in_scope(&s, &t, scope)? {
+                kept.push(t);
+            }
         }
+        if kept.len() >= limit || read < page {
+            break;
+        }
+        offset += read;
     }
     Ok(kept)
 }
+
+/// Pages of [`MAX_TASK_PAGE`] a fenced `list_tasks` reads before it stops.
+const LIST_TASKS_MAX_PAGES: usize = 20;
 
 /// Hard bounds for a `list_tasks` page.
 pub const MAX_TASK_PAGE: i64 = 500;

@@ -222,6 +222,11 @@ const JOURNAL_CTE: &str = "\
         AND (w.claude_session_id IS NULL OR w.claude_session_id NOT IN \
              (SELECT cid FROM kept_conv WHERE cid IS NOT NULL)))";
 
+// What people left on a ticket in fleet lives nowhere else (comments and
+// attachments are never written to a tracker), and a mission's member, its
+// root, an edge's end and a run's item are part of something still shown:
+// none of those is swept (review w23-1). None of them changes with a
+// batch, so "a batch never changes eligibility" still holds.
 const ITEMS_CTE: &str = "\
     WITH RECURSIVE refs(k) AS ( \
       SELECT ref_key FROM work_links WHERE ref_key IS NOT NULL), \
@@ -233,7 +238,16 @@ const ITEMS_CTE: &str = "\
         AND i.id NOT IN (SELECT item_id FROM work_links WHERE item_id IS NOT NULL) \
         AND (i.key IS NULL OR i.key NOT IN (SELECT k FROM refs)) \
         AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(i.aliases, '[]')) a \
-                        WHERE a.value IN (SELECT k FROM refs))), \
+                        WHERE a.value IN (SELECT k FROM refs)) \
+        AND i.id NOT IN (SELECT item_id FROM work_item_comments WHERE deleted_at IS NULL) \
+        AND i.id NOT IN (SELECT item_id FROM work_item_attachments \
+                          WHERE deleted_at IS NULL AND source = 'fleet') \
+        AND i.orchestration_project_id IS NULL \
+        AND i.id NOT IN (SELECT root_item_id FROM orchestration_projects \
+                          WHERE root_item_id IS NOT NULL) \
+        AND i.id NOT IN (SELECT item_id FROM work_item_deps) \
+        AND i.id NOT IN (SELECT depends_on FROM work_item_deps) \
+        AND i.id NOT IN (SELECT work_item_id FROM tasks WHERE work_item_id IS NOT NULL)), \
     kept(id) AS ( \
       SELECT id FROM work_items WHERE id NOT IN (SELECT id FROM base) \
       UNION SELECT w.parent_id FROM work_items w JOIN kept ON w.id = kept.id \

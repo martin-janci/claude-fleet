@@ -34,6 +34,8 @@ pub const SEARCH_MAX_LIMIT: usize = 100;
 /// Words of a query that count; the rest are dropped.
 const MAX_TERMS: usize = 12;
 const MAX_QUERY_CHARS: usize = 200;
+/// Pages of raw matches read while the fence keeps refusing them.
+const MAX_PAGES: usize = 5;
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, rmcp::schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
@@ -172,7 +174,48 @@ fn fence(
         }
     }
     if let Some(cid) = d.claude_session_id.as_deref() {
-        return Ok((view.sees_past_conversation(s, cid)?, None));
+        // The conversation's own session, when its row is still there (a
+        // journal doc carries no session id; an earlier conversation of a
+        // live session is not the row's current one): the session fence
+        // decides, and a visible row lets the hit open (w12-7).
+        if let Some(sid) = s.conversation_session_id(cid)? {
+            let row = match sessions.get(&sid) {
+                Some(r) => r.clone(),
+                None => {
+                    let r = s.get_session_by_id(sid)?;
+                    sessions.insert(sid, r.clone());
+                    r
+                }
+            };
+            if let Some(row) = row {
+                return Ok(if view.sees_session_row(&row).is_visible() {
+                    (true, Some(row))
+                } else {
+                    (false, None)
+                });
+            }
+        }
+        if !view.sees_past_conversation(s, cid)? {
+            return Ok((false, None));
+        }
+        // `sees_past_conversation` passes an id nobody holds and nothing
+        // records (its rule 3). Every other caller of it names an id it was
+        // already allowed to learn; a keyword search names none, so rule 3
+        // would hand an unclaimed session's prompt to anyone who guesses a
+        // word of it (w12-1). Here it holds only for the hub's own reader
+        // and the one person of a one-person hub; anyone else needs a row
+        // of their own or the recorded owner.
+        if view.is_internal() || view.is_sole_person() {
+            return Ok((true, None));
+        }
+        if !s.sessions_by_claude_id(cid)?.is_empty() {
+            return Ok((true, None));
+        }
+        let owned = matches!(
+            (s.conversation_owner(cid)?, view.person),
+            (Some(o), Some(p)) if o == p
+        );
+        return Ok((owned, None));
     }
     Ok((view.is_unrestricted(), None))
 }
@@ -212,48 +255,94 @@ pub fn search(
             transcripts_indexed,
         });
     };
-    let kinds: Vec<&str> = args.kinds.iter().map(String::as_str).collect();
-    // Over-read: a page of fenced-out matches must not read as "nothing".
-    let raw = s.search_docs_matching(&q, &kinds, (limit * 5).min(500))?;
+    let mut kinds: Vec<&str> = args.kinds.iter().map(String::as_str).collect();
+    if !transcripts_indexed {
+        // Off means conversation text is not served, also when a pass that
+        // was in flight wrote chunks after the clear (w12-5).
+        if kinds.is_empty() {
+            kinds = SEARCH_KINDS
+                .iter()
+                .copied()
+                .filter(|k| *k != "transcript")
+                .collect();
+        } else {
+            kinds.retain(|k| *k != "transcript");
+            if kinds.is_empty() {
+                return Ok(SearchPage {
+                    hits: Vec::new(),
+                    transcripts_indexed,
+                });
+            }
+        }
+    }
+    // Over-read, and read on (w12-3): pages of fenced-out matches must not
+    // read as "nothing" while the caller's own matches rank below them.
+    let page = (limit * 5).min(500);
     let mut sessions = HashMap::new();
-    let mut hits = Vec::new();
-    for d in raw {
-        if hits.len() >= limit {
+    let mut hits: Vec<SearchHit> = Vec::new();
+    'pages: for n in 0..MAX_PAGES {
+        let raw = s.search_docs_matching(&q, &kinds, page, n * page)?;
+        let read = raw.len();
+        for d in raw {
+            if hits.len() >= limit {
+                break 'pages;
+            }
+            let (visible, row) = fence(&s, view, &d, &mut sessions)?;
+            if !visible {
+                continue;
+            }
+            let (title, title_marks) = unmark(&d.title);
+            let (snippet, snippet_marks) = unmark(&d.snippet);
+            // What every list shows for a ticket is its fleet key
+            // (`FLT-12`), not the tracker's raw one (w12-6).
+            let key = match d.item_id {
+                Some(id) if d.kind == "item" => s
+                    .get_work_item(id)?
+                    .and_then(|i| i.display_key.filter(|k| !k.is_empty()).or(i.key)),
+                _ => None,
+            };
+            hits.push(SearchHit {
+                kind: d.kind.clone(),
+                ref_id: d.ref_id,
+                title,
+                title_marks,
+                snippet,
+                snippet_marks,
+                at: d.at,
+                session_id: row.as_ref().map(|r| r.id),
+                session_name: row.as_ref().map(|r| {
+                    r.friendly_name
+                        .clone()
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| r.tmux_name.clone())
+                }),
+                host_alias: row.as_ref().map(|r| r.host_alias.clone()),
+                claude_session_id: d.claude_session_id,
+                task_id: (d.kind == "item")
+                    .then(|| d.item_id.map(|i| format!("item:{i}")))
+                    .flatten(),
+                key,
+            });
+        }
+        if read < page {
             break;
         }
-        let (visible, row) = fence(&s, view, &d, &mut sessions)?;
-        if !visible {
-            continue;
-        }
-        let (title, title_marks) = unmark(&d.title);
-        let (snippet, snippet_marks) = unmark(&d.snippet);
-        let key = match d.item_id {
-            Some(id) if d.kind == "item" => s.get_work_item(id)?.and_then(|i| i.key),
-            _ => None,
-        };
-        hits.push(SearchHit {
-            kind: d.kind.clone(),
-            ref_id: d.ref_id,
-            title,
-            title_marks,
-            snippet,
-            snippet_marks,
-            at: d.at,
-            session_id: row.as_ref().map(|r| r.id),
-            session_name: row.as_ref().map(|r| {
-                r.friendly_name
-                    .clone()
-                    .filter(|n| !n.is_empty())
-                    .unwrap_or_else(|| r.tmux_name.clone())
-            }),
-            host_alias: row.as_ref().map(|r| r.host_alias.clone()),
-            claude_session_id: d.claude_session_id,
-            task_id: (d.kind == "item")
-                .then(|| d.item_id.map(|i| format!("item:{i}")))
-                .flatten(),
-            key,
-        });
     }
+    // A conversation that ended has its first prompt twice: its
+    // `conversation` doc and the journal row written at its end. One row
+    // of the page is enough (w12-7).
+    let listed: std::collections::HashSet<String> = hits
+        .iter()
+        .filter(|h| h.kind == "conversation")
+        .filter_map(|h| h.claude_session_id.clone())
+        .collect();
+    hits.retain(|h| {
+        !(h.kind == "journal"
+            && h.title == "conversation"
+            && h.claude_session_id
+                .as_ref()
+                .is_some_and(|c| listed.contains(c)))
+    });
     Ok(SearchPage {
         hits,
         transcripts_indexed,

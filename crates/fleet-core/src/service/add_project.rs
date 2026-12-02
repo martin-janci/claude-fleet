@@ -231,10 +231,20 @@ async fn clone_source(
     token: &CancellationToken,
 ) -> Result<ProjectTreeRow, IpcError> {
     let (owner, repo) = parse_repo_url(url).ok_or_else(|| {
-        IpcError::new(
-            codes::E_INVALID,
-            format!("{url:?} is not a GitHub repository (try owner/repo or its URL)"),
-        )
+        // A remote on another host (GitHub Enterprise, GitLab, an SSH host
+        // alias) is a repository fleet cannot clone, not a typo (w17-10).
+        let t = url.trim();
+        let other_host = (t.contains("://") || t.contains('@'))
+            && !t.to_ascii_lowercase().contains("github.com");
+        let msg = if other_host {
+            format!(
+                "{url:?}: only github.com repositories can be cloned by fleet; \
+                 add a checkout that is already on the host as a folder instead"
+            )
+        } else {
+            format!("{url:?} is not a GitHub repository (try owner/repo or its URL)")
+        };
+        IpcError::new(codes::E_INVALID, msg)
     })?;
     // A second host for a project the fleet already has (Add project's
     // "Clone on" with several hosts, redesign 6.11): the row stays as it is

@@ -223,14 +223,18 @@
   const FOUND_MIN = 3;
   let found = $state<SearchHit[]>([]);
   let foundSeq = 0;
+  let foundFor = '';
   $effect(() => {
     const q = prefix.rest.trim();
     const wanted = open && mode === 'switch' && prefix.mode === 'all' && q.length >= FOUND_MIN;
     const mine = ++foundSeq;
-    if (!wanted) {
+    // The hits belong to the query that found them: a changed query clears
+    // them before the timer, so "login" rows never stand under "deploy".
+    if (!wanted || q !== foundFor) {
       found = [];
-      return;
+      foundFor = q;
     }
+    if (!wanted) return;
     const t = setTimeout(async () => {
       const r = await searchEverything({ query: q, limit: 8 });
       if (mine !== foundSeq) return;

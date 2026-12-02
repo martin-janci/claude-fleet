@@ -438,7 +438,7 @@ impl Harness for Claude {
         // invoking the hasher with zero paths (which reads stdin, producing
         // a bogus `<hash>  -` line or hanging on an open pipe).
         s.push_str(
-            "for d in .claude/skills .claude/agents .claude/commands; do if [ -d \"$d\" ]; then find -L \"$d\" -type f -exec $H {} + 2>/dev/null; fi; done; ",
+            "for d in .claude/skills .claude/agents .claude/commands; do if [ -d \"$d\" ]; then find -L \"$d\" -type f ! -name \"*.fleet-bak-*\" ! -name \"*.fleet-tmp\" -exec $H {} + 2>/dev/null; fi; done; ",
         );
         // Also hash the config files themselves (`~/.claude/settings.json`
         // etc.) so `snap.files` carries a content hash for them alongside

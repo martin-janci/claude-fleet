@@ -348,6 +348,16 @@ fn import_skill(
             if meta.file_type().is_symlink() {
                 continue;
             }
+            // Fleet's own backups and temp files next to a file it wrote
+            // (`*.fleet-bak-<epoch>-<pid>`, `*.fleet-tmp`) are not the
+            // skill's content (w13-4).
+            let own = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.contains(".fleet-bak-") || n.ends_with(".fleet-tmp"));
+            if own {
+                continue;
+            }
             if meta.is_dir() {
                 stack.push(p);
             } else if p != skill_md {
@@ -951,7 +961,7 @@ done
 if [ -d .claude/skills ]; then
   for entry in .claude/skills/*; do
     [ -e "$entry" ] || continue
-    while IFS= read -r f; do emit "$f"; done < <(find -H "$entry" -type f -size -512k 2>/dev/null)
+    while IFS= read -r f; do emit "$f"; done < <(find -H "$entry" -type f -size -512k ! -name "*.fleet-bak-*" ! -name "*.fleet-tmp" 2>/dev/null)
   done
 fi
 if [ -d .claude/agents ]; then

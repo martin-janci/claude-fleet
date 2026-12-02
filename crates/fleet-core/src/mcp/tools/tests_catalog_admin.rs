@@ -1371,3 +1371,55 @@ async fn a_gallery_install_needs_the_assets_grant_too() {
     let r = install(trusted(desk.id)).await;
     assert_eq!(code_of(&r), "E_NOTFOUND", "{:?}", r.err());
 }
+
+/// w13-5: the stand-alone asset tools ask what their `catalog_admin` twins
+/// ask. An org-bound client, a host's own token and an ungranted device are
+/// refused before anything is scanned or read.
+#[tokio::test]
+async fn the_stand_alone_asset_tools_refuse_a_caller_without_the_grant() {
+    let (s, _desk, ops, plain, _acme) = two_catalog_store();
+    let org = s.list_orgs().unwrap()[0].id;
+    let t = tools(s);
+    let callers = [
+        client(ops, TokenMode::Full, Some(org)),
+        host("h"),
+        client(plain, TokenMode::Readonly, None),
+    ];
+    for c in &callers {
+        let ext = || Extension(c.clone());
+        let got = [
+            t.plan_sync(
+                ext(),
+                Parameters(serde_json::from_value(json!({})).unwrap()),
+            )
+            .await,
+            t.scan_assets(
+                ext(),
+                Parameters(serde_json::from_value(json!({})).unwrap()),
+            )
+            .await,
+            t.propose_layers(ext()).await,
+            t.list_layers(ext()).await,
+            t.resolve_preview(
+                ext(),
+                Parameters(serde_json::from_value(json!({ "host_alias": "h" })).unwrap()),
+            )
+            .await,
+        ];
+        for (i, r) in got.iter().enumerate() {
+            assert_eq!(code_of(r), "E_FORBIDDEN", "tool {i} for {}", c.label());
+        }
+    }
+    // A full, unbound device without the assets grant reads the layers but
+    // may not start the fleet-wide scan or plan.
+    let plain = client(plain, TokenMode::Full, None);
+    let r = t
+        .plan_sync(
+            Extension(plain.clone()),
+            Parameters(serde_json::from_value(json!({})).unwrap()),
+        )
+        .await;
+    assert_eq!(code_of(&r), "E_FORBIDDEN");
+    let r = t.list_layers(Extension(plain)).await;
+    assert_ne!(code_of(&r), "E_FORBIDDEN", "{:?}", r.err());
+}

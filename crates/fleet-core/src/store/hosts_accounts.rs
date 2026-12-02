@@ -1232,7 +1232,7 @@ impl Store {
         // Collect orphaned session ids first so we can emit a `session_killed`
         // event per row — otherwise frontend stores subscribed to session events
         // would carry stale rows that point to a host that no longer exists.
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.immediate_transaction()?;
         let orphan_ids: Vec<i64> = {
             let mut stmt = tx.prepare_cached("SELECT id FROM sessions WHERE host_alias=?1")?;
             let ids = stmt
@@ -1260,7 +1260,10 @@ impl Store {
         )?;
         // w05-2: no FK on pull_requests.session_id, and the ids are reused.
         tx.execute(
-            "UPDATE pull_requests SET session_id = NULL \
+            "UPDATE pull_requests \
+                SET opener_person_id = (SELECT s.owner_person_id FROM sessions s \
+                                         WHERE s.id = pull_requests.session_id), \
+                    session_id = NULL \
               WHERE session_id IN (SELECT id FROM sessions WHERE host_alias=?1)",
             rusqlite::params![alias],
         )?;

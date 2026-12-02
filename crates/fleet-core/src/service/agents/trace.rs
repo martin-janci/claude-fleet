@@ -19,7 +19,14 @@ fn at<'a>(id: &'a str, job: &AgentJobRow) -> RunRef<'a> {
 pub fn started(s: &Store, job: &AgentJobRow, now: i64) {
     let id = agent_ref(job.id);
     let run = at(&id, job);
-    if job.attempts <= 1 {
+    // A deferral gives the attempt back, so a job held for a day comes
+    // through here as "attempt 1" every few minutes: the trigger is written
+    // once, while the run has no step yet (w22-11).
+    let first = job.attempts <= 1
+        && s.run_trace_phases(std::slice::from_ref(&id))
+            .map(|p| p.is_empty())
+            .unwrap_or(true);
+    if first {
         record(
             s,
             &run,

@@ -1952,6 +1952,56 @@ async fn write_host_file_secret_guarded(
     content: &str,
     unchanged: Option<Unchanged<'_>>,
 ) -> Result<(), IpcError> {
+    let guard = match unchanged {
+        Some(u) => Guard::Content(u),
+        None => Guard::None,
+    };
+    write_host_file_secret_with(ssh, host, dir, path, content, guard).await
+}
+
+/// [`write_host_file_secret`], renamed onto `path` only while `path`'s
+/// sha256 is still `expected` (`None`: `path` must not exist), checked in
+/// the same remote script as the rename. The catalog sync's config rewrites
+/// read the hash at plan time; Claude Code rewrites `~/.claude.json` all
+/// the time, and a rename without this check put the older document back
+/// (w13-2). `E_CONFLICT` when it changed (the tmp file is removed, `path`
+/// untouched); `E_INVALID` for an `expected` that is not a hex digest.
+pub async fn write_host_file_secret_if_hash(
+    ssh: &dyn SshExec,
+    host: &str,
+    dir: &str,
+    path: &str,
+    content: &str,
+    expected: Option<&str>,
+) -> Result<(), IpcError> {
+    if let Some(h) = expected {
+        if h.is_empty() || h.len() > 128 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(IpcError::new(
+                codes::E_INVALID,
+                format!("{path}: the expected hash is not a digest"),
+            ));
+        }
+    }
+    write_host_file_secret_with(ssh, host, dir, path, content, Guard::Hash(expected)).await
+}
+
+/// What a secret write checks right before its rename.
+#[derive(Debug, Clone, Copy)]
+enum Guard<'a> {
+    None,
+    Content(Unchanged<'a>),
+    /// `path`'s sha256 (lower-case hex), or `None` for "absent".
+    Hash(Option<&'a str>),
+}
+
+async fn write_host_file_secret_with(
+    ssh: &dyn SshExec,
+    host: &str,
+    dir: &str,
+    path: &str,
+    content: &str,
+    guard: Guard<'_>,
+) -> Result<(), IpcError> {
     let tmp_path = format!("{path}.fleet-tmp");
     if host == "local" {
         crate::service::hub::ensure_local_allowed(host)?;
@@ -1959,7 +2009,22 @@ async fn write_host_file_secret_guarded(
         std::fs::create_dir_all(&edir)
             .map_err(|e| IpcError::new(codes::E_PROVISION, format!("mkdir {edir}: {e}")))?;
         let epath = expand_home_local(path)?;
-        if let Some(u) = unchanged {
+        if let Guard::Hash(expected) = guard {
+            let now = match std::fs::read(&epath) {
+                Ok(b) => Some(crate::service::catalog::model::sha256_hex(&b)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    return Err(IpcError::new(
+                        codes::E_PROVISION,
+                        format!("read {epath}: {e}"),
+                    ))
+                }
+            };
+            if now.as_deref() != expected.map(str::to_ascii_lowercase).as_deref() {
+                return Err(changed_meanwhile(host, path));
+            }
+        }
+        if let Guard::Content(u) = guard {
             let now = match std::fs::read(&epath) {
                 Ok(b) => b,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -2007,9 +2072,10 @@ async fn write_host_file_secret_guarded(
     }
     // 3. Rename the tmp file onto the real path — atomic, no window where
     //    `path` is truncated but not yet rewritten.
-    let mv_script = quote(&match unchanged {
-        Some(u) => remote_guarded_rename_script(&tmp_path, path, u.backup),
-        None => remote_rename_script(&tmp_path, path),
+    let mv_script = quote(&match guard {
+        Guard::Content(u) => remote_guarded_rename_script(&tmp_path, path, u.backup),
+        Guard::Hash(expected) => remote_hash_guarded_rename_script(&tmp_path, path, expected),
+        Guard::None => remote_rename_script(&tmp_path, path),
     });
     match run_remote_write_output(ssh, host, path, &mv_script).await {
         Ok(stdout) if stdout.lines().any(|l| l.trim() == CHANGED_MEANWHILE_MARKER) => {
@@ -2419,6 +2485,22 @@ fn remote_guarded_rename_script(tmp: &str, path: &str, unchanged_from: Option<&s
     };
     format!(
         "if ! {check}; then rm -f {t}; echo {CHANGED_MEANWHILE_MARKER}; exit 0; fi; {}",
+        remote_rename_script(tmp, path)
+    )
+}
+
+/// [`remote_guarded_rename_script`] for a sha256 read earlier: rename only
+/// while `path` hashes to `expected` (`None`: while it is not a file). The
+/// hash is computed as the catalog sync's `h()` does. `expected` is a hex
+/// digest ([`write_host_file_secret_if_hash`] checks it).
+fn remote_hash_guarded_rename_script(tmp: &str, path: &str, expected: Option<&str>) -> String {
+    let (t, p) = (remote_path(tmp), remote_path(path));
+    let want = expected.map_or_else(|| "absent".to_string(), str::to_ascii_lowercase);
+    format!(
+        "if [ -f {p} ]; then if command -v sha256sum >/dev/null 2>&1; then \
+         cur=$(sha256sum {p} | cut -d ' ' -f1); else cur=$(shasum -a 256 {p} | cut -d ' ' -f1); fi; \
+         else cur=absent; fi; \
+         if [ \"$cur\" != {want} ]; then rm -f {t}; echo {CHANGED_MEANWHILE_MARKER}; exit 0; fi; {}",
         remote_rename_script(tmp, path)
     )
 }
@@ -4808,6 +4890,44 @@ mod tests {
         std::fs::write(&tmp, "fresh").unwrap();
         assert!(run(None).contains(CHANGED_MEANWHILE_MARKER));
         // Still absent: renamed.
+        std::fs::remove_file(&target).unwrap();
+        std::fs::write(&tmp, "fresh").unwrap();
+        assert!(!run(None).contains(CHANGED_MEANWHILE_MARKER));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "fresh");
+    }
+
+    /// w13-2: the catalog sync's config rewrite renames only while the
+    /// target still hashes to what the plan read, against a real shell.
+    #[cfg(unix)]
+    #[test]
+    fn the_hash_guarded_rename_lands_only_on_an_unchanged_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |n: &str| dir.path().join(n).to_string_lossy().into_owned();
+        let (target, tmp) = (p("c.json"), p("c.json.fleet-tmp"));
+        let run = |expected: Option<&str>| {
+            let out = std::process::Command::new("bash")
+                .args([
+                    "-c",
+                    &remote_hash_guarded_rename_script(&tmp, &target, expected),
+                ])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let read = crate::service::catalog::model::sha256_hex(b"{\"a\":1}");
+        std::fs::write(&target, "{\"a\":1}").unwrap();
+        std::fs::write(&tmp, "merged").unwrap();
+        assert!(!run(Some(&read)).contains(CHANGED_MEANWHILE_MARKER));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "merged");
+        // Claude wrote it meanwhile: left alone, tmp removed.
+        std::fs::write(&tmp, "stale").unwrap();
+        assert!(run(Some(&read)).contains(CHANGED_MEANWHILE_MARKER));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "merged");
+        assert!(!std::path::Path::new(&tmp).exists());
+        // Read as absent: created meanwhile is left alone; still absent lands.
+        std::fs::write(&tmp, "fresh").unwrap();
+        assert!(run(None).contains(CHANGED_MEANWHILE_MARKER));
         std::fs::remove_file(&target).unwrap();
         std::fs::write(&tmp, "fresh").unwrap();
         assert!(!run(None).contains(CHANGED_MEANWHILE_MARKER));

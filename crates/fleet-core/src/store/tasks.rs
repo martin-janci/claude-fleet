@@ -74,6 +74,19 @@ impl Store {
         host: Option<&str>,
         limit: i64,
     ) -> Result<Vec<TaskRow>, crate::ipc_error::IpcError> {
+        self.list_tasks_page(end, state, host, limit, 0)
+    }
+
+    /// [`Self::list_tasks`] after skipping the `offset` newest: for a
+    /// caller that filters the rows afterwards and reads on.
+    pub fn list_tasks_page(
+        &self,
+        end: TaskEnd,
+        state: Option<&str>,
+        host: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<TaskRow>, crate::ipc_error::IpcError> {
         let (requester, worker, either) = match end {
             TaskEnd::Any => (None, None, None),
             TaskEnd::Requester(id) => (Some(id), None, None),
@@ -90,11 +103,11 @@ impl Store {
                         OR t.worker_session_id = ?6) \
                    AND (?2 IS NULL OR t.state = ?2) \
                    AND (?3 IS NULL OR r.host_alias = ?3 OR w.host_alias = ?3) \
-                 ORDER BY t.created_at DESC, t.id DESC LIMIT ?4",
+                 ORDER BY t.created_at DESC, t.id DESC LIMIT ?4 OFFSET ?7",
             cols = task_columns_t()
         ))?;
         let rows = stmt.query_map(
-            rusqlite::params![requester, state, host, limit, worker, either],
+            rusqlite::params![requester, state, host, limit, worker, either, offset],
             map_task_row,
         )?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)

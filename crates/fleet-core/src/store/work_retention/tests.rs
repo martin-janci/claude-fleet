@@ -565,3 +565,43 @@ fn journal_of_a_done_local_item_survives_retention() {
         "a done local item's history must not age out"
     );
 }
+
+/// w23-1: a done, old, unlinked ticket still stays while it carries what
+/// people left on it in fleet, or is part of a mission, an edge or a run.
+#[test]
+fn a_ticket_with_fleet_comments_files_edges_or_a_mission_is_not_swept() {
+    let s = Store::open_in_memory().unwrap();
+    let t = Some(tracker(&s));
+    let plain = item(&s, t, "B-1", "done", OLD);
+    let commented = item(&s, t, "B-2", "done", OLD);
+    let comment_deleted = item(&s, t, "B-3", "done", OLD);
+    let attached = item(&s, t, "B-4", "done", OLD);
+    let waits = item(&s, t, "B-5", "done", OLD);
+    let waited_for = item(&s, t, "B-6", "done", OLD);
+    let ran = item(&s, t, "B-7", "done", OLD);
+    s.conn
+        .execute_batch(&format!(
+            "INSERT INTO work_item_comments (item_id, author, body, created_at) \
+               VALUES ({commented}, 'ada', 'kept in fleet', 1); \
+             INSERT INTO work_item_comments (item_id, author, body, created_at, deleted_at) \
+               VALUES ({comment_deleted}, 'ada', 'gone', 1, 2); \
+             INSERT INTO work_item_attachments \
+               (item_id, name, mime, size, sha256, author, created_at) \
+               VALUES ({attached}, 'a.txt', 'text/plain', 1, 'ab', 'ada', 1); \
+             INSERT INTO work_item_deps (item_id, depends_on, source, created_at) \
+               VALUES ({waits}, {waited_for}, 'person', 1); \
+             INSERT INTO tasks (worker_session_id, prompt, nonce, state, created_at, work_item_id) \
+               VALUES (NULL, 'p', 'n', 'done', 1, {ran});"
+        ))
+        .unwrap();
+    sweep_exactly(
+        &s,
+        RetentionTable::TrackerItems,
+        180,
+        &[plain, comment_deleted],
+    );
+    let left = ids(&s, "work_items");
+    for k in [commented, attached, waits, waited_for, ran] {
+        assert!(left.contains(&k), "item {k} must survive");
+    }
+}

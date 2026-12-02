@@ -307,6 +307,28 @@ pub fn plan_steps_holding(input: &StepInput<'_>, held_tests: &HashSet<i64>) -> V
             ));
         }
     }
+    // A tracker's ticket is closed in its tracker: fleet cannot set its
+    // status (`set_item_status` refuses), so a `close` step for one failed
+    // every pass and nothing told a person to move the ticket (w23-3).
+    for step in &mut steps {
+        if step.kind != "close" {
+            continue;
+        }
+        let Some(item) = step
+            .item_id
+            .and_then(|id| input.items.iter().find(|i| i.id == id))
+            .filter(|i| i.tracker_id.is_some())
+        else {
+            continue;
+        };
+        let name = item.key.as_deref().unwrap_or(&item.title);
+        *step = Step::new(
+            "ask",
+            step.item_id,
+            None,
+            format!("{name} is finished here; move it to done in its tracker"),
+        );
+    }
     steps
 }
 

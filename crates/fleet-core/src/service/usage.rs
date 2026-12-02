@@ -952,6 +952,33 @@ pub async fn maybe_collect(store: &Arc<Mutex<Store>>, ssh: &Arc<SshClient>) -> O
     Some(n)
 }
 
+/// Before a restart that switches a session's login: read `host`'s usage
+/// once more while the row still names the old account, so what was spent
+/// since the last pass is booked to the account that spent it, not to the
+/// one switched to (w22-9). Best effort and bounded: skipped when usage is
+/// off or a pass is already in flight (two readers of one cursor would
+/// count a slice twice), and a failure only leaves the old behaviour.
+pub async fn collect_before_switch(store: &Mutex<Store>, exec: &dyn SshExec, host: &str) {
+    let Some(_flight) = begin_flight() else {
+        return;
+    };
+    let overrides = match store.lock() {
+        Ok(s) if settings::get_bool(&s, settings::USAGE_ENABLED) => price_overrides(&s),
+        _ => return,
+    };
+    let read = collect_host(store, exec, host, &overrides, now_unix());
+    match tokio::time::timeout(SWITCH_READ_BUDGET, read).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => {
+            tracing::debug!(host = %host, code = %e.code, "usage read before a switch failed")
+        }
+        Err(_) => tracing::debug!(host = %host, "usage read before a switch timed out"),
+    }
+}
+
+/// How long a restart waits for [`collect_before_switch`].
+const SWITCH_READ_BUDGET: Duration = Duration::from_secs(15);
+
 use crate::store::now_unix;
 
 // ── roll-ups ──

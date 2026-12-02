@@ -52,7 +52,7 @@ pub const MAX_CHANGED: usize = 20;
 /// `/batch` actions per call (Asana's limit).
 pub const BATCH_MAX: usize = 10;
 /// Story pages a comment read takes, at most (each [`PAGE_SIZE`]).
-pub const STORY_PAGES: usize = 5;
+pub const STORY_PAGES: usize = 40;
 /// Unclassified section names the probe keeps (`config.unmapped_sections`).
 pub const MAX_UNMAPPED_SECTIONS: usize = 200;
 /// Section names the probe keeps per project, in board order.
@@ -942,6 +942,11 @@ impl TrackerProvider for Asana {
                 };
                 out.push(c);
             }
+            // Stories come oldest first and only the newest comments are
+            // wanted: hold no more than those while reading on (w16-8).
+            if out.len() > limit * 2 {
+                out = super::newest_comments(out, limit);
+            }
             offset = v["next_page"]["offset"]
                 .as_str()
                 .filter(|c| {
@@ -953,6 +958,13 @@ impl TrackerProvider for Asana {
             if offset.is_none() {
                 break;
             }
+        }
+        if offset.is_some() {
+            tracing::warn!(
+                task = %gid,
+                pages = STORY_PAGES,
+                "[asana] a task has more stories than one read takes; its newest comments may be missing"
+            );
         }
         Ok(super::newest_comments(out, limit))
     }

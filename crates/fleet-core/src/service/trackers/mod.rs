@@ -523,6 +523,9 @@ pub enum TrackerError {
     Unsupported(String),
 }
 
+/// What [`TrackerError::not_sent`] puts before the transport's message.
+const NOT_SENT_PREFIX: &str = "before sending: ";
+
 impl TrackerError {
     /// Whether a write that failed with this may still have landed at the
     /// tracker (w07-1): the request went out and its answer was lost (it
@@ -537,6 +540,20 @@ impl TrackerError {
             || m.starts_with(crate::net::https::TRUNCATED)
             || m.starts_with("read from ")
             || (m.starts_with("curl on ") && (m.contains("(exit 52)") || m.contains("(exit 56)")))
+    }
+
+    /// This error as one of a read that comes BEFORE a write is sent
+    /// (Jira's `createmeta`, Linear's team lookup, GitHub's node id): a
+    /// timeout or a cut answer there is not "the write may have landed",
+    /// nothing was sent yet, so [`Self::maybe_delivered`] must not match and
+    /// the drain backs off and retries (w16-2).
+    pub fn not_sent(self) -> Self {
+        match self {
+            TrackerError::Unreachable(m) => {
+                TrackerError::Unreachable(format!("{NOT_SENT_PREFIX}{m}"))
+            }
+            e => e,
+        }
     }
 
     /// The same error naming the call it came from (`createmeta for PD`),
@@ -570,8 +587,9 @@ impl TrackerError {
     pub fn explain(&self) -> String {
         match self {
             TrackerError::Auth(m) => format!(
-                "the tracker refused the credential ({m}); Atlassian API tokens expire \
-                 within a year — create a new one and set it again"
+                "the tracker refused the credential ({m}); set a new one, then test again \
+                 (an Atlassian API token expires within a year; a GitHub tracker uses the \
+                 host's gh login: run gh auth login there)"
             ),
             TrackerError::Captcha => "Atlassian wants a browser login first (CAPTCHA); log in \
                  to the site in a browser, then test again"
@@ -1409,6 +1427,18 @@ pub async fn list_all(
     view: &ViewDef,
     since: Option<i64>,
 ) -> Result<Vec<WorkItemSnapshot>, TrackerError> {
+    Ok(list_all_complete(p, view, since).await?.0)
+}
+
+/// [`list_all`], also saying whether the listing reached its last page.
+/// `false` when it was cut at [`MAX_PAGES`] or at a repeated cursor: what
+/// came back is then NOT the view's whole membership, and a caller that
+/// replaces membership from it would drop every item past the cut (w16-4).
+pub async fn list_all_complete(
+    p: &dyn TrackerProvider,
+    view: &ViewDef,
+    since: Option<i64>,
+) -> Result<(Vec<WorkItemSnapshot>, bool), TrackerError> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut cursor: Option<String> = None;
@@ -1419,12 +1449,13 @@ pub async fn list_all(
             Some(next) if seen.insert(next.clone()) => cursor = Some(next),
             Some(_) => {
                 tracing::warn!(view = %view.id, "tracker page token repeated; stopping the listing");
-                break;
+                return Ok((out, false));
             }
-            None => break,
+            None => return Ok((out, true)),
         }
     }
-    Ok(out)
+    tracing::warn!(view = %view.id, pages = MAX_PAGES, "tracker listing cut at the page cap");
+    Ok((out, false))
 }
 
 /// Parse a tracker timestamp (`2026-09-20T10:15:30.123+0200`, `…Z`,
@@ -1477,6 +1508,44 @@ pub fn parse_timestamp(s: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// w16-2: a timeout of the read that comes before a write is not "the
+    /// write may have landed"; a timeout of the write itself still is.
+    #[test]
+    fn a_failed_read_before_a_write_is_not_maybe_delivered() {
+        let sent = TrackerError::Unreachable(TIMED_OUT.into());
+        assert!(sent.maybe_delivered());
+        let before = TrackerError::Unreachable(TIMED_OUT.into()).not_sent();
+        assert!(!before.maybe_delivered(), "{before:?}");
+        assert_eq!(before.state(), Some("unreachable"), "still backs off");
+        let cut =
+            TrackerError::Unreachable(format!("{} after 10 bytes", crate::net::https::TRUNCATED));
+        assert!(cut.maybe_delivered());
+        assert!(!TrackerError::Unreachable(format!(
+            "{} after 10 bytes",
+            crate::net::https::TRUNCATED
+        ))
+        .not_sent()
+        .maybe_delivered());
+        // Other kinds pass through unchanged.
+        assert!(matches!(
+            TrackerError::NotFound.not_sent(),
+            TrackerError::NotFound
+        ));
+    }
+
+    /// w16-9: a repository may start with a dot, an owner may not.
+    #[test]
+    fn a_repository_name_may_start_with_a_dot() {
+        use super::github::normalize_repo;
+        assert_eq!(
+            normalize_repo("Acme/.github").as_deref(),
+            Some("acme/.github")
+        );
+        for bad in ["acme/-x", "acme/.", "acme/..", ".acme/x", "acme/"] {
+            assert_eq!(normalize_repo(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn timestamps_parse_with_every_offset_shape() {

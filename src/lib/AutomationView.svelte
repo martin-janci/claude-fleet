@@ -108,7 +108,17 @@
       ...(runsOutcome ? { outcome: runsOutcome } : {}),
     });
     if (r.ok) {
-      runs = r.value.runs;
+      let page = r.value.runs;
+      // `since` cuts by start time: a run that began before the window and
+      // is still going belongs on the lanes too (they keep what overlaps).
+      if (lanes && (!runsOutcome || runsOutcome === 'running')) {
+        const live = await listRuns({ outcome: 'running', limit: 200 });
+        if (live.ok) {
+          const have = new Set(page.map((x) => x.id));
+          page = [...page, ...live.value.runs.filter((x) => !have.has(x.id))];
+        }
+      }
+      runs = page;
       runsTotal = r.value.total;
       runsError = null;
     } else runsError = r.error;
@@ -132,6 +142,9 @@
       nowSec = Math.floor(Date.now() / 1000);
       void load();
       void loadAgents();
+      // Tasks, mission steps, Jev and `claude -p` runs announce nothing:
+      // the list is re-read on the beat while it is on screen.
+      if ($automationTab === 'runs' && !openRunId) void loadRuns();
     }, 30_000);
     // The lanes' now line and a live run's clock move every second while
     // Runs is on screen.
@@ -158,7 +171,19 @@
     };
   });
 
-  const openedRun = $derived(openRunId ? (runs?.find((r) => r.id === openRunId) ?? null) : null);
+  // The open timeline keeps its run when a re-read no longer lists it (it
+  // settled out of the "Working" filter, slid out of the window or page).
+  let lastOpened = $state<RunRow | null>(null);
+  $effect(() => {
+    const hit = openRunId ? (runs?.find((r) => r.id === openRunId) ?? null) : null;
+    untrack(() => {
+      if (hit) lastOpened = hit;
+      else if (!openRunId) lastOpened = null;
+    });
+  });
+  const openedRun = $derived(
+    openRunId ? (runs?.find((r) => r.id === openRunId) ?? (lastOpened?.id === openRunId ? lastOpened : null)) : null,
+  );
   /** The window's counts, over the lanes. */
   const laneStats = $derived.by(() => {
     const list = runs ?? [];

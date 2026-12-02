@@ -99,11 +99,26 @@ pub fn rule_outcome(
         return Some((RunOutcome::NeedsPerson, OutcomeSource::Jev));
     }
     // A routine's session is its own (one per run), so a pull request on it
-    // is this run's work.
+    // is this run's work. `on_close` clears a PR that was open before the
+    // run began ([`pr_is_this_runs`]).
     if row.pr_url.is_some() {
         return Some((RunOutcome::DidWork, OutcomeSource::Rule));
     }
     None
+}
+
+/// Whether the pull request at `url` is new to `run`: fleet had not seen it
+/// before the run started, or this run's own session is the one that
+/// opened it. A PR first seen earlier, on another session, was already
+/// open when the run began.
+pub fn pr_is_this_runs(s: &Store, run: &RoutineRunRow, url: &str) -> Result<bool, IpcError> {
+    Ok(match s.pull_request_by_url(url)? {
+        None => true,
+        Some(pr) => {
+            (pr.session_id.is_some() && pr.session_id == run.session_id)
+                || pr.first_seen_at >= run.started_at
+        }
+    })
 }
 
 /// Record `outcome` from `source` for `run`, unless a stronger source
@@ -158,7 +173,18 @@ pub fn on_close(s: &Store, run_id: i64, now: i64) -> Result<(), IpcError> {
     let Some(run) = s.get_routine_run(run_id)? else {
         return Ok(());
     };
-    let row = super::run_session(s, &run)?;
+    let mut row = super::run_session(s, &run)?;
+    // The run's session sits in the project's shared checkout, and `gh pr
+    // view` there answers for whatever branch it is on: a PR an earlier
+    // session (an earlier run, a person's branch) opened is not this run's
+    // work, so the rule leaves it to Jev (w22-4).
+    if let Some(r) = row.as_mut() {
+        if let Some(url) = r.pr_url.as_deref() {
+            if !pr_is_this_runs(s, &run, url)? {
+                r.pr_url = None;
+            }
+        }
+    }
     if let Some((o, src)) = rule_outcome(&run, row.as_ref()) {
         record(s, &run, o, src, now)?;
     }

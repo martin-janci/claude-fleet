@@ -6,25 +6,55 @@
 /// for anything else — including a host other than github.com and any
 /// component that is not a safe path component, so a parsed pair is always
 /// safe to interpolate into a path.
+///
+/// The scheme and host match case-insensitively; a `www.` host, a URL
+/// without a scheme (`github.com/o/r`, what an address bar copies), an
+/// `ssh://` URL on port 22 and `git@github.com:/o/r` are accepted, and a
+/// web URL keeps only its `owner/repo` (a page such as `/tree/main` or
+/// `/pull/12`, a `?query` or a `#fragment` is dropped) (w17-10).
 pub fn parse_repo_url(input: &str) -> Option<(String, String)> {
     let s = input.trim();
     if s.is_empty() {
         return None;
     }
-    let rest = if let Some(r) = s.strip_prefix("git@github.com:") {
-        r
-    } else if let Some(r) = s.strip_prefix("ssh://git@github.com/") {
-        r
-    } else if let Some(r) = s
-        .strip_prefix("https://github.com/")
-        .or_else(|| s.strip_prefix("http://github.com/"))
-    {
-        r
+    // ASCII lower-casing keeps every byte offset, so a prefix matched on
+    // `lower` is cut from `s` at the same length.
+    let lower = s.to_ascii_lowercase();
+    let strip = |prefixes: &[&str]| {
+        prefixes
+            .iter()
+            .find(|p| lower.starts_with(*p))
+            .map(|p| &s[p.len()..])
+    };
+    let (rest, web) = if let Some(r) = strip(&["git@github.com:"]) {
+        (r.strip_prefix('/').unwrap_or(r), false)
+    } else if let Some(r) = strip(&["ssh://git@github.com/", "ssh://git@github.com:22/"]) {
+        (r, false)
+    } else if let Some(r) = strip(&[
+        "https://github.com/",
+        "http://github.com/",
+        "https://www.github.com/",
+        "http://www.github.com/",
+        "github.com/",
+        "www.github.com/",
+    ]) {
+        (r, true)
     } else if s.contains("://") || s.contains('@') {
         // Some other host, or an SSH form we do not accept.
         return None;
     } else {
-        s
+        (s, false)
+    };
+    let rest = if web {
+        // A page of the repository: keep `owner/repo`.
+        let r = rest.split(['?', '#']).next().unwrap_or("");
+        let mut segs = r.splitn(3, '/');
+        match (segs.next(), segs.next()) {
+            (Some(o), Some(rp)) => &r[..o.len() + 1 + rp.len()],
+            _ => r,
+        }
+    } else {
+        rest
     };
     let rest = rest.trim_end_matches('/');
     let rest = rest.strip_suffix(".git").unwrap_or(rest);
@@ -103,6 +133,18 @@ mod tests {
             "git@github.com:martin-janci/claude-fleet",
             "ssh://git@github.com/martin-janci/claude-fleet.git",
             "  martin-janci/claude-fleet  ",
+            // w17-10: what a browser or a clone dialog hands over.
+            "github.com/martin-janci/claude-fleet",
+            "www.github.com/martin-janci/claude-fleet",
+            "https://www.github.com/martin-janci/claude-fleet",
+            "HTTPS://GitHub.com/martin-janci/claude-fleet",
+            "https://github.com/martin-janci/claude-fleet/tree/main/src",
+            "https://github.com/martin-janci/claude-fleet/pull/12",
+            "https://github.com/martin-janci/claude-fleet?tab=readme",
+            "https://github.com/martin-janci/claude-fleet#readme",
+            "ssh://git@github.com:22/martin-janci/claude-fleet.git",
+            "git@github.com:/martin-janci/claude-fleet.git",
+            "git@GitHub.com:martin-janci/claude-fleet.git",
         ] {
             assert_eq!(
                 parse_repo_url(input),
@@ -170,11 +212,13 @@ mod tests {
             "owner/re\npo",
             "%2e%2e/repo",
             // URL edge cases that must not be mistaken for github.com.
-            "https://github.com/o/r?x=1",
             "https://user:pw@github.com/o/r",
             "https://github.com.evil.com/o/r",
-            "git@github.com:/o/r",
+            "github.com.evil.com/o/r",
             "https://github.com:443/o/r",
+            "ssh://git@github.com:2222/o/r",
+            "https://github.com/o?x=1",
+            "o/r/tree/main",
         ] {
             assert_eq!(parse_repo_url(bad), None, "{bad}");
         }

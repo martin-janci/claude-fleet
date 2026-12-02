@@ -1011,8 +1011,13 @@ impl FleetTools {
             &caller,
         )?;
         let s = lock(&self.store).map_err(to_mcp_err)?;
-        let row = tasks::cancel_task(&s, task.id, &format!("cancelled by {}", caller.label()))
-            .map_err(to_mcp_err)?;
+        let row = tasks::cancel_task_by_person(
+            &s,
+            task.id,
+            &format!("cancelled by {}", caller.label()),
+            &caller.label(),
+        )
+        .map_err(to_mcp_err)?;
         ok_json(&row)
     }
 

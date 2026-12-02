@@ -322,10 +322,29 @@ pub async fn drain(
     for w in due {
         let settle = |r: Result<(), IpcError>| {
             if let Err(e) = r {
-                tracing::debug!(write = w.id, error = %e.message, "[write-back] not settled");
+                // Not a detail: a sent write whose outcome is not stored
+                // reads as unsent.
+                tracing::warn!(write = w.id, error = %e.message, "[write-back] not settled");
             }
         };
         let comment = w.op == WRITE_OP_COMMENT;
+        // A comment or a new ticket is sent once (the remote link is
+        // idempotent). A row a previous pass marked as going out and never
+        // settled may be at the tracker already: said, not sent again.
+        let once = comment || w.op == WRITE_OP_CREATE_ITEM;
+        if once && w.last_error.as_deref() == Some(crate::store::WRITE_SENDING) {
+            let msg = format!(
+                "it may have been {} at the tracker; check there before you {} again",
+                if comment { "posted" } else { "created" },
+                if comment { "post it" } else { "promote it" }
+            );
+            settle(lock(store).and_then(|s| {
+                s.retry_tracker_write(w.id, &msg, None, false)?;
+                s.emit_comment_write(&w.url)
+            }));
+            report.given_up += 1;
+            continue;
+        }
         // Re-checked at send time: the admin may have turned it off, or
         // moved the tracker to another org, since the write was queued.
         let op = match w.op.as_str() {
@@ -383,6 +402,18 @@ pub async fn drain(
             }));
             report.given_up += 1;
             continue;
+        }
+        if once {
+            // Recorded before the request leaves; a row that cannot be
+            // marked is not sent this pass.
+            match lock(store).and_then(|s| s.mark_tracker_write_sending(w.id)) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => {
+                    tracing::warn!(write = w.id, error = %e.message, "[write-back] could not mark the write as going out; not sent");
+                    continue;
+                }
+            }
         }
         match provider.write(&op).await {
             Ok(outcome) if w.op == WRITE_OP_CREATE_ITEM => {

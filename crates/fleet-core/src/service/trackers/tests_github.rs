@@ -1268,3 +1268,49 @@ fn an_issues_labels_are_read_and_it_has_no_priority_or_estimate() {
     let none = g.snapshot(&page["data"]["search"]["nodes"][1]).unwrap();
     assert!(none.labels.is_empty());
 }
+
+/// w16-6: `gh` on the host switched to another account; the tracker stops
+/// rather than read or write as that account.
+#[tokio::test]
+async fn another_gh_account_is_refused_before_a_listing_or_a_comment() {
+    let other = || {
+        Ok(Response::json(
+            200,
+            &serde_json::json!({ "data": { "viewer": { "login": "someone-else" },
+                "search": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] } } }),
+        ))
+    };
+    let f = FakeTransport::new();
+    f.once(Method::Post, "/graphql", other());
+    let e = github(&f).list(&mine(), None, None).await.unwrap_err();
+    assert!(
+        matches!(&e, TrackerError::Auth(m) if m.contains("someone-else") && m.contains(ME)),
+        "{e:?}"
+    );
+
+    let f = FakeTransport::new();
+    f.once(Method::Post, "/graphql", other());
+    let e = github(&f)
+        .write(&WriteOp::Comment {
+            key: "acme/api#42".into(),
+            external_id: Some("I_kwDOAcme0001".into()),
+            body: "hi".into(),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(e, TrackerError::Auth(_)), "{e:?}");
+    assert_eq!(f.requests().len(), 1, "no comment was sent");
+
+    // The connected account (any case) passes.
+    let f = FakeTransport::new();
+    f.once(
+        Method::Post,
+        "/graphql",
+        Ok(Response::json(
+            200,
+            &serde_json::json!({ "data": { "viewer": { "login": "Dana-Dev" },
+                "search": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] } } }),
+        )),
+    );
+    assert!(github(&f).list(&mine(), None, None).await.is_ok());
+}
