@@ -137,6 +137,27 @@ fn a_summary_needs_no_jev_consent_while_its_check_is_off() {
     assert_eq!(plan(&s, &row).unwrap().org_id, Some(org));
 }
 
+/// Review w14-2: the excerpt goes to the session's stored login (the
+/// host's own for a Codex row), so the summary is held to the account
+/// rules like a run: a project that forbids that account gets none.
+#[test]
+fn a_summary_is_held_to_the_projects_account_rules() {
+    let (store, mut row) = world(None, false);
+    let s = lock(&store).unwrap();
+    let project = s.upsert_project("acme", "api", "/srv/acme/api").unwrap();
+    row.project_id = Some(project);
+    row.agent = "codex".into();
+    let now = crate::store::now_unix();
+    crate::service::account_limits::seed_usage(&s, "mercury", None, "acct-own", 20.0, now);
+    assert!(plan(&s, &row).is_ok());
+    s.set_account_forbidden_projects("acct-own", &[project])
+        .unwrap();
+    assert_eq!(plan(&s, &row).unwrap_err().code, codes::E_ACCOUNT_FORBIDDEN);
+    // No project, no rule.
+    row.project_id = None;
+    assert!(plan(&s, &row).is_ok());
+}
+
 /// Review 23b w12-4: with the summary check at assist, a session whose
 /// check the gate refuses for a policy reason is refused before the run,
 /// naming why, rather than run, paid for and hidden.

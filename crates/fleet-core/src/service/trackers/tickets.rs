@@ -1101,6 +1101,100 @@ pub(crate) fn placed_host(
     .or(Some((seen, None)))
 }
 
+/// Who and what named the login of a start ([`landing_login`]).
+pub(crate) struct LoginChoice<'a> {
+    /// The login the caller named (never remapped).
+    pub caller: Option<&'a str>,
+    /// The start rule that decided the start, if one did.
+    pub rule: Option<&'a crate::store::StartRuleRow>,
+    /// The placement rule's "its sessions start here", if one applies.
+    pub placement: Option<&'a crate::store::WorkRule>,
+    /// The host the start rule's fallback was taken from.
+    pub fell_back_from: Option<&'a str>,
+    /// The login placement picked along with the host.
+    pub placed_profile: Option<&'a str>,
+    /// Any agent but Claude keeps its own login.
+    pub own_login: bool,
+}
+
+/// The login a start in `project_id` that lands on `host_alias` runs under.
+/// One function for the start (`plan_resolved`) and the mission loop's
+/// over-limit hold (`orchestrate::run_over_limit`), so the hold judges the
+/// login the start bills (review w01-3).
+pub(crate) fn landing_login(
+    s: &Store,
+    project_id: i64,
+    host_alias: &str,
+    c: &LoginChoice<'_>,
+    now: i64,
+) -> Result<Option<String>, IpcError> {
+    let named_profile = c
+        .caller
+        .map(str::to_string)
+        .or_else(|| c.rule.and_then(|r| r.profile.clone()))
+        .or_else(|| {
+            c.placement
+                .and_then(|w| w.profile.clone())
+                .filter(|_| !c.own_login)
+        });
+    // The host a rule named its login for, when the caller named none: a
+    // start that lands elsewhere (the fallback host, the caller's host, a
+    // start rule's host under a placement rule's login) takes the login
+    // there on the same account, never a name that host does not have
+    // (review w06-2).
+    // A rule that names a login and no host named it for the host the
+    // project last ran on, which a fallback start has left; a name with no
+    // host at all is kept only where the landing host lists it (review
+    // r5-01-2). The caller's own login is never remapped.
+    let caller_named = c.caller.is_some();
+    let named_for = if caller_named {
+        None
+    } else if let Some(r) = c.rule.filter(|r| r.profile.is_some()) {
+        r.host_alias
+            .clone()
+            .or(c.fell_back_from.map(str::to_string))
+    } else {
+        c.placement.and_then(|w| w.host_alias.clone())
+    };
+    let hostless = !caller_named && named_for.is_none();
+    Ok(match named_profile {
+        Some(p) => match named_for.filter(|h| h != host_alias) {
+            Some(from) => crate::service::account_limits::login_carried_to(
+                s,
+                Some(project_id),
+                &from,
+                host_alias,
+                &p,
+                now,
+            )?,
+            None if hostless
+                && !crate::service::account_limits::login_listed_on(s, host_alias, &p, now)? =>
+            {
+                crate::service::account_limits::login_with_headroom_for(
+                    s,
+                    Some(project_id),
+                    host_alias,
+                    None,
+                    now,
+                )?
+            }
+            None => Some(p),
+        },
+        // Nobody named a login: the one placement picked, else the host's
+        // own, gives way to a login on the host with headroom when its
+        // account is past `accounts.pause_at` (a named host skips
+        // placement, so this is its only look at the limits).
+        None if !c.own_login => crate::service::account_limits::login_with_headroom_for(
+            s,
+            Some(project_id),
+            host_alias,
+            c.placed_profile,
+            now,
+        )?,
+        None => None,
+    })
+}
+
 /// Plan where a resolved ticket's start lands. `E_EXISTS` (with the
 /// session) when the key already has a live session — in THIS project for a
 /// multi-repo start, where a live session on the start's branch counts too,
@@ -1397,75 +1491,20 @@ pub fn plan_resolved(
     let own_login = agent
         .as_deref()
         .is_some_and(|a| a != crate::store::AGENT_CLAUDE);
-    let named_profile = args
-        .profile
-        .clone()
-        .or_else(|| rule.as_ref().and_then(|r| r.profile.clone()))
-        .or_else(|| {
-            placement
-                .as_ref()
-                .and_then(|w| w.profile.clone())
-                .filter(|_| !own_login)
-        });
-    // The host a rule named its login for, when the caller named none: a
-    // start that lands elsewhere (the fallback host, the caller's host, a
-    // start rule's host under a placement rule's login) takes the login
-    // there on the same account, never a name that host does not have
-    // (review w06-2).
-    // A rule that names a login and no host named it for the host the
-    // project last ran on, which a fallback start has left; a name with no
-    // host at all is kept only where the landing host lists it (review
-    // r5-01-2). The caller's own login is never remapped.
-    let caller_named = args.profile.is_some();
-    let named_for = if caller_named {
-        None
-    } else if let Some(r) = rule.as_ref().filter(|r| r.profile.is_some()) {
-        r.host_alias.clone().or(fell_back_from.clone())
-    } else {
-        placement.as_ref().and_then(|w| w.host_alias.clone())
-    };
-    let hostless = !caller_named && named_for.is_none();
-    let profile = match named_profile {
-        Some(p) => match named_for.filter(|h| h != &host_alias) {
-            Some(from) => crate::service::account_limits::login_carried_to(
-                &s,
-                Some(project_id),
-                &from,
-                &host_alias,
-                &p,
-                crate::store::now_unix(),
-            )?,
-            None if hostless
-                && !crate::service::account_limits::login_listed_on(
-                    &s,
-                    &host_alias,
-                    &p,
-                    crate::store::now_unix(),
-                )? =>
-            {
-                crate::service::account_limits::login_with_headroom_for(
-                    &s,
-                    Some(project_id),
-                    &host_alias,
-                    None,
-                    crate::store::now_unix(),
-                )?
-            }
-            None => Some(p),
+    let profile = landing_login(
+        &s,
+        project_id,
+        &host_alias,
+        &LoginChoice {
+            caller: args.profile.as_deref(),
+            rule: rule.as_ref(),
+            placement: placement.as_ref(),
+            fell_back_from: fell_back_from.as_deref(),
+            placed_profile: placed_profile.as_deref(),
+            own_login,
         },
-        // Nobody named a login: the one placement picked, else the host's
-        // own, gives way to a login on the host with headroom when its
-        // account is past `accounts.pause_at` (a named host skips
-        // placement, so this is its only look at the limits).
-        None if !own_login => crate::service::account_limits::login_with_headroom_for(
-            &s,
-            Some(project_id),
-            &host_alias,
-            placed_profile.as_deref(),
-            crate::store::now_unix(),
-        )?,
-        None => None,
-    };
+        crate::store::now_unix(),
+    )?;
     Ok(StartPlan {
         name,
         key,

@@ -403,7 +403,12 @@
     }
     const { text, line } = shellScreen();
     return askContextHelp(
-      { host_alias: sel.host_alias, session_name: sel.tmux_name, profile: sel.claude_profile },
+      {
+        host_alias: sel.host_alias,
+        session_name: sel.tmux_name,
+        profile: sel.claude_profile,
+        project_id: sel.project_id,
+      },
       { surface: 'shell', terminal: n, line, history: screenHistory(text) },
       question,
       helpModel($fleetSettings),

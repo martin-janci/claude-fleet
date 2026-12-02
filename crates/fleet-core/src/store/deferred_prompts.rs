@@ -222,6 +222,20 @@ impl Store {
         Ok(failed.is_some())
     }
 
+    /// A claimed prompt that was provably not typed for a reason that is
+    /// not the prompt's: hand it back to the queue with no attempt counted,
+    /// keeping `error` as the reason it still waits (review w01-2: the
+    /// agent had exited; the prompt waits for Restart).
+    pub fn requeue_deferred_prompt(&self, id: i64, error: &str) -> Result<()> {
+        self.conn
+            .prepare_cached(
+                "UPDATE deferred_prompts SET error = ?2, delivered_at = NULL \
+                 WHERE id = ?1 AND failed_at IS NULL",
+            )?
+            .execute(rusqlite::params![id, error])?;
+        Ok(())
+    }
+
     /// A claimed prompt whose typing may have landed (the SSH call timed out
     /// after the paste could have run): failed for good rather than handed
     /// back, so it is never typed twice. `delivered_at` stays: the paste may

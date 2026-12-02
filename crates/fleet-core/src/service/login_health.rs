@@ -161,6 +161,23 @@ pub fn is_setup_token(h: &HostRow, profile: Option<&str>) -> bool {
     })
 }
 
+/// PURE: whether the login `profile` on `h` is a setup token or an API key:
+/// a credential fleet exports into the pane when it starts, so a running
+/// `claude` keeps the one it was started with.
+pub fn exports_credential(h: &HostRow, profile: Option<&str>) -> bool {
+    let Some(p) = profile else {
+        return false;
+    };
+    h.claude_profiles.iter().flatten().any(|x| {
+        x.name == p
+            && (x.credential.as_deref()
+                == Some(crate::service::add_account::SETUP_TOKEN_CREDENTIAL)
+                || x.account_uuid
+                    .as_deref()
+                    .is_some_and(crate::service::add_account::is_api_key_account))
+    })
+}
+
 /// PURE: what a person types to sign the login in again.
 pub fn login_command(host_alias: &str, profile: Option<&str>) -> String {
     match profile {
@@ -251,7 +268,13 @@ pub fn record(s: &Store, obs: &[Observation], now: i64) -> Result<Vec<Observatio
                 })
             });
             if is_signed_out(&row, profile) || noted {
-                mark_cleared(s, &o.host_alias, profile, now);
+                mark_cleared(
+                    s,
+                    &o.host_alias,
+                    profile,
+                    now,
+                    exports_credential(&row, profile),
+                );
             }
         }
         s.set_host_signed_out_logins(alias, &next)?;
@@ -272,6 +295,8 @@ pub fn record(s: &Store, obs: &[Observation], now: i64) -> Result<Vec<Observatio
 struct Noted {
     obs: Observation,
     turn_ended_at: i64,
+    /// The session whose pane showed it (`None` for a headless run).
+    session: Option<i64>,
 }
 
 #[cfg(not(test))]
@@ -295,7 +320,7 @@ fn with_noted<R>(f: impl FnOnce(&mut Vec<Noted>) -> R) -> R {
     }
 }
 
-fn push_noted(host_alias: &str, profile: Option<&str>, turn_ended_at: i64) {
+fn push_noted(host_alias: &str, profile: Option<&str>, turn_ended_at: i64, session: Option<i64>) {
     let o = Observation {
         host_alias: host_alias.to_string(),
         profile: profile.map(str::to_string),
@@ -303,8 +328,9 @@ fn push_noted(host_alias: &str, profile: Option<&str>, turn_ended_at: i64) {
     };
     with_noted(|q| {
         // A pane keeps showing its error every reconcile pass until the
-        // next turn: one note per login is enough (the latest turn kept).
-        if let Some(n) = q.iter_mut().find(|n| n.obs == o) {
+        // next turn: one note per login and pane is enough (the latest
+        // turn kept).
+        if let Some(n) = q.iter_mut().find(|n| n.obs == o && n.session == session) {
             n.turn_ended_at = n.turn_ended_at.max(turn_ended_at);
             return;
         }
@@ -314,6 +340,7 @@ fn push_noted(host_alias: &str, profile: Option<&str>, turn_ended_at: i64) {
         q.push(Noted {
             obs: o,
             turn_ended_at,
+            session,
         });
     });
 }
@@ -322,7 +349,7 @@ fn push_noted(host_alias: &str, profile: Option<&str>, turn_ended_at: i64) {
 /// login: remember it for the next pass ([`drain_noted`]). No store at hand
 /// where that is found, so it waits here; bounded, the oldest dropped.
 pub fn note_signed_out(host_alias: &str, profile: Option<&str>) {
-    push_noted(host_alias, profile, i64::MAX);
+    push_noted(host_alias, profile, i64::MAX, None);
 }
 
 /// The settings key holding when each login was last seen signed in again
@@ -356,7 +383,10 @@ fn cleared_at(s: &Store, host_alias: &str, profile: Option<&str>) -> Option<i64>
 /// The login `profile` on `host_alias` was signed in again at `at` (Sign
 /// in again, a new token or key, a usage read): remember it, and drop the
 /// notes queued for it before then.
-fn mark_cleared(s: &Store, host_alias: &str, profile: Option<&str>, at: i64) {
+fn mark_cleared(s: &Store, host_alias: &str, profile: Option<&str>, at: i64, exported: bool) {
+    if exported {
+        mark_stale_sessions(s, host_alias, profile, at);
+    }
     let mut c = read_cleared(s);
     c.retain(|(h, p, _)| !(h == host_alias && p.as_deref() == profile));
     c.push((host_alias.to_string(), profile.map(str::to_string), at));
@@ -376,15 +406,108 @@ fn mark_cleared(s: &Store, host_alias: &str, profile: Option<&str>, at: i64) {
     });
 }
 
+/// The settings key holding the sessions that still run on a credential
+/// their login has since replaced: a JSON list of `[session id, at]`. A
+/// setup token or an API key is exported when the pane starts
+/// (`tmux::PROFILE_API_KEY`), so a `claude` started before the new one was
+/// saved keeps failing on the old one, turn after turn, until it is
+/// relaunched. Its pane says nothing about the new credential, and such a
+/// login is never rechecked, so a note from it would stay for good (review
+/// w07-1).
+pub const STALE_SESSIONS_KEY: &str = "login_health.stale_sessions";
+/// Stale sessions kept, at most (the oldest dropped).
+const STALE_MAX: usize = 512;
+
+fn read_stale(s: &Store) -> Vec<(i64, i64)> {
+    s.get_setting(STALE_SESSIONS_KEY)
+        .ok()
+        .flatten()
+        .and_then(|v| serde_json::from_str(&v).ok())
+        .unwrap_or_default()
+}
+
+fn write_stale(s: &Store, stale: &[(i64, i64)]) {
+    match serde_json::to_string(stale) {
+        Ok(json) => {
+            if let Err(e) = s.set_setting(STALE_SESSIONS_KEY, &json) {
+                tracing::debug!(error = %e, "[login-health] stale sessions not stored");
+            }
+        }
+        Err(e) => tracing::debug!(error = %e, "[login-health] stale sessions not encoded"),
+    }
+}
+
+/// The login `profile` on `host_alias` got a new exported credential at
+/// `at`: the sessions live under it now still run on the old one.
+fn mark_stale_sessions(s: &Store, host_alias: &str, profile: Option<&str>, at: i64) {
+    let live: Vec<i64> = match s.list_sessions_for_host(host_alias) {
+        Ok(rows) => rows
+            .into_iter()
+            .filter(|r| {
+                r.claude_profile.as_deref() == profile
+                    && r.status == "running"
+                    && r.lost_at.is_none()
+            })
+            .map(|r| r.id)
+            .collect(),
+        Err(e) => {
+            tracing::debug!(error = %e, "[login-health] sessions under the login not read");
+            return;
+        }
+    };
+    if live.is_empty() {
+        return;
+    }
+    let mut stale = read_stale(s);
+    stale.retain(|(id, _)| !live.contains(id));
+    stale.extend(live.into_iter().map(|id| (id, at)));
+    if stale.len() > STALE_MAX {
+        stale.drain(..stale.len() - STALE_MAX);
+    }
+    write_stale(s, &stale);
+}
+
+/// Session `session_id`'s `claude` was relaunched (restart, recreate,
+/// repair, Switch account): it runs on its login's current credential.
+pub fn note_relaunched(s: &Store, session_id: i64) {
+    let mut stale = read_stale(s);
+    let before = stale.len();
+    stale.retain(|(id, _)| *id != session_id);
+    if stale.len() != before {
+        write_stale(s, &stale);
+    }
+}
+
+/// Whether `session_id` still runs on a credential its login replaced: it
+/// was live when the new one was saved and has not been relaunched since.
+/// (A row created after the mark is another session that took the id.)
+fn runs_on_replaced_credential(s: &Store, stale: &[(i64, i64)], session_id: i64) -> bool {
+    stale
+        .iter()
+        .find(|(id, _)| *id == session_id)
+        .is_some_and(|(_, at)| {
+            s.get_session_by_id(session_id)
+                .ok()
+                .flatten()
+                .is_some_and(|r| r.created_at <= *at)
+        })
+}
+
 /// A session's pane shows that its last turn failed for want of a login
 /// (`sessions::reconcile`). `turn_ended_at` is when that turn ended (its
 /// last Stop hook, else the pane's last output). A pane keeps its error
 /// line until its next turn, so after a person signed the login in again
 /// the old line would mark it signed out again on the next pass (review
 /// w11-2): [`drain_noted`] drops a note whose turn ended before the login
-/// was last signed in again.
-pub fn note_signed_out_from_pane(host_alias: &str, profile: Option<&str>, turn_ended_at: i64) {
-    push_noted(host_alias, profile, turn_ended_at);
+/// was last signed in again, and one from `session_id` while that session
+/// still runs on a token or key its login has replaced (review w07-1).
+pub fn note_signed_out_from_pane(
+    host_alias: &str,
+    profile: Option<&str>,
+    turn_ended_at: i64,
+    session_id: Option<i64>,
+) {
+    push_noted(host_alias, profile, turn_ended_at, session_id);
 }
 
 /// Record what [`note_signed_out`] queued, less the notes from a turn that
@@ -394,8 +517,13 @@ pub fn drain_noted(s: &Store, now: i64) {
     if noted.is_empty() {
         return;
     }
+    let stale = read_stale(s);
     let obs: Vec<Observation> = noted
         .into_iter()
+        .filter(|n| {
+            !n.session
+                .is_some_and(|id| runs_on_replaced_credential(s, &stale, id))
+        })
         .filter(|n| {
             cleared_at(s, &n.obs.host_alias, n.obs.profile.as_deref())
                 .is_none_or(|at| n.turn_ended_at > at)
@@ -590,20 +718,20 @@ mod tests {
         )
         .unwrap();
         // Queued before the person signed in again: dropped with the note.
-        note_signed_out_from_pane("nh", Some("work"), 90);
+        note_signed_out_from_pane("nh", Some("work"), 90, None);
         record(&s, &[obs("nh", Some("work"), false)], 1_000).unwrap();
         assert_eq!(with_noted(|q| q.len()), 0);
         // The old pane, the next pass: its turn ended at 90.
-        note_signed_out_from_pane("nh", Some("work"), 90);
+        note_signed_out_from_pane("nh", Some("work"), 90, None);
         drain_noted(&s, 1_010);
         let row = s.get_host_row("nh").unwrap().unwrap();
         assert!(!is_signed_out(&row, Some("work")));
         // Another login on the host is not covered by the mark.
-        note_signed_out_from_pane("nh", None, 90);
+        note_signed_out_from_pane("nh", None, 90, None);
         assert_eq!(with_noted(|q| q.len()), 1);
         with_noted(std::mem::take);
         // A new turn that failed after the sign-in counts.
-        note_signed_out_from_pane("nh", Some("work"), 1_500);
+        note_signed_out_from_pane("nh", Some("work"), 1_500, None);
         drain_noted(&s, 1_510);
         let row = s.get_host_row("nh").unwrap().unwrap();
         assert!(is_signed_out(&row, Some("work")));
@@ -632,10 +760,87 @@ mod tests {
         assert_eq!(cleared_at(&s, "nh", Some("tok")), Some(1_000));
         // "Restart": whatever was in memory is gone.
         with_noted(std::mem::take);
-        note_signed_out_from_pane("nh", Some("tok"), 90);
+        note_signed_out_from_pane("nh", Some("tok"), 90, None);
         drain_noted(&s, 1_010);
         let row = s.get_host_row("nh").unwrap().unwrap();
         assert!(!is_signed_out(&row, Some("tok")));
+    }
+
+    /// w07-1: a setup token (or API key) is exported when the pane starts,
+    /// so a session started before the new one was saved keeps failing on
+    /// the old one. Its turns AFTER the clear must not mark the login
+    /// signed out again (nothing rechecks such a login); once the session
+    /// is relaunched, its pane counts again.
+    #[test]
+    fn a_session_still_on_the_replaced_token_does_not_sign_the_login_out() {
+        let s = Store::open_in_memory().unwrap();
+        s.upsert_host("nh").unwrap();
+        s.set_host_profiles(
+            "nh",
+            &[crate::store::HostProfileRow {
+                name: "tok".into(),
+                account_uuid: Some("acct-tok".into()),
+                email: None,
+                credential: Some(crate::service::add_account::SETUP_TOKEN_CREDENTIAL.into()),
+            }],
+        )
+        .unwrap();
+        let old = s
+            .upsert_session("old", "nh", None, None, 1, 1, "running", None)
+            .unwrap();
+        s.set_session_profile(old, Some("tok")).unwrap();
+        s.set_host_signed_out_logins(
+            "nh",
+            &[SignedOutLogin {
+                profile: Some("tok".into()),
+                since: 100,
+                checked_at: 100,
+            }],
+        )
+        .unwrap();
+        // The person pastes a new token.
+        record(&s, &[obs("nh", Some("tok"), false)], 1_000).unwrap();
+        let out = |s: &Store| is_signed_out(&s.get_host_row("nh").unwrap().unwrap(), Some("tok"));
+        // "continue" typed into the old session: a turn after the clear,
+        // failing on the old token.
+        note_signed_out_from_pane("nh", Some("tok"), 1_500, Some(old));
+        drain_noted(&s, 1_510);
+        assert!(!out(&s), "the old process says nothing about the new token");
+        // A session started after the clear runs on the new token: counted.
+        let new = s
+            .upsert_session("new", "nh", None, None, 1, 1, "running", None)
+            .unwrap();
+        s.set_session_profile(new, Some("tok")).unwrap();
+        note_signed_out_from_pane("nh", Some("tok"), 1_600, Some(new));
+        drain_noted(&s, 1_610);
+        assert!(out(&s));
+        // Cleared again; the old session is relaunched, then fails: counted.
+        record(&s, &[obs("nh", Some("tok"), false)], 2_000).unwrap();
+        note_signed_out_from_pane("nh", Some("tok"), 2_100, Some(old));
+        drain_noted(&s, 2_110);
+        assert!(!out(&s));
+        note_relaunched(&s, old);
+        note_signed_out_from_pane("nh", Some("tok"), 2_200, Some(old));
+        drain_noted(&s, 2_210);
+        assert!(out(&s));
+        // A subscription login is read from its file by a running claude:
+        // no session of it is ever stale.
+        let own = s
+            .upsert_session("own", "nh", None, None, 1, 1, "running", None)
+            .unwrap();
+        s.set_host_signed_out_logins(
+            "nh",
+            &[SignedOutLogin {
+                profile: None,
+                since: 100,
+                checked_at: 100,
+            }],
+        )
+        .unwrap();
+        record(&s, &[obs("nh", None, false)], 3_000).unwrap();
+        note_signed_out_from_pane("nh", None, 3_100, Some(own));
+        drain_noted(&s, 3_110);
+        assert!(is_signed_out(&s.get_host_row("nh").unwrap().unwrap(), None));
     }
 
     #[test]

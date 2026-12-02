@@ -116,6 +116,15 @@ pub fn plan(s: &Store, row: &SessionRow) -> Result<Plan, IpcError> {
     refuse_unshowable(s, row.org_id)?;
     crate::validate::host_alias(&row.host_alias)?;
     let (_, _, profile) = s.session_launch(row.id)?;
+    // The account rules (review w14-2): the transcript excerpt goes to
+    // this login (the host's own for a Codex or Hermes row).
+    crate::service::run_login::refuse(
+        s,
+        row.project_id,
+        &row.host_alias,
+        profile.as_deref(),
+        crate::store::now_unix(),
+    )?;
     Ok(Plan {
         session_id: row.id,
         host: row.host_alias.clone(),

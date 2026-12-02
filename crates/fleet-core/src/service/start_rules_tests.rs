@@ -198,6 +198,37 @@ fn the_most_specific_active_rule_decides_and_accept_replaces_the_patterns_other(
     assert_eq!(matching(&s, None, "PD-2").unwrap().unwrap().id, offer.id);
 }
 
+/// Review w08-5: `save` with a `rule_id` on an offer rewrites it AND makes
+/// it active; a later start in another project no longer withdraws it.
+#[test]
+fn saving_over_an_offer_makes_it_active() {
+    let w = w();
+    for n in 1..=OFFER_AFTER {
+        w.tally(&format!("PD-{n}"), w.pos);
+    }
+    let offer = w.row(w.pos).unwrap();
+    assert_eq!(offer.state, "offered");
+    let saved = save(
+        &w.store,
+        &ViewScope::internal(),
+        Some(offer.id),
+        &StartRuleInput {
+            pattern: "PD-*".into(),
+            project_id: w.pos,
+            host_alias: Some("h".into()),
+            org_id: None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(saved.rule.state, "active");
+    assert_eq!(saved.rule.host_alias.as_deref(), Some("h"));
+    w.tally("PD-9", w.app);
+    let row = w.row(w.pos).unwrap();
+    assert_eq!(row.state, "active", "not withdrawn by a start elsewhere");
+    assert_eq!(list(&w.store, &ViewScope::internal()).unwrap().len(), 1);
+}
+
 #[test]
 fn save_checks_the_project_and_the_host() {
     let w = w();

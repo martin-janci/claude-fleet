@@ -1371,10 +1371,9 @@ async fn add_api_key(
                 .with_details(problems("nickname", "32 characters at most.")),
         );
     }
-    if let Some(uuid) = profile_account(store, &args.host_alias, &args.profile)? {
-        if !is_api_key_account(&uuid) {
-            return Err(login_profile_taken(args));
-        }
+    let previous = profile_account(store, &args.host_alias, &args.profile)?;
+    if previous.as_deref().is_some_and(|u| !is_api_key_account(u)) {
+        return Err(login_profile_taken(args));
     }
     verify_key(http, key).await?;
 
@@ -1460,6 +1459,32 @@ async fn add_api_key(
     // empty there must not erase the limit its owner set.
     if args.daily_limit_usd.is_some() {
         set_daily_limit(&s, &uuid, limit)?;
+    }
+    // A new key under the same profile name is the documented way to
+    // rotate one, and a key's account is its hash: what the person set on
+    // the old key's account (the daily limit, the nickname) follows the
+    // profile to the new one unless the request says otherwise (review
+    // w07-2: the profile silently lost its cap). The old account goes once
+    // no login lists it.
+    if let Some(old) = previous.filter(|old| *old != uuid) {
+        if args.daily_limit_usd.is_none() && daily_limit_usd(&s, &uuid).is_none() {
+            if let Some(kept) = daily_limit_usd(&s, &old) {
+                set_daily_limit(&s, &uuid, Some(kept))?;
+            }
+        }
+        if nickname.is_none() {
+            let accounts = s.list_accounts()?;
+            let nick = |id: &str| {
+                accounts
+                    .iter()
+                    .find(|a| a.uuid == id)
+                    .and_then(|a| a.nickname.clone())
+            };
+            if let (None, Some(kept)) = (nick(&uuid), nick(&old)) {
+                s.set_account_nickname(&uuid, Some(&kept))?;
+            }
+        }
+        sweep_unused_accounts(&s)?;
     }
     let limit = daily_limit_usd(&s, &uuid);
     Ok(ApiKeyAdded {

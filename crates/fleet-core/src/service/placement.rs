@@ -63,6 +63,12 @@ pub const UNKNOWN_HEADROOM: f64 = 50.0;
 /// usage reading lags the sessions placement just started, so without it
 /// every run a mission starts in one pass lands on the same top login.
 pub const SESSION_PENALTY: f64 = 5.0;
+/// The most a login loses for its live sessions. The penalty covers the lag
+/// between a start and the next usage reading, which already counts what
+/// long-running sessions spend: uncapped, an account at 20% with sixteen
+/// parked sessions lost to one at 89% and about to cross the pause line
+/// (review w08-2).
+pub const SESSION_PENALTY_MAX: f64 = 15.0;
 
 /// One login on a host, as placement sees it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -184,7 +190,7 @@ impl Placement {
 }
 
 /// PURE: why a whole host is left out, or `None`.
-fn host_out(h: &HostFacts, want: &Want) -> Option<String> {
+fn host_out(h: &HostFacts, want: &Want, repo_filter: bool) -> Option<String> {
     if want.not_host.as_deref() == Some(h.alias.as_str()) {
         return Some("the host the work is leaving".into());
     }
@@ -197,7 +203,7 @@ fn host_out(h: &HostFacts, want: &Want) -> Option<String> {
     if let Some(why) = &h.loaded {
         return Some(format!("host is loaded ({})", why.replace('_', " ")));
     }
-    if h.has_repo == Some(false) {
+    if repo_filter && h.has_repo == Some(false) {
         return Some("the project has never run on this host".into());
     }
     if h.logins.is_empty() {
@@ -244,11 +250,33 @@ pub fn rank(hosts: &[HostFacts], want: &Want, pause_at: f64) -> Placement {
     // (conflicted, score, host order, login order) so a flagged login
     // comes last and a tie keeps the listed order.
     let mut scored: Vec<(bool, f64, usize, usize, Candidate)> = Vec::new();
+    let wanted = |h: &HostFacts| want.hosts.as_ref().is_none_or(|l| l.contains(&h.alias));
+    // "Has run the project" is judged among the hosts this pick may use: a
+    // project that ran only on a host outside the grant (or a hidden one)
+    // must not rule out every host inside it (review w08-1).
+    let repo_filter = hosts.iter().any(|h| wanted(h) && h.has_repo == Some(true));
+    if !repo_filter && hosts.iter().any(|h| wanted(h) && h.has_repo == Some(false)) {
+        out.note =
+            Some("none of these hosts has run this project yet; any of them can take it".into());
+    }
+    // A host the caller asked for that placement has no facts on gets a
+    // line too, so "nothing fits" never comes back without a reason
+    // (review w08-7).
+    for alias in want.hosts.iter().flatten() {
+        if !hosts.iter().any(|h| &h.alias == alias) {
+            out.excluded.push(Excluded {
+                host_alias: alias.clone(),
+                profile: None,
+                host: true,
+                why: "host not known, hidden or outside your organisation".into(),
+            });
+        }
+    }
     for (hi, h) in hosts.iter().enumerate() {
-        if want.hosts.as_ref().is_some_and(|l| !l.contains(&h.alias)) {
+        if !wanted(h) {
             continue;
         }
-        if let Some(why) = host_out(h, want) {
+        if let Some(why) = host_out(h, want, repo_filter) {
             out.excluded.push(Excluded {
                 host_alias: h.alias.clone(),
                 profile: None,
@@ -256,6 +284,20 @@ pub fn rank(hosts: &[HostFacts], want: &Want, pause_at: f64) -> Placement {
                 why,
             });
             continue;
+        }
+        if let Some(Some(p)) = &want.profile {
+            if !h
+                .logins
+                .iter()
+                .any(|l| l.profile.as_deref() == Some(p.as_str()))
+            {
+                out.excluded.push(Excluded {
+                    host_alias: h.alias.clone(),
+                    profile: Some(p.clone()),
+                    host: false,
+                    why: format!("no login named {p} on the host"),
+                });
+            }
         }
         for (li, l) in h.logins.iter().enumerate() {
             if want.profile.as_ref().is_some_and(|p| *p != l.profile) {
@@ -291,7 +333,7 @@ pub fn rank(hosts: &[HostFacts], want: &Want, pause_at: f64) -> Placement {
             }
             let mut score = headroom - 0.25 * cpu - 0.15 * mem_used;
             if l.live_sessions > 0 {
-                score -= SESSION_PENALTY * f64::from(l.live_sessions);
+                score -= (SESSION_PENALTY * f64::from(l.live_sessions)).min(SESSION_PENALTY_MAX);
                 reasons.push(match l.live_sessions {
                     1 => "1 session already on the account".into(),
                     n => format!("{n} sessions already on the account"),
@@ -414,8 +456,9 @@ pub fn facts_on(
                 .and_then(|r| {
                     account_limits::used_pct_on(&r.usage, Some(r.fetched_at), now, launch_model)
                 });
-            let daily =
-                account_limits::daily_limit_hit(s, &l.account_uuid, now).is_ok_and(|d| d.is_some());
+            // A failed read counts as spent, as everywhere else (review
+            // w08-8): the hard cap fails closed.
+            let daily = account_limits::daily_spent(s, &l.account_uuid, now);
             logins.push(LoginFacts {
                 signed_out_since: h
                     .signed_out_logins

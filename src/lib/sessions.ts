@@ -1246,16 +1246,26 @@ export async function queuePrompt(
   sessionId: number,
   prompt: string,
   timing: SendLaterTiming = {},
+  opts: { clientMsgId?: string } = {},
 ): Promise<Result<QueuePromptResult>> {
   const args: Record<string, unknown> = { session_id: sessionId, prompt };
   // Only what is set goes on the wire, so an older hub reads the call it knows.
   if (timing.notBefore !== undefined) args.not_before = Math.floor(timing.notBefore);
   if (timing.untilLimitReset) args.until_limit_reset = true;
   if (timing.skipIfArchived) args.skip_if_archived = true;
+  // A caller that holds the id itself (Send later, whose "In 1 hour" is a
+  // new `not_before` on every press and so a new key here, review w01-1)
+  // repeats its own call; the map below is for callers that keep nothing.
+  if (opts.clientMsgId) {
+    return invokeCmd<QueuePromptResult>('queue_prompt', { args: { ...args, client_msg_id: opts.clientMsgId } });
+  }
   const key = JSON.stringify(args);
   const now = Date.now();
   for (const [k, v] of queueAttempts) if (now - v.at > QUEUE_RETRY_MS) queueAttempts.delete(k);
   const attempt = queueAttempts.get(key) ?? { id: newClientMsgId(), at: now };
+  // Every use counts: the hub replays the id for ten minutes from its last
+  // sighting, so the id must not be forgotten ten minutes after the FIRST.
+  attempt.at = now;
   queueAttempts.set(key, attempt);
   const r = await invokeCmd<QueuePromptResult>('queue_prompt', { args: { ...args, client_msg_id: attempt.id } });
   if (r.ok) queueAttempts.delete(key);

@@ -115,6 +115,78 @@ fn a_down_loaded_or_claude_less_host_and_a_project_less_one_are_left_out() {
     assert!(p.excluded.iter().all(|e| e.host));
 }
 
+/// Review w08-1: the "has run the project" filter is judged among the
+/// hosts the pick may use. A project that ran only on a host outside the
+/// grant leaves the grant's hosts in, with a note.
+#[test]
+fn grant_hosts_that_never_ran_the_project_still_rank() {
+    let mut mac = host("mac", None, None, vec![login(None, "M", Some(1.0))]);
+    mac.has_repo = Some(true);
+    let mut htz = host("htz", None, None, vec![login(None, "H", Some(60.0))]);
+    htz.has_repo = Some(false);
+    let mut vm2 = host("vm2", None, None, vec![login(None, "V", Some(10.0))]);
+    vm2.has_repo = Some(false);
+    let hosts = [mac, htz, vm2];
+    let want = Want {
+        hosts: Some(vec!["htz".into(), "vm2".into()]),
+        ..Default::default()
+    };
+    let p = rank(&hosts, &want, 90.0);
+    assert_eq!(places(&p), vec![("vm2".into(), None), ("htz".into(), None)]);
+    assert!(p.excluded.is_empty(), "{:?}", p.excluded);
+    assert!(p.note.as_deref().is_some_and(|n| n.contains("any of them")));
+    // With no grant, mac has run it and the others are left out as before.
+    let p = rank(&hosts, &Want::default(), 90.0);
+    assert_eq!(places(&p), vec![("mac".into(), None)]);
+    assert_eq!(p.note, None);
+}
+
+/// Review w08-2: the live-session penalty is capped, so a low-use account
+/// with many parked sessions still beats one about to hit the pause line.
+#[test]
+fn many_parked_sessions_do_not_send_work_to_an_account_near_the_line() {
+    let mut busy = login(None, "A", Some(20.0));
+    busy.live_sessions = 16;
+    let near = login(None, "B", Some(89.0));
+    let p = rank(
+        &[
+            host("a", None, None, vec![busy]),
+            host("b", None, None, vec![near]),
+        ],
+        &Want::default(),
+        90.0,
+    );
+    assert_eq!(places(&p)[0], ("a".into(), None));
+}
+
+/// Review w08-7: a host or login the caller asked for that placement does
+/// not know gets a line in `excluded`.
+#[test]
+fn an_asked_for_host_or_login_nobody_knows_is_named() {
+    let hosts = [host("a", None, None, vec![login(None, "A", Some(1.0))])];
+    let want = Want {
+        hosts: Some(vec!["mac".into()]),
+        ..Default::default()
+    };
+    let p = rank(&hosts, &want, 90.0);
+    assert!(p.candidates.is_empty());
+    assert_eq!(p.excluded.len(), 1);
+    assert!(p.excluded[0].host && p.excluded[0].host_alias == "mac");
+    assert!(
+        p.excluded[0].why.contains("not known"),
+        "{}",
+        p.excluded[0].why
+    );
+    let want = Want {
+        profile: Some(Some("work".into())),
+        ..Default::default()
+    };
+    let p = rank(&hosts, &want, 90.0);
+    assert!(p.candidates.is_empty());
+    assert_eq!(p.excluded[0].why, "no login named work on the host");
+    assert_eq!(p.excluded[0].profile.as_deref(), Some("work"));
+}
+
 #[test]
 fn a_signed_out_spent_or_over_the_line_login_is_left_out_with_its_reason() {
     let mut out = login(None, "A", Some(1.0));
