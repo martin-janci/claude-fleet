@@ -374,7 +374,9 @@ impl FleetTools {
         that project; logins that are signed in, under accounts.pause_at and \
         within their daily limit. Ranks by account headroom, then idle CPU \
         and free memory. hosts limits it to those (a mission's grant), \
-        profile to one login (\"\" = each host's own). Returns \
+        profile to one login (\"\" = each host's own). item_id (with \
+        project_id) leaves out a host that would file the session under \
+        another org than the item's. Returns \
         {pause_at_pct, candidates:[{host_alias, profile?, account_uuid, \
         email?, used_pct?, cpu_pct?, mem_avail_pct?, score, reasons}], \
         excluded:[{host_alias, profile?, host, why}], note?}. Read-only; \
@@ -405,6 +407,13 @@ impl FleetTools {
             Some(asked) => asked.into_iter().filter(|h| seen.contains(h)).collect(),
             None => seen,
         });
+        // An item of an org the caller does not see is not weighed.
+        if let Some(item) = p.item_id {
+            let item_org = s.item_org(item).map_err(to_mcp_err)?;
+            if !org.sees_org(item_org) {
+                p.item_id = None;
+            }
+        }
         ok_json_compact(&crate::service::placement::suggest(&s, &p, now).map_err(to_mcp_err)?)
     }
 

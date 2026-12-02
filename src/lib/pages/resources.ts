@@ -344,13 +344,17 @@ export function removedLine(m: RemovedMember, now: number): string {
 export interface OrgAccount {
   name: string;
   seat_tier?: string;
+  /** `alias` for a host's own login, `alias · profile` for a profile's. */
   hosts: string[];
+  /** The org forbids this account (review w43-5); absent from an older hub. */
+  forbidden?: boolean;
 }
 
 /** "ops@acme.dev (max) · on hetzner-a". */
 export function accountLine(a: OrgAccount): string {
   const name = a.seat_tier ? `${a.name} (${a.seat_tier})` : a.name;
-  return a.hosts.length ? `${name} · on ${a.hosts.join(', ')}` : name;
+  const line = a.hosts.length ? `${name} · on ${a.hosts.join(', ')}` : name;
+  return a.forbidden ? `${line} · forbidden for this org` : line;
 }
 
 /** One person's share of an org's spend (`service::org_spend::PersonSpend`);

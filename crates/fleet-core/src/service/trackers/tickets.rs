@@ -1048,7 +1048,7 @@ pub(crate) fn seen_place(
             } else {
                 format!("{prefix}-*")
             };
-            (s.last_place_for_prefix(&prefix)?, label)
+            (s.last_place_for_prefix(&prefix, item_org)?, label)
         }
     };
     Ok((rule, seen, label))
@@ -1078,14 +1078,36 @@ pub(crate) fn seen_host(
 /// itself, on its own login, when placement has no candidate (no readings,
 /// every login spent: the start's own refusals say why); `None` only when
 /// no host has run it.
+///
+/// A ticket of an org (`item_org`) is ranked only among the hosts where its
+/// session would be that org's or nobody's: placement does not judge orgs,
+/// and a freer login on another org's host won the rank only for the start
+/// to be refused as cross-org while a fitting host stood by (review w43-1).
+/// When no host fits, the rank is unfiltered and the start's own refusal
+/// says why.
 pub(crate) fn placed_host(
     s: &Store,
     project_id: i64,
     seen: Option<String>,
+    item_org: Option<i64>,
 ) -> Option<(String, Option<String>)> {
     let seen = seen?;
+    let fits = item_org.and_then(|org| {
+        let fit: Vec<String> = s
+            .list_hosts()
+            .ok()?
+            .into_iter()
+            .map(|h| h.alias)
+            .filter(|h| {
+                s.org_for_new_session(h, project_id)
+                    .is_ok_and(|o| o.is_none_or(|o| o == org))
+            })
+            .collect();
+        (!fit.is_empty()).then_some(fit)
+    });
     let want = crate::service::placement::Want {
         prefer_host: Some(seen.clone()),
+        hosts: fits,
         ..Default::default()
     };
     crate::service::placement::suggest_with(
@@ -1235,7 +1257,7 @@ pub fn plan_resolved(
             // may rank below another one: the rule's login is named for it
             // (review w06-1).
             seen if scope.bound_org().is_some() || rule_names_host => seen.map(|h| (h, None)),
-            seen => placed_host(&s, project_id, seen),
+            seen => placed_host(&s, project_id, seen, item_org),
         } {
             Some((h, profile)) => {
                 placed_profile = profile;

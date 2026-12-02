@@ -537,12 +537,31 @@ impl Store {
         let rows = stmt.query_map(rusqlite::params![org, since_day], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
         })?;
-        rows.collect()
+        let mut out: std::collections::BTreeMap<i64, i64> = rows.collect::<Result<_, _>>()?;
+        // Fleet's own `claude -p` runs for the org are nobody's (w43-3).
+        let aux: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(cost_micros), 0) FROM aux_usage \
+             WHERE org_id = ?1 AND at >= ?2 * 86400",
+            rusqlite::params![org, since_day],
+            |r| r.get(0),
+        )?;
+        if aux > 0 {
+            *out.entry(0).or_default() += aux;
+        }
+        Ok(out)
     }
 
     /// Each org's LIVE spend (backfill rows left out: that is history a
     /// first read booked, not spend in the window) in micro-USD, summed over
     /// `since_day..` (UTC day numbers): `org id → cost_micros`.
+    ///
+    /// With the `claude -p` runs fleet starts on its own for the org
+    /// (`aux_usage`: a mission's planner, headless checks, drafts and
+    /// summaries). They are real spend with an `org_id`, and without them
+    /// the org page, both budgets and the pace day left them out while the
+    /// Runs page listed their cost (review w43-3). An aux row's org is the
+    /// TICKET's (`item_org`) where it has one; a session row's is the
+    /// session's.
     pub fn org_live_cost_since(
         &self,
         since_day: i64,
@@ -554,11 +573,25 @@ impl Store {
         let rows = stmt.query_map(rusqlite::params![since_day], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
         })?;
-        rows.collect()
+        let mut out: std::collections::BTreeMap<i64, i64> = rows.collect::<Result<_, _>>()?;
+        let mut aux = self.conn.prepare_cached(
+            "SELECT org_id, SUM(cost_micros) FROM aux_usage \
+             WHERE org_id IS NOT NULL AND at >= ?1 * 86400 \
+             GROUP BY org_id HAVING SUM(cost_micros) > 0",
+        )?;
+        let rows = aux.query_map(rusqlite::params![since_day], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (org, micros) = row?;
+            *out.entry(org).or_default() += micros;
+        }
+        Ok(out)
     }
 
     /// One org's LIVE spend per UTC day over `since_day..`, in micro-USD:
-    /// `day → cost_micros`, days with no row left out.
+    /// `day → cost_micros`, days with no row left out. Fleet's own runs for
+    /// the org included ([`Self::org_live_cost_since`]).
     pub fn org_live_cost_by_day(
         &self,
         org: i64,
@@ -571,7 +604,20 @@ impl Store {
         let rows = stmt.query_map(rusqlite::params![org, since_day], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
         })?;
-        rows.collect()
+        let mut out: std::collections::BTreeMap<i64, i64> = rows.collect::<Result<_, _>>()?;
+        let mut aux = self.conn.prepare_cached(
+            "SELECT at / 86400, SUM(cost_micros) FROM aux_usage \
+             WHERE org_id = ?1 AND at >= ?2 * 86400 \
+             GROUP BY at / 86400 HAVING SUM(cost_micros) > 0",
+        )?;
+        let rows = aux.query_map(rusqlite::params![org, since_day], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (day, micros) = row?;
+            *out.entry(day).or_default() += micros;
+        }
+        Ok(out)
     }
 
     /// Add `t` to one `usage_daily` row, keyed `(day, host_alias, backfill)`.

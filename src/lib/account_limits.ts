@@ -6,7 +6,7 @@ import { get, writable } from 'svelte/store';
 import { accounts, accountsForbiddenFor } from './accounts';
 import { modelFamily } from './attention';
 import { hosts } from './hosts';
-import { orgs, projectOrgId } from './orgs';
+import { orgs, projectOrgId, sessionOrgOn } from './orgs';
 import { projects } from './projects';
 import { invokeCmd, type Result } from './result';
 import { formatResetShort, leftOfUsed } from './account_usage';
@@ -116,16 +116,39 @@ export function waitOut(sessionId: number, resetsAt: number): void {
   waitingOut.update((m) => new Map(m).set(sessionId, resetsAt));
 }
 
+/** The accounts a start of `project` on `hostAlias` may not use, as the
+ *  hub's `forbidden_accounts_on` answers: those the project forbids itself
+ *  or through its own org, plus those the org a session there would be
+ *  filed under forbids (`sessionOrgOn`: the best rule, else the host's org).
+ *  Pure, for a component that reads the stores reactively. */
+export function forbiddenAccountsOn(
+  project: { id: number; owner: string; repo: string; base_path: string },
+  hostAlias: string | null | undefined,
+  accountList: Parameters<typeof accountsForbiddenFor>[1],
+  hostList: readonly { alias: string; org_id?: number | null }[],
+  orgList: Parameters<typeof projectOrgId>[1],
+): string[] {
+  const own = accountsForbiddenFor(project.id, accountList, projectOrgId(project, orgList));
+  if (!hostAlias) return own;
+  const hostOrg = hostList.find((h) => h.alias === hostAlias)?.org_id ?? null;
+  const there = sessionOrgOn(project, hostAlias, hostOrg, orgList);
+  if (there == null) return own;
+  return [...new Set([...own, ...accountsForbiddenFor(project.id, accountList, there)])];
+}
+
 /** The accounts the project forbids, itself or through its org, from the
  *  accounts, projects and orgs stores, plus those the org the session is
- *  filed under on its host forbids (its `org_id`, else the host's): the
- *  hub's `forbidden_accounts_on` counts that org too, so a switch the
- *  project's own org allows can still be refused there (review w10-4). */
+ *  filed under on its host forbids (its `org_id`, else the org a session of
+ *  the project would have there): the hub's `forbidden_accounts_on` counts
+ *  that org too, so a switch the project's own org allows can still be
+ *  refused there (review w10-4), and one the host's org alone would refuse
+ *  is allowed when a rule files the project elsewhere (review w43-4). */
 export function forbiddenOf(s: { project_id?: number | null; host_alias?: string; org_id?: number | null }): string[] {
   const projectId = s.project_id;
   if (projectId == null) return [];
   const list = get(accounts);
   const p = get(projects).find((t) => t.project.id === projectId)?.project;
+  if (p && s.org_id == null) return forbiddenAccountsOn(p, s.host_alias, list, get(hosts), get(orgs));
   const own = accountsForbiddenFor(projectId, list, p ? projectOrgId(p, get(orgs)) : null);
   const hostOrg = s.org_id ?? (s.host_alias ? (get(hosts).find((h) => h.alias === s.host_alias)?.org_id ?? null) : null);
   if (hostOrg == null) return own;
