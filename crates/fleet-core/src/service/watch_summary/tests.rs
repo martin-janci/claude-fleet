@@ -278,3 +278,36 @@ fn the_script_refuses_a_bad_model_or_profile_and_caps_the_excerpt() {
     assert!(s.len() < EXCERPT_MAX_BYTES * 2, "capped: {}", s.len());
     assert!(s.contains("--model 'haiku'"));
 }
+
+/// Review w14-8: a window larger than the byte budget keeps its newest
+/// whole turns and says that older ones were left out.
+#[test]
+fn a_window_over_the_budget_keeps_the_newest_turns_and_says_so() {
+    let turns = vec![
+        turn("2026-10-08T13:25:00Z", "first ask", "first reply"),
+        turn("2026-10-08T13:30:00Z", "second ask", "second reply"),
+        turn("2026-10-08T13:35:00Z", "third ask", "third reply"),
+    ];
+    let (all, n) = excerpt_since(&turns, T1320);
+    assert_eq!(n, 3);
+    assert_eq!(
+        excerpt_within(&turns, T1320, all.len()),
+        (all.clone(), 3, false),
+        "it fits: the same text, nothing left out"
+    );
+    let (text, kept, left_out) = excerpt_within(&turns, T1320, all.len() - 1);
+    assert_eq!((kept, left_out), (2, true));
+    assert!(!text.contains("first ask"), "{text}");
+    assert!(
+        text.contains("second ask") && text.contains("third ask"),
+        "{text}"
+    );
+    // The newest turn is kept even when it alone is over the budget.
+    let (text, kept, left_out) = excerpt_within(&turns, T1320, 1);
+    assert_eq!((kept, left_out), (1, true));
+    assert!(text.contains("third ask"), "{text}");
+    assert_eq!(
+        excerpt_within(&turns, T1320 + 3_600, 100),
+        (String::new(), 0, false)
+    );
+}
