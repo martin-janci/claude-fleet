@@ -23,7 +23,7 @@ impl FleetTools {
         Parameters(args): Parameters<search::SearchArgs>,
     ) -> Result<CallToolResult, McpError> {
         let view = self.view_scope(&caller)?;
-        let page = search::search(&self.store, &view, &args).map_err(to_mcp_err)?;
+        let page = search::search(self.reader(), &view, &args).map_err(to_mcp_err)?;
         ok_json_compact(&page)
     }
 }

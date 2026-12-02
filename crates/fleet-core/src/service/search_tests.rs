@@ -183,19 +183,27 @@ fn transcript_chunks_are_found_and_pruned() {
         .unwrap();
     }
     let view = ViewScope::internal();
-    let p = search(
-        &st,
-        &view,
-        &SearchArgs {
-            query: "token refresh".into(),
-            kinds: vec!["transcript".into()],
-            limit: None,
-        },
-    )
-    .unwrap();
+    let transcripts = SearchArgs {
+        query: "token refresh".into(),
+        kinds: vec!["transcript".into()],
+        limit: None,
+    };
+    // Off (the default): a chunk a pass in flight left behind is not served.
+    let p = search(&st, &view, &transcripts).unwrap();
+    assert!(!p.transcripts_indexed, "off by default");
+    assert!(p.hits.is_empty(), "{:?}", kinds_of(&p));
+    assert!(search(&st, &view, &args("refresh"))
+        .unwrap()
+        .hits
+        .is_empty());
+    st.lock()
+        .unwrap()
+        .set_setting("search.index_transcripts", "true")
+        .unwrap();
+    let p = search(&st, &view, &transcripts).unwrap();
     assert_eq!(p.hits.len(), 1);
     assert_eq!(p.hits[0].session_id, Some(sid));
-    assert!(!p.transcripts_indexed, "off by default");
+    assert!(p.transcripts_indexed);
     {
         let s = st.lock().unwrap();
         assert_eq!(s.prune_transcript_chunks(60).unwrap(), 1);
@@ -233,4 +241,104 @@ fn fts_query_quotes_every_word_as_a_prefix() {
         Some("\"say\"* AND \"hi\"* AND \"OR\"* AND \"x\"*")
     );
     assert_eq!(fts_query("  - * "), None);
+}
+
+fn journal_row(st: &Mutex<Store>, claude_id: &str, kind: &str, body: &str) {
+    st.lock()
+        .unwrap()
+        .conn_for_test()
+        .execute(
+            "INSERT INTO work_journal (claude_session_id, at, kind, source, body) \
+             VALUES (?1, 5, ?2, 'test', ?3)",
+            rusqlite::params![claude_id, kind, body],
+        )
+        .unwrap();
+}
+
+/// w12-1: a journal doc names a conversation only. With no session row and
+/// no recorded owner, `sees_past_conversation` passes it ("nothing
+/// recorded"); a keyword search must not.
+#[test]
+fn a_journal_hit_of_an_unowned_conversation_is_not_served_to_another_person() {
+    let (st, _) = world();
+    journal_row(
+        &st,
+        "c-gone",
+        "conversation",
+        "rotate the zebra credentials",
+    );
+    let journal = SearchArgs {
+        query: "zebra".into(),
+        kinds: vec!["journal".into()],
+        limit: None,
+    };
+    let p = search(&st, &stranger(&st), &journal).unwrap();
+    assert!(p.hits.is_empty(), "{:?}", kinds_of(&p));
+    // The hub's own reader still finds it.
+    assert_eq!(
+        search(&st, &ViewScope::internal(), &journal)
+            .unwrap()
+            .hits
+            .len(),
+        1
+    );
+}
+
+/// w12-7: a journal hit of a conversation whose session lives opens that
+/// session, and passes that session's fence.
+#[test]
+fn a_journal_hit_names_its_conversations_session() {
+    let (st, sid) = world();
+    st.lock()
+        .unwrap()
+        .conn_for_test()
+        .execute(
+            "INSERT INTO conversations (session_id, claude_session_id, started_at, start_source) \
+             VALUES (?1, 'c-old', 1, 'startup')",
+            [sid],
+        )
+        .unwrap();
+    journal_row(
+        &st,
+        "c-old",
+        "handover",
+        "the quokka migration is half done",
+    );
+    let p = search(&st, &ViewScope::internal(), &args("quokka")).unwrap();
+    assert_eq!(p.hits.len(), 1, "{:?}", kinds_of(&p));
+    assert_eq!(p.hits[0].session_id, Some(sid));
+    // An unclaimed row is not the stranger's, and neither is its journal.
+    assert!(search(&st, &stranger(&st), &args("quokka"))
+        .unwrap()
+        .hits
+        .is_empty());
+}
+
+/// w12-3: the caller's own matches are found when a whole first page of
+/// better-ranked matches is fenced out.
+#[test]
+fn a_fenced_out_first_page_does_not_read_as_nothing() {
+    let (st, _) = world();
+    // Journal rows nobody but the hub's reader may see, ranked first by
+    // their dates; one task anyone in the org may see.
+    {
+        let s = st.lock().unwrap();
+        for i in 0..12 {
+            s.conn_for_test()
+                .execute(
+                    "INSERT INTO work_journal (claude_session_id, at, kind, source, body) \
+                     VALUES (?1, 9000000000, 'handover', 'test', 'faktur')",
+                    [format!("c-x{i}")],
+                )
+                .unwrap();
+        }
+    }
+    let one = SearchArgs {
+        query: "faktur".into(),
+        kinds: Vec::new(),
+        limit: Some(1),
+    };
+    let p = search(&st, &stranger(&st), &one).unwrap();
+    assert_eq!(p.hits.len(), 1, "{:?}", kinds_of(&p));
+    assert_eq!(p.hits[0].kind, "item");
 }

@@ -123,6 +123,7 @@ async fn a_pass_indexes_new_text_and_resumes_where_it_stopped() {
     let sid = {
         let s = st.lock().unwrap();
         s.upsert_host("h1").unwrap();
+        s.set_setting("search.index_transcripts", "true").unwrap();
         let sid = s
             .upsert_session("dev", "h1", None, None, 1, 1, "running", None)
             .unwrap();
@@ -175,4 +176,27 @@ async fn a_pass_indexes_new_text_and_resumes_where_it_stopped() {
     // Turned off: every chunk and cursor goes.
     assert_eq!(s.clear_transcript_chunks().unwrap(), 2);
     assert!(s.transcript_cursors().unwrap().is_empty());
+}
+
+#[test]
+fn a_line_longer_than_the_read_is_stepped_over() {
+    let chunk = |offset: i64, size: i64, bytes: &[u8]| FileChunk {
+        source: "c-1.jsonl".into(),
+        offset,
+        size,
+        bytes: bytes.to_vec(),
+    };
+    // No newline in the read and more of the file follows: one line longer
+    // than the cap. The cursor moves by what was read.
+    let read = chunk(100, 1_000, b"AAAAAAAA");
+    let (_, consumed) = pieces(&read.bytes, read.offset, 0, 10);
+    assert_eq!(consumed, 0);
+    assert_eq!(cursor_step(&read, consumed), 8);
+    // A half-written last line (the read reaches the end) waits.
+    let read = chunk(100, 108, b"AAAAAAAA");
+    assert_eq!(cursor_step(&read, 0), 0);
+    // Complete lines move the cursor by themselves only.
+    let read = chunk(0, 1_000, b"x\nyy");
+    let (_, consumed) = pieces(&read.bytes, read.offset, 0, 10);
+    assert_eq!(cursor_step(&read, consumed), 2);
 }

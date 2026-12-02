@@ -239,6 +239,22 @@ pub fn pieces(bytes: &[u8], start: i64, since: i64, now: i64) -> (Vec<(i64, Stri
     (out, complete as i64)
 }
 
+/// How far the cursor moves after a read whose complete lines were
+/// `consumed` bytes. A read with no newline in it while more of the file
+/// follows is one line longer than the cap (a pasted image is megabytes of
+/// base64 on one line): step over what was read, or the pass reads the same
+/// bytes for ever and nothing after that line is indexed (w12-4). The next
+/// read starts mid-line; its first fragment does not parse and is skipped.
+/// A half-written last line (the read reaches the file's end) still waits.
+pub(crate) fn cursor_step(read: &FileChunk, consumed: i64) -> i64 {
+    let len = read.bytes.len() as i64;
+    if consumed == 0 && len > 0 && read.offset + len < read.size {
+        len
+    } else {
+        consumed
+    }
+}
+
 async fn run_script(
     exec: &dyn SshExec,
     host: &str,
@@ -314,6 +330,11 @@ pub async fn index_host(
     let reads = parse_output(&stdout);
     let s = lock(store)?;
     s.atomically(|s| {
+        // Turned off while the script ran: write nothing after the clear,
+        // which runs once per process (w12-5).
+        if !settings::get_bool(s, settings::SEARCH_INDEX_TRANSCRIPTS) {
+            return Ok(0);
+        }
         let mut written = 0;
         for t in &targets {
             let Some(read) = reads.get(&t.session_id) else {
@@ -336,7 +357,12 @@ pub async fn index_host(
                 })?;
                 written += 1;
             }
-            s.set_transcript_cursor(t.session_id, &read.source, read.offset + consumed, now)?;
+            s.set_transcript_cursor(
+                t.session_id,
+                &read.source,
+                read.offset + cursor_step(read, consumed),
+                now,
+            )?;
         }
         Ok(written)
     })
@@ -371,9 +397,11 @@ pub fn spawn_index(store: &Arc<Mutex<Store>>, ssh: &Arc<SshClient>) {
         Err(_) => return,
     };
     if !enabled {
-        // Once per process while off: the chunks of a previous "on" go.
-        if !CLEARED.swap(true, Ordering::SeqCst) {
-            if let Ok(s) = store.lock() {
+        // While off: the chunks of a previous "on" go, and so do those a
+        // pass that was in flight wrote after the first clear.
+        if let Ok(s) = store.lock() {
+            let first = !CLEARED.swap(true, Ordering::SeqCst);
+            if first || s.has_transcript_chunks().unwrap_or(false) {
                 if let Err(e) = s.clear_transcript_chunks() {
                     tracing::warn!(error = %e.message, "clearing indexed transcript text failed");
                 }

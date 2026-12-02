@@ -48,12 +48,18 @@ pub struct TranscriptChunk<'a> {
 impl Store {
     /// Up to `limit` docs matching `fts_query` (an FTS5 expression the
     /// service built), best first, of the `kinds` given (every kind when
-    /// empty).
+    /// empty), after skipping the `offset` best.
+    ///
+    /// Two steps in one statement (w12-2): the inner query ranks and cuts
+    /// the page, and only that page's rows are highlighted and snippeted.
+    /// In one step SQLite sorts in a temp b-tree AFTER computing both
+    /// functions for every match, which is seconds on a transcript index.
     pub fn search_docs_matching(
         &self,
         fts_query: &str,
         kinds: &[&str],
         limit: usize,
+        offset: usize,
     ) -> Result<Vec<SearchDocHit>, IpcError> {
         let open = MARK_OPEN.to_string();
         let close = MARK_CLOSE.to_string();
@@ -61,18 +67,32 @@ impl Store {
         // bound, never spliced.
         let kinds_json = serde_json::to_string(kinds).unwrap_or_else(|_| "[]".into());
         let mut stmt = self.conn.prepare_cached(
-            "SELECT d.id, d.kind, d.ref, d.session_id, d.claude_session_id, d.item_id, \
+            "WITH top AS MATERIALIZED ( \
+               SELECT search_fts.rowid AS id, bm25(search_fts, 4.0, 1.0) AS rank, d.at AS at \
+                 FROM search_fts JOIN search_docs d ON d.id = search_fts.rowid \
+                WHERE search_fts MATCH ?1 \
+                  AND (json_array_length(?4) = 0 OR d.kind IN (SELECT value FROM json_each(?4))) \
+                ORDER BY rank, d.at DESC \
+                LIMIT ?5 OFFSET ?6) \
+             SELECT d.id, d.kind, d.ref, d.session_id, d.claude_session_id, d.item_id, \
                     highlight(search_fts, 0, ?2, ?3), \
                     snippet(search_fts, 1, ?2, ?3, '…', 16), \
-                    d.at, bm25(search_fts, 4.0, 1.0) AS rank \
-               FROM search_fts JOIN search_docs d ON d.id = search_fts.rowid \
+                    d.at, top.rank \
+               FROM top \
+               JOIN search_fts ON search_fts.rowid = top.id \
+               JOIN search_docs d ON d.id = top.id \
               WHERE search_fts MATCH ?1 \
-                AND (json_array_length(?4) = 0 OR d.kind IN (SELECT value FROM json_each(?4))) \
-              ORDER BY rank, d.at DESC \
-              LIMIT ?5",
+              ORDER BY top.rank, top.at DESC",
         )?;
         let rows = stmt.query_map(
-            rusqlite::params![fts_query, open, close, kinds_json, limit as i64],
+            rusqlite::params![
+                fts_query,
+                open,
+                close,
+                kinds_json,
+                limit as i64,
+                offset as i64
+            ],
             |r| {
                 Ok(SearchDocHit {
                     id: r.get(0)?,
@@ -132,6 +152,33 @@ impl Store {
         Ok(self.conn.execute(
             "DELETE FROM search_docs WHERE kind = 'transcript' AND claude_session_id = ?1",
             [claude_session_id],
+        )?)
+    }
+
+    /// The session an indexed conversation belongs to (`conversations`,
+    /// newest first), when its row is still there.
+    pub fn conversation_session_id(
+        &self,
+        claude_session_id: &str,
+    ) -> Result<Option<i64>, IpcError> {
+        use rusqlite::OptionalExtension;
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT session_id FROM conversations WHERE claude_session_id = ?1 \
+                  ORDER BY started_at DESC LIMIT 1",
+                [claude_session_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Does the index hold a transcript chunk?
+    pub fn has_transcript_chunks(&self) -> Result<bool, IpcError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM search_docs WHERE kind = 'transcript')",
+            [],
+            |r| r.get(0),
         )?)
     }
 
