@@ -41,6 +41,13 @@ pub async fn voice_claim(
     let source = cpal_source(session_id, Arc::clone(&emit));
     match backend.hub() {
         Some(hub) => {
+            // A hub this launch refused to use (no token, a locked keychain,
+            // plain http to a routable host) is not dialed for the
+            // microphone either (review w24-6): its config still holds the
+            // URL, and whatever answered there would get the PCM.
+            if let Some(refused) = hub.unavailable_error("voice_claim") {
+                return Err(refused);
+            }
             let cfg = hub.config();
             voice.claim_hub(&cfg.base_url, &cfg.token, session_id, source, &emit);
         }

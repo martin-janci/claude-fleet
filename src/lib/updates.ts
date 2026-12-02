@@ -136,6 +136,15 @@ export function nextCheckMs(u: DesktopUpdate | null): number {
   return Math.min(Math.max(secs, 3600), 86400) * 1000;
 }
 
+/** After the n-th failed check in a row: 1, 2, 5, 15 minutes, then the interval. */
+export function retryCheckMs(failures: number, u: DesktopUpdate | null): number {
+  const steps = [60_000, 120_000, 300_000, 900_000];
+  return steps[failures - 1] ?? nextCheckMs(u);
+}
+
+/** How long after a launch a first SUCCESSFUL check may still install on its own. */
+const AUTO_INSTALL_WINDOW_MS = 5 * 60_000;
+
 /**
  * Check after start-up has settled, then on the decision's interval.
  * `automatic` installs the first available in-place update it finds right
@@ -162,6 +171,8 @@ export function startUpdateChecks(firstDelayMs = 15_000): () => void {
       }, 2_000);
     },
   }).catch(() => null);
+  const started = Date.now();
+  let failures = 0;
   const run = async () => {
     if (stopped) return;
     const r = await checkForUpdate();
@@ -169,8 +180,18 @@ export function startUpdateChecks(firstDelayMs = 15_000): () => void {
     if (first && r.ok && u && u.mode === 'automatic' && u.status === 'update_available' && u.install === 'in_place') {
       void installUpdate();
     }
-    first = false;
-    if (!stopped) timer = setTimeout(run, nextCheckMs(u));
+    // A failed check (the VPN or Wi-Fi not up yet, a hub that is restarting)
+    // is asked again soon, not at the six-hour interval; and it does not use
+    // up the one automatic install, as long as the launch is still fresh: a
+    // late success must not restart the app under someone who is working.
+    if (r.ok) {
+      first = false;
+      failures = 0;
+    } else {
+      failures += 1;
+      if (Date.now() - started > AUTO_INSTALL_WINDOW_MS) first = false;
+    }
+    if (!stopped) timer = setTimeout(run, r.ok ? nextCheckMs(u) : retryCheckMs(failures, u));
   };
   timer = setTimeout(run, firstDelayMs);
   return () => {

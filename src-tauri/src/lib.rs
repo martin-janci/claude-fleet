@@ -86,6 +86,7 @@ pub fn run() {
         backfill_path_for_gui_launch();
     }
     backfill_locale_for_gui_launch();
+    bootstrap::env::exempt_loopback_from_proxy();
 
     let ssh_client = std::sync::Arc::new(fleet_core::ssh::SshClient::new());
     let ssh_client_for_exit = std::sync::Arc::clone(&ssh_client);
@@ -123,6 +124,7 @@ pub fn run() {
         shutdown: shutdown_for_exit,
     });
     let exit_cleanup_for_window = std::sync::Arc::clone(&exit_cleanup);
+    let exit_cleanup_for_setup = std::sync::Arc::clone(&exit_cleanup);
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -168,6 +170,13 @@ pub fn run() {
                 tracing::warn!(error = %e, "X-Fleet-Client not set");
             }
             app.manage(self_update::SelfUpdate::default());
+            // On Windows the updater plugin ends the process itself once the
+            // installer is started, so `RunEvent::Exit` never comes (w24-4).
+            app.manage(self_update::BeforeInstallerExit(std::sync::Arc::new({
+                let cleanup = std::sync::Arc::clone(&exit_cleanup_for_setup);
+                let handle = app.handle().clone();
+                move || cleanup.run(&handle)
+            })));
             let db_path = data_dir.join("state.db");
             let store = Store::open_with_bus(&db_path, bus).unwrap_or_else(|e| {
                 // Still a hard fail (the app can't run without its DB), but
@@ -180,9 +189,16 @@ pub fn run() {
                      state — hosts, projects and sessions are re-discovered \
                      on the next launch.",
                 );
-                panic!(
-                    "failed to open the claude-fleet database at {}: {e}{advice}",
-                    db_path.display()
+                // Said in a window, not only in a panic text (review w24-3):
+                // a release build has no console, and a launch from Finder
+                // or a menu has no terminal, so the person saw the icon
+                // bounce and nothing else, on every launch.
+                bootstrap::fatal::exit_with_message(
+                    &format!(
+                        "failed to open the claude-fleet database at {}: {e}{advice}",
+                        db_path.display()
+                    ),
+                    log_dir.as_deref(),
                 )
             });
             // SEC-11: the DB holds bearer tokens and account metadata in

@@ -8,10 +8,13 @@ import {
   dismissUpdate,
   dismissedUpdate,
   nextCheckMs,
+  retryCheckMs,
+  startUpdateChecks,
   type DesktopUpdate,
 } from './updates';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
+vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
 
 function u(over: Partial<DesktopUpdate> = {}): DesktopUpdate {
   return {
@@ -73,6 +76,40 @@ describe('bannerFor', () => {
   it('newer than the hub names the hub', () => {
     const r = bannerFor(u({ status: 'client_too_new', reason: 'the hub needs updating.', version: null }), null)!;
     expect(r).toEqual({ tone: 'warn', text: 'the hub needs updating.', action: null, dismissible: false });
+  });
+});
+
+describe('startUpdateChecks (w24-5)', () => {
+  it('retries a failed check on a short backoff, then the interval', () => {
+    expect([1, 2, 3, 4].map((n) => retryCheckMs(n, null))).toEqual([60_000, 120_000, 300_000, 900_000]);
+    expect(retryCheckMs(5, null)).toBe(nextCheckMs(null));
+  });
+
+  it('a check that fails at launch is asked again a minute later and may still install', async () => {
+    vi.useFakeTimers();
+    const calls: string[] = [];
+    let fail = true;
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      calls.push(cmd);
+      if (cmd === 'update_check') {
+        if (fail) throw { code: 'E_HUB_UNREACHABLE', message: 'refused' };
+        return u({ mode: 'automatic' });
+      }
+      return undefined;
+    });
+    const stop = startUpdateChecks(1_000);
+    try {
+      await vi.advanceTimersByTimeAsync(1_100);
+      expect(calls.filter((c) => c === 'update_check')).toHaveLength(1);
+      fail = false;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(calls.filter((c) => c === 'update_check')).toHaveLength(2);
+      expect(calls).toContain('update_install');
+    } finally {
+      stop();
+      vi.useRealTimers();
+      vi.mocked(invoke).mockReset();
+    }
   });
 });
 

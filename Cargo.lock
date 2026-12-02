@@ -786,6 +786,7 @@ dependencies = [
  "futures-util",
  "libc",
  "portable-pty",
+ "rfd",
  "security-framework",
  "serde",
  "serde_json",

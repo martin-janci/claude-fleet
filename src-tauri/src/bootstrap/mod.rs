@@ -4,6 +4,7 @@
 //! `lib.rs`, where `mcp::doc_gen` reads them.
 
 pub(crate) mod env;
+pub(crate) mod fatal;
 pub(crate) mod mcp;
 pub(crate) mod singleton;
 pub(crate) mod tasks;
