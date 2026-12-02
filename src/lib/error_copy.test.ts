@@ -34,6 +34,11 @@ describe('error copy', () => {
     expect(errorText({ code: 'E_TIMEOUT', message: 'x' })).toMatch(/^That took too long to answer\. It may have gone through/);
     expect(errorText({ code: 'E_HUB_TIMEOUT', message: 'x', details: { outcome_unknown: true } })).toContain('may have gone through');
     expect(errorText({ code: 'E_HUB_TIMEOUT', message: 'x', details: { outcome_unknown: false } })).toBe('The hub took too long to answer');
+    // Review w49-1: a write whose connection dropped after it went out.
+    expect(errorText({ code: 'E_HUB_UNREACHABLE', message: 'x', details: { outcome_unknown: true } })).toMatch(
+      /^Couldn't reach the hub\. It may have gone through/,
+    );
+    expect(errorText({ code: 'E_HUB_UNREACHABLE', message: 'x' })).toBe("Couldn't reach the hub");
     expect(errorText({ code: 'E_TIMEOUT', message: 'x' })).not.toContain('stopped');
     expect(errorSentence({ code: 'E_AGENT_PROTOCOL', message: 'x' })).toContain('It may have gone through');
     expect(errorDetail(e)).toBe('E_SSH_TIMEOUT: ssh mercury: timed out after 10 s');

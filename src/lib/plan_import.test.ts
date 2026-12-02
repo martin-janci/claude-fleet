@@ -85,6 +85,11 @@ describe('shortTitle', () => {
     expect(shortTitle('Board columns from tracker status names; a drag writes back')).toBe('Board columns from tracker status names');
     expect(shortTitle('x'.repeat(200)).length).toBe(120);
   });
+  it('never cuts through an emoji (w48-4)', () => {
+    const t = shortTitle('x'.repeat(118) + '😀' + 'y'.repeat(40));
+    expect(t).toBe('x'.repeat(118) + '…');
+    expect(() => encodeURIComponent(t)).not.toThrow();
+  });
 });
 
 describe('importLine', () => {

@@ -1,4 +1,5 @@
 import { invokeCmd } from './result';
+import { cutText } from './cut_text';
 
 // Frontend errors for the hub error channel (spec
 // docs/superpowers/specs/2026-09-21-hub-error-channel-design.md). Each call
@@ -94,7 +95,7 @@ export function reportError(
     pendingRepeats = 0;
   }
   void invokeCmd('report_client_error', {
-    args: { level, component, code, message: message.slice(0, 2048), context: ctx },
+    args: { level, component, code, message: cutText(message, 2048), context: ctx },
   });
 }
 

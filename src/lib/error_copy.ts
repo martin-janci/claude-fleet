@@ -53,7 +53,13 @@ const MAY_HAVE_RUN_TAIL = 'It may have gone through anyway. The list refreshes; 
 function mayHaveRun(e: Pick<IpcError, 'code' | 'details'>): boolean {
   if (connectionLost(e)) return false; // CONNECTION_LOST already says so
   if (MAY_HAVE_RUN.has(e.code)) return true;
-  return e.code === 'E_HUB_TIMEOUT' && (e.details as { outcome_unknown?: unknown } | null | undefined)?.outcome_unknown === true;
+  // The desktop's remote backend marks a write whose answer never came: a
+  // timeout, and a connection that dropped after the request went out
+  // (`E_HUB_UNREACHABLE`, review w49-1). A failure to connect carries no flag.
+  return (
+    (e.code === 'E_HUB_TIMEOUT' || e.code === 'E_HUB_UNREACHABLE') &&
+    (e.details as { outcome_unknown?: unknown } | null | undefined)?.outcome_unknown === true
+  );
 }
 
 /** Review w16-7: an `E_LOCAL_ONLY` refusal opens with the Tauri command name

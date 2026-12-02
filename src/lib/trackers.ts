@@ -6,6 +6,7 @@
  */
 
 import { writable } from 'svelte/store';
+import { cutText } from './cut_text';
 import { invokeCmd, type Result } from './result';
 import { acceptCommandRow, markStarting, type SessionRow } from './sessions';
 import { bumpWorkChanged, type EstimateUnit, type WorkPriority } from './work';
@@ -923,7 +924,7 @@ export function defuseMarkers(text: string): string {
 function trackerLine(text: string, max: number): string {
   // eslint-disable-next-line no-control-regex
   const flat = text.replace(/[\u0000-\u001f\u007f]/g, ' ').split(/\s+/).filter(Boolean).join(' ');
-  return defuseMarkers(flat).slice(0, max);
+  return cutText(defuseMarkers(flat), max);
 }
 
 /** A task written in fleet, not a tracker's ticket (the backend's

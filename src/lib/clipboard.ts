@@ -22,9 +22,21 @@ export function trimSelectionText(raw: string): string {
 /** Remove any embedded paste-end marker from text about to be pasted, so a
  *  malicious/odd clipboard payload can't prematurely close the bracket, and
  *  turn Windows CRLF line ends into the LF every other clipboard carries — a
- *  CRLF paste reached the pane as Enter followed by Ctrl-J. */
+ *  CRLF paste reached the pane as Enter followed by Ctrl-J.
+ *
+ *  Removing the marker alone is not enough: `ESC[20` + marker + `1~` joins
+ *  back into a marker once the inner one is gone (review w48-1). So every
+ *  ESC and 8-bit CSI left after that goes too: without its introducer no
+ *  marker can form, and a pasted escape has no use in a pane. */
 export function sanitizePaste(text: string): string {
-  return text.split(PASTE_END).join('').replace(/\r\n/g, '\n');
+  return (
+    text
+      .split(PASTE_END)
+      .join('')
+      // eslint-disable-next-line no-control-regex
+      .replace(/[\x1b\x9b]/g, '')
+      .replace(/\r\n/g, '\n')
+  );
 }
 
 /** Wrap text in bracketed-paste markers when the remote app requested mode
