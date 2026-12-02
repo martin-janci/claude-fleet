@@ -617,3 +617,32 @@ fn an_old_pr_reading_waits_for_a_fresh_one() {
         Judged::Act(_)
     ));
 }
+
+/// w17-8: explain says why the merge queue does not take a PR.
+#[test]
+fn merge_wait_names_what_keeps_a_pr_out_of_the_queue() {
+    let never = HashMap::new();
+    let none = HashSet::new();
+    let green = cand(1, evidence("CLEAN", &[]));
+    assert_eq!(merge::merge_wait(&green, &none, &never, NOW), None);
+    let blocked = cand(1, evidence("BLOCKED", &[]));
+    let why = merge::merge_wait(&blocked, &none, &never, NOW).unwrap();
+    assert!(
+        why.starts_with("not_clean") && why.contains("BLOCKED"),
+        "{why}"
+    );
+    let last = HashMap::from([(1, NOW - 10)]);
+    assert!(merge::merge_wait(&green, &none, &last, NOW)
+        .unwrap()
+        .starts_with("spacing"));
+    let tried = HashSet::from([(1, HEAD.to_string())]);
+    assert!(merge::merge_wait(&green, &tried, &never, NOW)
+        .unwrap()
+        .starts_with("tried"));
+    // The planner skips exactly what merge_wait names.
+    assert!(merge::plan_merges(&[blocked], &rules("merge"), &none, &never, NOW).is_empty());
+    assert_eq!(
+        merge::plan_merges(&[green], &rules("merge"), &none, &never, NOW).len(),
+        1
+    );
+}

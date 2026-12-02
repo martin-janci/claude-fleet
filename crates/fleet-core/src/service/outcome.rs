@@ -34,8 +34,12 @@ pub const PR_EVIDENCE_STALE_SECS: i64 = 3 * PR_PROBE_TTL.as_secs() as i64;
 const RESULT_PREFIX: &str = "__FLEET_PR__\t";
 /// Sentinel the script prints (and exits with) when `gh` is not on PATH.
 const NO_GH_MARKER: &str = "__FLEET_NO_GH__";
-/// Sentinel for `gh` present but not authenticated (`gh auth status` failed):
-/// every `gh pr view` would fail, so the host is skipped for one TTL window.
+/// Sentinel for `gh` present but not authenticated: every `gh pr view` would
+/// fail, so the host is skipped for one TTL window. The script no longer
+/// prints it (a host-wide `gh auth status` failed for one bad token among
+/// several, and for a host whose sessions carry their own `GH_TOKEN`, w17-1);
+/// [`parse_pr_probe_output`] answers `NoAuth` when every target's `gh` said
+/// it is not logged in. Still parsed, for a script of an older build.
 const NO_AUTH_MARKER: &str = "__FLEET_NO_AUTH__";
 /// Exit code the script reports when the session's cwd no longer exists.
 const RC_NO_CWD: &str = "97";
@@ -185,8 +189,7 @@ pub const FAILING_CHECKS_MAX: usize = 5;
 pub fn build_pr_probe_script(targets: &[(String, String)]) -> String {
     let mut script = String::new();
     script.push_str(&format!(
-        "command -v gh >/dev/null 2>&1 || {{ echo {NO_GH_MARKER}; exit 0; }}\n\
-         gh auth status >/dev/null 2>&1 || {{ echo {NO_AUTH_MARKER}; exit 0; }}\n"
+        "command -v gh >/dev/null 2>&1 || {{ echo {NO_GH_MARKER}; exit 0; }}\n"
     ));
     for (name, cwd) in targets {
         // printf (builtin and /usr/bin) expands `\t` in the FORMAT string on
@@ -248,6 +251,7 @@ pub fn parse_pr_probe_output(stdout: &str) -> ProbeOutput {
     let mut out = HashMap::new();
     let mut trailers: HashMap<String, String> = HashMap::new();
     let mut git: HashMap<String, GitState> = HashMap::new();
+    let (mut records, mut not_logged_in) = (0usize, 0usize);
     for line in stdout.lines() {
         match line.trim() {
             NO_GH_MARKER => return ProbeOutput::NoGh,
@@ -280,6 +284,10 @@ pub fn parse_pr_probe_output(stdout: &str) -> ProbeOutput {
             continue;
         };
         let payload = payload.unwrap_or("");
+        records += 1;
+        if rc.trim() != "0" && is_not_logged_in(payload) {
+            not_logged_in += 1;
+        }
         if let Some(info) = classify_probe_record(rc, payload) {
             out.insert(name.to_string(), info);
         }
@@ -301,7 +309,18 @@ pub fn parse_pr_probe_output(stdout: &str) -> ProbeOutput {
             ev.dirty = st.dirty;
         }
     }
+    // Every target's `gh` said it has no login: the host's `gh` is not set
+    // up (and no session's checkout supplied one), so back off as before.
+    if records > 0 && not_logged_in == records {
+        return ProbeOutput::NoAuth;
+    }
     ProbeOutput::Results(out)
+}
+
+/// `gh`'s answer when it has no credentials for the host it would call.
+fn is_not_logged_in(payload: &str) -> bool {
+    let lower = payload.to_ascii_lowercase();
+    lower.contains("gh auth login") || lower.contains("not logged into any")
 }
 
 /// One `__FLEET_GIT__` record, each field `None` when git did not answer.
@@ -614,7 +633,10 @@ mod tests {
         )]);
         assert!(script.starts_with("command -v gh >/dev/null"));
         assert!(script.contains("__FLEET_NO_GH__"));
-        assert!(script.contains("gh auth status"));
+        assert!(
+            !script.contains("gh auth status"),
+            "no host-wide auth gate: one bad token must not blank the host (w17-1)"
+        );
         assert!(script.contains("__FLEET_NO_AUTH__"));
         assert!(script.contains("'dev-x'"));
         // The single quote in the path is escaped by `quote`.
@@ -666,6 +688,27 @@ mod tests {
         assert_eq!(
             parse_pr_probe_output("__FLEET_NO_AUTH__\n"),
             ProbeOutput::NoAuth
+        );
+    }
+
+    #[test]
+    fn no_auth_only_when_every_target_says_it_is_not_logged_in() {
+        let login = "To get started with GitHub CLI, please run:  gh auth login";
+        let all = format!("__FLEET_PR__\ta\t4\t{login}\n__FLEET_PR__\tb\t4\t{login}\n");
+        assert_eq!(parse_pr_probe_output(&all), ProbeOutput::NoAuth);
+        // One target whose checkout answers (its own token, a good login)
+        // keeps the host probed: the other is simply not observed (w17-1).
+        let mixed = format!(
+            "__FLEET_PR__\ta\t4\t{login}\n__FLEET_PR__\tb\t0\t{{\"url\":\"https://github.com/o/r/pull/2\"}}\n"
+        );
+        let ProbeOutput::Results(map) = parse_pr_probe_output(&mixed) else {
+            panic!("results");
+        };
+        assert!(!map.contains_key("a"));
+        assert!(map["b"].pr_url.is_some());
+        assert_eq!(
+            parse_pr_probe_output(""),
+            ProbeOutput::Results(HashMap::new())
         );
     }
 

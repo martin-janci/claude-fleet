@@ -4,6 +4,13 @@
 //! with their rows; transcript chunks are written here by the transcript
 //! pass (`service/search_index.rs`), which is off by default.
 //!
+//! Folding: the tokenizer's `remove_diacritics 2` strips combining marks
+//! only, so unlike `search_text::fold` it keeps the letters with a stroke
+//! (ł, đ, ø, ħ): "lodz" does not find "Łódź" here, "łódź" does (w12-9;
+//! migration 163's comment says "as `fold` does", which is not so). Folding
+//! them needs the indexed text folded in Rust, or a `fold()` SQL function
+//! on every connection.
+//!
 //! Reads answer raw matches; who may see each one is the service's
 //! (`service/search.rs`), which fences every hit before it leaves the hub.
 

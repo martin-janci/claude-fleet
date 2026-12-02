@@ -1007,12 +1007,35 @@ async fn run_secret_jobs(
             continue;
         }
         let dir = parent_dir(&job.path);
-        // Never log or report `content`; only the path.
-        if let Err(e) =
-            provision::write_host_file_secret(&**ctx.ssh, host, &dir, &job.path, &job.content).await
+        // Never log or report `content`; only the path. The rename happens
+        // only while the file still hashes to what the plan read, checked
+        // in the rename's own script (w13-2).
+        match provision::write_host_file_secret_if_hash(
+            &**ctx.ssh,
+            host,
+            &dir,
+            &job.path,
+            &job.content,
+            job.expected.as_deref(),
+        )
+        .await
         {
-            for i in &job.actions {
-                work[*i].set(FAILED, format!("could not write {}: {}", job.path, e.code));
+            Ok(()) => {}
+            Err(e) if e.code == crate::ipc_error::codes::E_CONFLICT => {
+                for i in &job.actions {
+                    work[*i].set(
+                        CONFLICT,
+                        format!(
+                            "{} changed on the host while fleet was writing it",
+                            job.path
+                        ),
+                    );
+                }
+            }
+            Err(e) => {
+                for i in &job.actions {
+                    work[*i].set(FAILED, format!("could not write {}: {}", job.path, e.code));
+                }
             }
         }
     }

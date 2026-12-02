@@ -332,6 +332,10 @@ pub struct SessionVerdict {
     pub verdict: String,
     /// Why, or what it would do: `nudge`, or the outcome it would record.
     pub detail: String,
+    /// At the `merge` level only: `ready`, or why the merge queue does not
+    /// take its PR (`merge::merge_wait`), e.g. `not_clean: ...` (w17-8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge: Option<String>,
 }
 
 /// `pr_shepherd { action: explain }`: what the next tick would make of
@@ -368,6 +372,7 @@ pub fn explain(s: &Store, now: i64) -> ShepherdExplain {
                 condition: None,
                 verdict: "ignored".into(),
                 detail: "reconcile has no PR reading for it yet".into(),
+                merge: None,
             });
         }
     }
@@ -392,6 +397,12 @@ pub fn explain(s: &Store, now: i64) -> ShepherdExplain {
             condition: condition_of(&c.evidence).map(|k| k.as_str().to_string()),
             verdict: verdict.into(),
             detail,
+            merge: (rules.get(&c.project_id).map(|r| r.level.as_str()) == Some("merge")).then(
+                || {
+                    merge::merge_wait(c, &seen.merges_tried, &seen.last_merge, now)
+                        .unwrap_or_else(|| "ready".into())
+                },
+            ),
         });
     }
     sessions.sort_by_key(|v| v.session_id);

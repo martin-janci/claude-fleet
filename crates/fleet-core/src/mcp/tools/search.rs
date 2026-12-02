@@ -12,7 +12,8 @@ impl FleetTools {
         pull requests, the work journal, and conversation text when the hub \
         indexes transcripts (setting search.index_transcripts, off by \
         default). Every word must match, in any order; case and accents are \
-        ignored and each word matches as a prefix. Only what you may see is \
+        ignored (except a letter with a stroke, such as ł, đ or ø: type it \
+        as written) and each word matches as a prefix. Only what you may see is \
         returned. Returns { hits: [{ kind, ref, title, title_marks?, \
         snippet, snippet_marks?, at, session_id?, session_name?, \
         host_alias?, claude_session_id?, task_id?, key? }], \

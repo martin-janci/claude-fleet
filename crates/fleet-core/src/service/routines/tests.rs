@@ -1803,6 +1803,47 @@ async fn the_rules_read_an_open_question_and_a_pull_request() {
     assert_eq!(rule_outcome(&skipped, None), None);
 }
 
+#[tokio::test]
+async fn a_pull_request_open_before_the_run_is_not_the_runs_work() {
+    let f = fx();
+    let r = new_routine(&f, input(&f));
+    let ana = person(&f.store, None, f.ana);
+    let run = run_now(&f.deps, &ana, r.id, OCT8).await.unwrap();
+    let s = lock(&f.store).unwrap();
+    let add = |url: &str, session: i64, seen: i64| {
+        s.conn_for_test()
+            .execute(
+                "INSERT INTO pull_requests (url, state, session_id, first_seen_at, updated_at) \
+                 VALUES (?1, 'OPEN', ?2, ?3, ?3)",
+                rusqlite::params![url, session, seen],
+            )
+            .unwrap();
+    };
+    let own = run.session_id.unwrap();
+    // An earlier session's PR, on the branch the shared checkout is on.
+    add(
+        "https://github.com/acme/web/pull/1",
+        own + 1000,
+        run.started_at - 86_400,
+    );
+    // This run's session opened it, or fleet first saw it during the run.
+    add(
+        "https://github.com/acme/web/pull/2",
+        own,
+        run.started_at - 5,
+    );
+    add(
+        "https://github.com/acme/web/pull/3",
+        own + 1000,
+        run.started_at + 30,
+    );
+    use outcome::pr_is_this_runs;
+    assert!(!pr_is_this_runs(&s, &run, "https://github.com/acme/web/pull/1").unwrap());
+    assert!(pr_is_this_runs(&s, &run, "https://github.com/acme/web/pull/2").unwrap());
+    assert!(pr_is_this_runs(&s, &run, "https://github.com/acme/web/pull/3").unwrap());
+    assert!(pr_is_this_runs(&s, &run, "https://github.com/acme/web/pull/4").unwrap());
+}
+
 #[test]
 fn an_outcome_outside_the_list_is_refused() {
     let f = fx();

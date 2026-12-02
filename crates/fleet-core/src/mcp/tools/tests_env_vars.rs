@@ -176,6 +176,8 @@ async fn a_person_keeps_their_identity_to_themselves() {
     .await
     .unwrap_err();
     assert!(e.starts_with("E_FORBIDDEN"), "{e}");
+    // A host key must name a host (w13-6).
+    t.store.lock().unwrap().upsert_host("mercury").unwrap();
     call(
         &t,
         &Caller::master(),

@@ -2809,6 +2809,10 @@ pub async fn restart_session(
     let login = session_id
         .filter(|_| agent == crate::store::AGENT_CLAUDE && kind != "shell")
         .map(|id| (id, switch.clone()));
+    // A switch books what was spent so far to the login leaving (w22-9).
+    if matches!(login, Some((_, Some(_)))) {
+        crate::service::usage::collect_before_switch(store, &**ssh, &args.host_alias).await;
+    }
     relaunch_recording_login(store, login, async {
         // Automatic self-repair (create-only) before the pane is respawned, then
         // respawn INTO the verified directory (a pane whose cwd was deleted keeps
