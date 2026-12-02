@@ -191,7 +191,9 @@ the `host_alias` + `tmux_name` pair. `session_id` (from `list_sessions` /
 - Where: ask `suggest_placement { project_id }` first and start on its first
   candidate's `host_alias` with its `profile` (none = the host's own login).
   It leaves out hosts that are down or loaded, signed-out logins and accounts
-  over `accounts.pause_at`, and says why for each.
+  over `accounts.pause_at`, and says why for each. For a ticket, pass its
+  `item_id` too: a host that would file the session under another org than
+  the ticket's is left out (`start_work` would refuse it as cross-org).
 - `new_session { host_alias, project_id, name }` runs Claude Code in a tmux
   pane. Add `worktree_id` to land in an existing worktree, or
   `new_worktree: "<branch>"` (+ optional `base_branch`) to create one. Remote

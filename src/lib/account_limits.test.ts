@@ -4,11 +4,16 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { accounts } from './accounts';
 import { hosts } from './hosts';
-import { forbiddenOf, freestLogin, headroomForAccount, type HostLogin } from './account_limits';
+import { forbiddenAccountsOn, forbiddenOf, freestLogin, headroomForAccount, type HostLogin } from './account_limits';
+import { get } from 'svelte/store';
+import { orgs, projectOrgId, sessionOrgOn } from './orgs';
+import { projects } from './projects';
 
 afterEach(() => {
   accounts.set([]);
   hosts.set([]);
+  orgs.set([]);
+  projects.set([]);
 });
 
 describe('forbiddenOf', () => {
@@ -24,6 +29,41 @@ describe('forbiddenOf', () => {
     expect(forbiddenOf({ project_id: 3, host_alias: 'elsewhere', org_id: 7 }).sort()).toEqual(['blocked-here', 'personal']);
     // No project, no rule applies (as the hub's).
     expect(forbiddenOf({ project_id: null, host_alias: 'client-box' })).toEqual([]);
+  });
+});
+
+// Review w43-4: the org a session would be filed under on a host is the
+// hub's `org_for_new_session` (best rule, else the host's org), not "the
+// project's org plus the host's".
+describe('forbiddenOf follows the hub\'s org for a new session', () => {
+  const ACME = 1;
+  const CLIENT = 2;
+  const rule = (id: number, org_id: number, over: object) => ({ id, org_id, owner: null, repo: null, path_prefix: null, host_alias: null, ...over });
+  const api = { id: 3, owner: 'acme', repo: 'api', base_path: '/srv/acme/api' };
+  const setup = (rules: object[]) => {
+    accounts.set([{ uuid: 'personal', email: 'me@x.com', nickname: null, forbidden_org_ids: [CLIENT] } as never]);
+    projects.set([{ project: api } as never]);
+    orgs.set([{ id: ACME, rules: rules.filter((r) => (r as { org_id: number }).org_id === ACME) }, { id: CLIENT, rules: rules.filter((r) => (r as { org_id: number }).org_id === CLIENT) }] as never);
+  };
+  it("a rule for the project wins over the host's org (too strict before)", () => {
+    setup([rule(1, ACME, { owner: 'acme' })]);
+    hosts.set([{ alias: 'client-vm', hidden: false, org_id: CLIENT } as never]);
+    expect(forbiddenOf({ project_id: 3, host_alias: 'client-vm' })).toEqual([]);
+    expect(sessionOrgOn(api, 'client-vm', CLIENT, get(orgs))).toBe(ACME);
+  });
+  it('a host-qualified rule files it there with no host org (too lax before)', () => {
+    setup([rule(1, CLIENT, { owner: 'acme', host_alias: 'vm1' })]);
+    hosts.set([{ alias: 'vm1', hidden: false, org_id: null } as never, { alias: 'mac', hidden: false, org_id: null } as never]);
+    expect(forbiddenOf({ project_id: 3, host_alias: 'vm1' })).toEqual(['personal']);
+    expect(forbiddenOf({ project_id: 3, host_alias: 'mac' })).toEqual([]);
+    // Host-blind, the project has no org.
+    expect(projectOrgId(api, get(orgs))).toBeNull();
+  });
+  it('a host-qualified rule wins a tie on its host', () => {
+    setup([rule(1, ACME, { owner: 'acme' }), rule(2, CLIENT, { owner: 'acme', host_alias: 'vm1' })]);
+    expect(sessionOrgOn(api, 'vm1', null, get(orgs))).toBe(CLIENT);
+    expect(sessionOrgOn(api, 'mac', null, get(orgs))).toBe(ACME);
+    expect(forbiddenAccountsOn(api, 'vm1', get(accounts), [], get(orgs))).toEqual(['personal']);
   });
 });
 

@@ -1397,6 +1397,45 @@ fn what_belongs_lists_the_accounts_its_hosts_use() {
     );
 }
 
+/// Review w43-5: the logins an org's work runs under are profiles as often
+/// as a host's own; and an account the org forbids says so, last.
+#[test]
+fn the_accounts_list_names_profiles_and_marks_a_forbidden_account() {
+    let (c, _) = company_with_sessions();
+    {
+        let s = c.st.lock().unwrap();
+        s.conn_for_test()
+            .execute_batch(
+                "INSERT INTO accounts (uuid, email) VALUES ('u-me', 'me@home.dev'), ('u-acme', 'ops@acme.dev'); \
+                 UPDATE hosts SET account_uuid = 'u-me' WHERE alias = 'ha';",
+            )
+            .unwrap();
+        s.set_host_profiles(
+            "ha",
+            &[crate::store::HostProfileRow {
+                name: "acme".into(),
+                account_uuid: Some("u-acme".into()),
+                email: None,
+                credential: None,
+            }],
+        )
+        .unwrap();
+        s.set_account_blocks("u-me", None, Some(&[c.acme])).unwrap();
+    }
+    let a = acme_for(&c, c.bob, "member").accounts.unwrap();
+    let got: Vec<(&str, Vec<String>, bool)> = a
+        .iter()
+        .map(|x| (x.name.as_str(), x.hosts.clone(), x.forbidden))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("ops@acme.dev", vec!["ha · acme".to_string()], false),
+            ("me@home.dev", vec!["ha".to_string()], true),
+        ]
+    );
+}
+
 // ---- M15 step G7.14: + Person, a device's app, a member's untrusted devices ----
 
 #[test]

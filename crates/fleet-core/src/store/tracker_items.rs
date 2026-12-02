@@ -1285,28 +1285,62 @@ impl Store {
     /// newest confirmed link, live or ended. An exact prefix compare, not
     /// `LIKE`: a Jira key may hold `_`, which `LIKE` reads as a wildcard
     /// (`MY_PROJ` would match `MYXPROJ-3`'s links).
-    pub fn last_place_for_prefix(&self, prefix: &str) -> Result<Option<(i64, String)>, IpcError> {
+    ///
+    /// For a ticket of an org (`item_org`) only that org's history counts:
+    /// two orgs' trackers may share a prefix (`ENG-`), and the other org's
+    /// last place started this one's ticket in its repository, or had the
+    /// start refused as cross-org instead of asking for a project (review
+    /// w43-2). A link's org is its item's; a link with no item counts when
+    /// the org its session ended in is this one or unknown.
+    pub fn last_place_for_prefix(
+        &self,
+        prefix: &str,
+        item_org: Option<i64>,
+    ) -> Result<Option<(i64, String)>, IpcError> {
         if prefix.is_empty() {
             return Ok(None);
         }
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT COALESCE(s.project_id, l.snap_project_id), COALESCE(s.host_alias, l.snap_host) \
-                 FROM work_links l \
-                 LEFT JOIN work_items i ON i.id = l.item_id \
-                 LEFT JOIN participants p ON p.id = l.participant_id AND p.retired_at IS NULL \
-                 LEFT JOIN sessions s ON s.id = p.session_id AND l.ended_at IS NULL \
-                 WHERE l.state = 'confirmed' \
-                   AND substr(UPPER(COALESCE(i.key, l.ref_key)), 1, length(?1) + 1) = ?1 || '-' \
-                   AND COALESCE(s.project_id, l.snap_project_id) IS NOT NULL \
-                   AND COALESCE(s.host_alias, l.snap_host) IS NOT NULL \
-                 ORDER BY COALESCE(l.ended_at, l.decided_at, l.created_at) DESC, l.id DESC \
-                 LIMIT 1",
-                rusqlite::params![prefix.to_ascii_uppercase()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?)
+        // Newest first; with an org, the first few that are another org's
+        // are passed over (bounded: a miss asks for a project).
+        const SCAN: i64 = 200;
+        let mut stmt = self.conn.prepare(
+            "SELECT COALESCE(s.project_id, l.snap_project_id), COALESCE(s.host_alias, l.snap_host), \
+                    i.id, l.snap_org_id \
+             FROM work_links l \
+             LEFT JOIN work_items i ON i.id = l.item_id \
+             LEFT JOIN participants p ON p.id = l.participant_id AND p.retired_at IS NULL \
+             LEFT JOIN sessions s ON s.id = p.session_id AND l.ended_at IS NULL \
+             WHERE l.state = 'confirmed' \
+               AND substr(UPPER(COALESCE(i.key, l.ref_key)), 1, length(?1) + 1) = ?1 || '-' \
+               AND COALESCE(s.project_id, l.snap_project_id) IS NOT NULL \
+               AND COALESCE(s.host_alias, l.snap_host) IS NOT NULL \
+             ORDER BY COALESCE(l.ended_at, l.decided_at, l.created_at) DESC, l.id DESC \
+             LIMIT ?2",
+        )?;
+        let limit = if item_org.is_some() { SCAN } else { 1 };
+        let rows = stmt
+            .query_map(rusqlite::params![prefix.to_ascii_uppercase(), limit], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (project, host, item, snap_org) in rows {
+            let Some(org) = item_org else {
+                return Ok(Some((project, host)));
+            };
+            let same = match item {
+                Some(id) => self.item_org(id)? == Some(org),
+                None => snap_org.is_none_or(|o| o == org),
+            };
+            if same {
+                return Ok(Some((project, host)));
+            }
+        }
+        Ok(None)
     }
 
     /// The project whose repository is `repo` (`owner/repo`, any case):
@@ -1608,6 +1642,37 @@ mod tests {
         assert_eq!(s.get_work_item(first.id).unwrap().unwrap().due_at, None);
     }
 
+    /// Review w43-2: two orgs' trackers may share a key prefix; one org's
+    /// ticket does not take the other's last place.
+    #[test]
+    fn the_last_place_for_a_prefix_stays_inside_the_tickets_org() {
+        let s = Store::open_in_memory().unwrap();
+        let a = s.upsert_project("acme", "api", "/src/acme/api").unwrap();
+        let b = s
+            .upsert_project("client", "web", "/src/client/web")
+            .unwrap();
+        let link = |key: &str, at: i64, pid: i64, host: &str, org: Option<i64>| {
+            s.conn
+                .execute(
+                    "INSERT INTO work_links (ref_key, state, source, created_at, ended_at, \
+                                             snap_project_id, snap_host, snap_org_id) \
+                     VALUES (?1, 'confirmed', 'manual', 1, ?2, ?3, ?4, ?5)",
+                    rusqlite::params![key, at, pid, host, org],
+                )
+                .unwrap();
+        };
+        link("ENG-1", 10, b, "client-vm", Some(2));
+        link("ENG-2", 20, a, "mac", Some(1));
+        let place = |org| s.last_place_for_prefix("ENG", org).unwrap();
+        assert_eq!(place(None), Some((a, "mac".to_string())));
+        assert_eq!(place(Some(1)), Some((a, "mac".to_string())));
+        assert_eq!(place(Some(2)), Some((b, "client-vm".to_string())));
+        assert_eq!(place(Some(3)), None, "a miss asks for a project");
+        // A link whose org is not known still counts for any org.
+        link("ENG-3", 30, a, "mac", None);
+        assert_eq!(place(Some(3)), Some((a, "mac".to_string())));
+    }
+
     #[test]
     fn the_last_place_for_a_prefix_matches_it_exactly() {
         let s = Store::open_in_memory().unwrap();
@@ -1620,11 +1685,11 @@ mod tests {
                 rusqlite::params![pid],
             )
             .unwrap();
-        assert_eq!(s.last_place_for_prefix("A_B").unwrap(), None);
-        assert_eq!(s.last_place_for_prefix("A%").unwrap(), None);
-        assert_eq!(s.last_place_for_prefix("AX").unwrap(), None);
+        assert_eq!(s.last_place_for_prefix("A_B", None).unwrap(), None);
+        assert_eq!(s.last_place_for_prefix("A%", None).unwrap(), None);
+        assert_eq!(s.last_place_for_prefix("AX", None).unwrap(), None);
         assert_eq!(
-            s.last_place_for_prefix("axb").unwrap(),
+            s.last_place_for_prefix("axb", None).unwrap(),
             Some((pid, "h".to_string()))
         );
     }

@@ -1310,6 +1310,12 @@ fn health_at(
             HealthView::Person(person) if crate::service::org_spend::sees_all_spend(s, person) => {
                 crate::service::org_spend::alerts(s, now)
             }
+            // The orgs this person administers: they read that spend on the
+            // org page already (review w43-6).
+            HealthView::Person(person) => match person.person {
+                Some(p) => crate::service::org_spend::alerts_for_admin(s, now, p),
+                None => Vec::new(),
+            },
             _ => Vec::new(),
         },
         loops: crate::service::loops::registry().snapshot(),

@@ -1117,8 +1117,13 @@ pub struct OrgAccount {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seat_tier: Option<String>,
-    /// The org's hosts signed in to it.
+    /// The org's hosts signed in to it: `alias` for a host's own login,
+    /// `alias · profile` for a login profile on it.
     pub hosts: Vec<String>,
+    /// This account is forbidden for the org (`account_org_blocks`): its
+    /// hosts are signed in to it, and no work of the org starts on it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forbidden: bool,
 }
 
 /// One member as the org overview lists them (phase D).
@@ -1958,7 +1963,11 @@ fn removed_members(s: &Store, org: i64) -> Result<Vec<RemovedMember>, IpcError> 
     Ok(out)
 }
 
-/// The Claude accounts `org`'s hosts are signed in to (G4.7).
+/// The Claude accounts `org`'s hosts are signed in to (G4.7): each host's
+/// own login and every login profile on it (the per-org setup runs under a
+/// profile; a list of own logins alone showed the one account the org
+/// forbids and not the one its work runs on, review w43-5). The accounts
+/// the org forbids come last, marked.
 fn org_accounts(
     s: &Store,
     hosts: &[crate::store::HostRow],
@@ -1966,8 +1975,12 @@ fn org_accounts(
 ) -> Result<Vec<OrgAccount>, IpcError> {
     let mut by_uuid: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for h in hosts.iter().filter(|h| h.org_id == Some(org)) {
-        if let Some(u) = h.account_uuid.as_ref() {
-            by_uuid.entry(u.clone()).or_default().push(h.alias.clone());
+        for l in crate::service::account_limits::host_logins(h, &[], 0) {
+            let at = match l.profile {
+                Some(p) => format!("{} · {p}", h.alias),
+                None => h.alias.clone(),
+            };
+            by_uuid.entry(l.account_uuid).or_default().push(at);
         }
     }
     if by_uuid.is_empty() {
@@ -1977,12 +1990,14 @@ fn org_accounts(
     for a in s.list_accounts()? {
         if let Some(hosts) = by_uuid.remove(&a.uuid) {
             out.push(OrgAccount {
+                forbidden: a.forbidden_org_ids.contains(&org),
                 name: a.nickname.or(a.email).unwrap_or(a.uuid),
                 seat_tier: a.seat_tier,
                 hosts,
             });
         }
     }
+    out.sort_by_key(|a| a.forbidden);
     Ok(out)
 }
 

@@ -354,6 +354,11 @@ pub struct SuggestArgs {
     /// Only this login: a profile name, or `""` for each host's own.
     #[serde(default)]
     pub profile: Option<String>,
+    /// The work item (ticket) the work is for. With `project_id`, a host
+    /// where a session of the project would be another org's than the
+    /// item's is left out (`start_work` would refuse it as cross-org).
+    #[serde(default)]
+    pub item_id: Option<i64>,
 }
 
 /// The facts of every active host, from the store at `now`. `project_id`
@@ -509,13 +514,37 @@ pub fn suggest(s: &Store, args: &SuggestArgs, now: i64) -> Result<Placement, Ipc
         profile,
         ..Default::default()
     };
-    suggest_with(
+    let mut p = suggest_with(
         s,
         args.project_id,
         &want,
         crate::service::hub::local_host_enabled(),
         now,
-    )
+    )?;
+    // The ticket's org (review w43-1): placement itself does not judge orgs,
+    // and its first candidate was then refused by the start as cross-org.
+    if let (Some(project), Some(item)) = (args.project_id, args.item_id) {
+        if let Some(org) = s.item_org(item)? {
+            let mut out: Vec<String> = Vec::new();
+            for c in &p.candidates {
+                if !out.contains(&c.host_alias)
+                    && s.org_for_new_session(&c.host_alias, project)?
+                        .is_some_and(|o| o != org)
+                {
+                    out.push(c.host_alias.clone());
+                }
+            }
+            p.candidates.retain(|c| !out.contains(&c.host_alias));
+            p.excluded
+                .extend(out.into_iter().map(|host_alias| Excluded {
+                    host_alias,
+                    profile: None,
+                    host: true,
+                    why: "the host files this work under another org than the item's".into(),
+                }));
+        }
+    }
+    Ok(p)
 }
 
 /// The best place inside a mission's grant: its hosts, its login when it

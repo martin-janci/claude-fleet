@@ -116,6 +116,9 @@ describe('shell terminals strip (step 5.3)', () => {
     expect(calls('pty_close').map((c) => args(c).id)).toContain('agent');
     expect(screen.getByTestId('terminal-shell-tag').textContent).toContain('Shell 1');
 
+    // The new terminal has the keyboard, not the + New button (review w28-4).
+    expect((document.activeElement as HTMLElement | null)?.classList.contains('ime-proxy')).toBe(true);
+
     await fireEvent.click(screen.getByTestId('terminal-tab-agent'));
     await settle();
     expect(calls('pty_open').map((c) => args(c)).at(-1)).toMatchObject({ id: 'agent', session_name: 'api' });
@@ -134,6 +137,10 @@ describe('shell terminals strip (step 5.3)', () => {
     expect(screen.getByTestId('terminal-split')).toBeTruthy();
     const ids = calls('pty_open').map((c) => args(c).id);
     expect(ids.slice(-2).sort()).toEqual(['agent', 'sh2']);
+    // Split gives the keyboard to the shell's pane, not the agent's (w28-4).
+    const side = screen.getByTestId('terminal-split');
+    expect(side.contains(document.activeElement)).toBe(true);
+    expect((document.activeElement as HTMLElement | null)?.classList.contains('ime-proxy')).toBe(true);
   });
 
   it('closing a terminal lets go of it first and never stops the session', async () => {

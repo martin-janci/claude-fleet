@@ -427,6 +427,42 @@ mod tests {
             .is_empty());
     }
 
+    /// Review w43-4, the other direction: a rule that files the project
+    /// under its own org wins over the org of the host it runs on, so that
+    /// host org's block does not reach it. The clients mirror this
+    /// (`sessionOrgOn` in `src/lib/orgs.ts`).
+    #[test]
+    fn a_host_orgs_block_does_not_reach_a_project_a_rule_files_elsewhere() {
+        let s = Store::open_in_memory().unwrap();
+        account(&s, "u1");
+        s.upsert_host("client-vm").unwrap();
+        let api = s.upsert_project("acme", "api", "/srv/acme/api").unwrap();
+        let web = s.upsert_project("zeta", "web", "/srv/zeta/web").unwrap();
+        let acme = s.add_org("Acme", None, false).unwrap().id;
+        let client = s.add_org("Client", None, false).unwrap().id;
+        s.add_org_rule(OrgRuleRow {
+            id: 0,
+            org_id: acme,
+            owner: Some("acme".into()),
+            repo: None,
+            path_prefix: None,
+            host_alias: None,
+        })
+        .unwrap();
+        s.set_host_org("client-vm", Some(client)).unwrap();
+        s.set_account_blocks("u1", None, Some(&[client])).unwrap();
+        assert_eq!(s.org_for_new_session("client-vm", api).unwrap(), Some(acme));
+        assert!(s
+            .project_forbidden_accounts_on(api, "client-vm")
+            .unwrap()
+            .is_empty());
+        // A project no rule names is the host's org's there.
+        assert_eq!(
+            s.project_forbidden_accounts_on(web, "client-vm").unwrap(),
+            vec!["u1"]
+        );
+    }
+
     #[test]
     fn an_org_block_covers_every_project_of_the_org_now_and_later() {
         let s = Store::open_in_memory().unwrap();

@@ -2342,7 +2342,7 @@ fn run_over_limit(
                     if rule_names_host {
                         (seen, None)
                     } else {
-                        match crate::service::trackers::tickets::placed_host(s, p, seen) {
+                        match crate::service::trackers::tickets::placed_host(s, p, seen, item_org) {
                             Some((h, profile)) => (Some(h), profile),
                             None => (None, None),
                         }

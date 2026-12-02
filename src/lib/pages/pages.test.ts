@@ -258,3 +258,13 @@ describe('a data page\'s filter bar', () => {
     );
   });
 });
+
+// Review w43-5: the org page names a profile's login and marks an account
+// the org forbids.
+describe('accountLine', () => {
+  it('names the profile and marks a forbidden account', async () => {
+    const { accountLine } = await import('./resources');
+    expect(accountLine({ name: 'ops@acme.dev', seat_tier: 'max', hosts: ['ha · acme'] })).toBe('ops@acme.dev (max) · on ha · acme');
+    expect(accountLine({ name: 'me@home.dev', hosts: ['ha'], forbidden: true })).toBe('me@home.dev · on ha · forbidden for this org');
+  });
+});
