@@ -959,6 +959,8 @@ fn answers_are_checked_against_their_question() {
     assert_eq!(jev::cost_microusd(0), 0);
     assert_eq!(jev::cost_microusd(1), 1);
     assert_eq!(jev::cost_microusd(1_000_000), 42_000);
+    // Review w47-4: a broken endpoint's figure saturates, never wraps.
+    assert!(jev::cost_microusd(i64::MAX) > 0);
     assert_eq!(jev::fmt_num(1.0), "1");
     assert_eq!(jev::fmt_num(0.0), "0");
 }

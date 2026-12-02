@@ -1974,6 +1974,20 @@ pub async fn fetch_conversation_for_row(
             }
         };
         if row.claude_session_id.as_deref() == Some(claude_id.as_str()) {
+            // The row knows a 1M window the transcript cannot name (w47-1);
+            // read now, so a window this poll proved a moment ago counts.
+            if let Some(v) = &mut conv.context {
+                let now = s.get_session_by_id(row.id).ok().flatten();
+                let window = crate::service::context::window_for_row(
+                    now.as_ref().unwrap_or(row),
+                    &claude_id,
+                    v.window,
+                );
+                if window != v.window {
+                    v.window = window;
+                    v.pct = ((v.tokens as f64) * 100.0 / (window.max(1) as f64)).round();
+                }
+            }
             if let Some(v) = &conv.context {
                 let _ = s.set_context(row.id, &claude_id, v.tokens, v.window, "transcript", None);
             }

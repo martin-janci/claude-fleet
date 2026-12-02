@@ -234,6 +234,12 @@ pub struct Candidate {
     pub skipped: Vec<String>,
     /// An [`EVENT_DEFERRED`] was already written this loss episode.
     pub deferred_noted: bool,
+    /// The deferrals Jev asked for that were already written this loss
+    /// episode, each as its [`jev_hold`] head (`jev_defer`, `move:<alias>`).
+    pub jev_holds: Vec<String>,
+    /// The first of them is [`JEV_HOLD_MAX_SECS`] old or older: on a calm
+    /// host Jev's wait is over and the rule resumes (review w50-3).
+    pub jev_hold_spent: bool,
     /// The host is active and reachable.
     pub host_ready: bool,
     /// The host's health sample was taken after `lost_at`, or the host
@@ -353,6 +359,19 @@ pub fn plan(cands: &[Candidate], cfg: &AutoRestoreConfig, now: i64) -> Vec<Plann
     out
 }
 
+/// How long a deferral Jev asked for holds a row whose host is calm, from
+/// the first one written this loss episode. A load deferral ends when the
+/// load drops; this one has nothing to wait for, so it is bounded.
+pub const JEV_HOLD_MAX_SECS: i64 = 15 * 60;
+
+/// PURE: the head of an [`EVENT_DEFERRED`] detail Jev's advice wrote
+/// ([`apply_advice`]): `jev_defer`, or `move:<alias>`. `None` for the
+/// rule's own deferrals.
+pub fn jev_hold(detail: &str) -> Option<&str> {
+    let head = detail.split_once(": ").map_or(detail, |(h, _)| h);
+    (head == DEFER_JEV || head.starts_with("move:")).then_some(head)
+}
+
 /// PURE: what Jev's advice turns a planned action into. Only a followed
 /// (`assist`) answer changes anything, always through
 /// [`restore_timing::bounded`]; `room` says whether this tick's restore cap
@@ -374,6 +393,15 @@ pub fn apply_advice(p: &Planned, advised: Option<&Advised>, room: bool) -> Actio
             Action::Defer(_) => resume,
             other => other.clone(),
         },
+        // The rule would resume: the host is calm, so a wait Jev asks for
+        // has no condition that ends it, and its answer is reused for the
+        // whole episode. It holds the row for [`JEV_HOLD_MAX_SECS`], then
+        // the rule takes its attempt (review w50-3).
+        Some(Advice::Defer | Advice::Move(_))
+            if c.jev_hold_spent && !matches!(p.action, Action::Defer(_)) =>
+        {
+            p.action.clone()
+        }
         Some(Advice::Defer) => Action::Defer(format!(
             "{DEFER_JEV}: {}",
             restore_timing::reason_line(&Advice::Defer, a.confidence)
@@ -820,6 +848,12 @@ fn candidates(s: &Store, cfg: &AutoRestoreConfig, now: i64) -> Option<Vec<Candid
                     move_to,
                     baseline: restore_timing::RECOVER_NOW,
                 };
+                let jev_noted: Vec<(i64, String)> = s
+                    .session_event_times_since(r.id, EVENT_DEFERRED, lost_at)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|(at, d)| Some((at, jev_hold(&d)?.to_string())))
+                    .collect();
                 Candidate {
                     session_id: r.id,
                     host_alias: r.host_alias.clone(),
@@ -841,6 +875,10 @@ fn candidates(s: &Store, cfg: &AutoRestoreConfig, now: i64) -> Option<Vec<Candid
                         .count_session_events_since(r.id, &[EVENT_DEFERRED], lost_at)
                         .unwrap_or(0)
                         > 0,
+                    jev_hold_spent: jev_noted
+                        .first()
+                        .is_some_and(|(at, _)| now - at >= JEV_HOLD_MAX_SECS),
+                    jev_holds: jev_noted.into_iter().map(|(_, head)| head).collect(),
                     host_ready: host.is_some_and(|h| h.reachable),
                     sampled_since_loss: host
                         .is_some_and(|h| h.health_at.is_none_or(|at| at > lost_at)),
@@ -973,7 +1011,12 @@ pub async fn run_with(
             }
             Action::Defer(detail) => {
                 report.deferred += 1;
-                if !c.deferred_noted {
+                // Once per episode, and once more for each wait Jev asks
+                // for: a move's target is recorded even after a load
+                // deferral was (w50-3), and its time starts the hold.
+                let new_jev_hold =
+                    jev_hold(&detail).is_some_and(|h| !c.jev_holds.iter().any(|n| n == h));
+                if !c.deferred_noted || new_jev_hold {
                     tracing::info!(
                         host = %c.host_alias,
                         session = %c.tmux_name,
@@ -1167,6 +1210,8 @@ mod tests {
             row_failures: 0,
             skipped: vec![],
             deferred_noted: false,
+            jev_holds: vec![],
+            jev_hold_spent: false,
             host_ready: true,
             sampled_since_loss: true,
             load: None,
@@ -1507,6 +1552,43 @@ mod tests {
             Action::Defer(d) => assert!(d.starts_with(DEFER_JEV), "{d}"),
             a => panic!("{a:?}"),
         }
+    }
+
+    /// Review w50-3: on a calm host a "defer" or "move" has nothing to wait
+    /// for and is reused for the whole episode. It holds the row for
+    /// [`JEV_HOLD_MAX_SECS`] from the first deferral written, then the rule
+    /// takes its attempt; a loaded host's deferral is not cut short.
+    #[test]
+    fn a_jev_deferral_on_a_calm_host_ends() {
+        let mut calm = cand(1, "process_died", 0);
+        calm.failed_attempts = 1;
+        calm.attempts = 1;
+        let p = &plan(&[calm.clone()], &CFG, 1_000)[0];
+        assert_eq!((p.action.clone(), p.ask), (Action::Restore, true));
+        for advice in [Advice::Defer, Advice::Move("calm".into())] {
+            let a = advised(advice, true);
+            assert!(matches!(apply_advice(p, Some(&a), true), Action::Defer(_)));
+        }
+        calm.jev_holds = vec!["move:calm".into()];
+        calm.jev_hold_spent = true;
+        let p = &plan(&[calm.clone()], &CFG, 1_000)[0];
+        for advice in [Advice::Defer, Advice::Move("calm".into())] {
+            let a = advised(advice, true);
+            assert_eq!(apply_advice(p, Some(&a), true), Action::Restore);
+        }
+        // Loaded: the rule itself waits, so Jev's wait stands.
+        calm.load = Some(DEFER_CPU);
+        let p = &plan(&[calm], &CFG, 1_000)[0];
+        let a = advised(Advice::Defer, true);
+        assert!(matches!(apply_advice(p, Some(&a), true), Action::Defer(_)));
+
+        assert_eq!(
+            jev_hold("move:venus: Jev: better on venus, 80% sure"),
+            Some("move:venus")
+        );
+        assert_eq!(jev_hold("jev_defer: Jev: wait"), Some(DEFER_JEV));
+        assert_eq!(jev_hold(DEFER_CPU), None);
+        assert_eq!(jev_hold(DEFER_DAILY_LIMIT), None);
     }
 
     #[test]

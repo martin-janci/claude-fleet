@@ -364,6 +364,28 @@ impl Store {
         Ok(())
     }
 
+    /// Give up every pending `op` write of `tracker_id` with `why`, and
+    /// answer their `url`s (for [`Self::emit_comment_write`]). The admin
+    /// turned the op's setting off (review w50-4): a queued create or
+    /// comment would otherwise wait with no reason shown, block a second
+    /// promotion, and be sent whenever the setting is next turned on.
+    pub fn fail_pending_writes(
+        &self,
+        tracker_id: i64,
+        op: &str,
+        why: &str,
+    ) -> Result<Vec<String>, IpcError> {
+        let why: String = why.chars().take(300).collect();
+        let mut stmt = self.conn.prepare(
+            "UPDATE tracker_writes SET state = 'failed', last_error = ?3, updated_at = ?4 \
+             WHERE tracker_id = ?1 AND op = ?2 AND state = 'pending' RETURNING url",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![tracker_id, op, why, now_unix()], |r| {
+            r.get::<_, String>(0)
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// Sessions with a PR that hold a live confirmed link to an item of
     /// `tracker_id`: `(session_id, pr_url)`, once each. What turning the
     /// tracker's write-back on queues for (the caller filters sources and

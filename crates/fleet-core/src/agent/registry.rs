@@ -43,6 +43,11 @@ pub struct AgentHello {
     /// (`Store::set_host_agent_hook_port`) so provisioning points the host's
     /// hooks at it (`HubBase::for_host`).
     pub hook_port: Option<u16>,
+    /// The agent process's own id (`hello.instance`), when it sends one: the
+    /// same on every dial of one process. A hello that replaces a connection
+    /// with the same instance is that agent redialling, not a second agent
+    /// (review w32-5).
+    pub instance: Option<String>,
 }
 
 /// One row of [`AgentRegistry::snapshot`] — what `agent_status` (Task 8) and
@@ -204,11 +209,22 @@ impl AgentRegistry {
             superseded: tokio_util::sync::CancellationToken::new(),
         });
         let host_name = conn.hello.host_name.clone();
+        let instance = conn.hello.instance.clone();
         let label = peer_label(&conn.hello);
         if let Some(previous) = self.conns.insert(alias.to_string(), conn) {
             let replaced = peer_label(&previous.hello);
-            let duplicate = self.note_takeover(alias, now_unix(), replaced.clone(), label.clone());
-            if previous.hello.host_name != host_name || duplicate.is_some() {
+            // One process redialling over its own connection, which the hub
+            // had not yet noticed dead (a VPN drop, Wi-Fi to Ethernet): not
+            // a takeover by another agent, however often it happens (review
+            // w32-5). An agent that sends no instance is judged as before.
+            let same_process =
+                previous.hello.instance.is_some() && previous.hello.instance == instance;
+            let duplicate = if same_process {
+                None
+            } else {
+                self.note_takeover(alias, now_unix(), replaced.clone(), label.clone())
+            };
+            if !same_process && (previous.hello.host_name != host_name || duplicate.is_some()) {
                 let peers = duplicate
                     .map(|d| d.peers.join(", "))
                     .unwrap_or_else(|| format!("{replaced}, {label}"));
@@ -740,6 +756,30 @@ mod tests {
     }
 
     // ── reconnection ────────────────────────────────────────────────────────
+
+    /// Review w32-5: an agent on an unstable network redials over its own
+    /// connection before the hub has seen the old socket die. The same
+    /// `hello.instance` is one process, however often; a different one
+    /// still counts.
+    #[tokio::test]
+    async fn one_agent_redialling_is_not_two_agents_on_one_token() {
+        let reg = AgentRegistry::new();
+        let dial = |instance: &str| {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let h = AgentHello {
+                instance: Some(instance.into()),
+                ..hello()
+            };
+            reg.connect("laptop", h, tx);
+            rx
+        };
+        let _rx: Vec<_> = (0..4).map(|_| dial("a1")).collect();
+        assert_eq!(reg.duplicate("laptop"), None, "one process, four dials");
+        let _b1 = dial("b2");
+        let _a2 = dial("a1");
+        let dup = reg.duplicate("laptop").expect("two processes trading it");
+        assert_eq!(dup.takeovers, 2);
+    }
 
     /// Review w14-1: one takeover is a restart; two within the window are
     /// two agents on one token, flagged even when both say the same host

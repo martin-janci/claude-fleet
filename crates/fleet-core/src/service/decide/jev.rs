@@ -50,8 +50,15 @@ const SUM_TOLERANCE: f64 = 0.02;
 /// PURE: what `input_tokens` cost, in micro-USD, rounded up.
 pub fn cost_microusd(input_tokens: i64) -> i64 {
     let t = input_tokens.max(0);
-    (t * MICROUSD_PER_MILLION_INPUT + 999_999) / 1_000_000
+    t.saturating_mul(MICROUSD_PER_MILLION_INPUT)
+        .saturating_add(999_999)
+        / 1_000_000
 }
+
+/// The most input tokens one answer may report (review w47-4). A request is
+/// capped at [`MAX_REQUEST_BYTES`], far under this; a larger figure is a
+/// broken or hostile endpoint, and is booked as this much, not summed as is.
+pub const MAX_REPORTED_INPUT_TOKENS: u64 = 10_000_000;
 
 /// A noul's two ends, described.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

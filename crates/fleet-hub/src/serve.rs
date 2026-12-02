@@ -165,6 +165,17 @@ fn persist(store: &Mutex<Store>, r: &Resolved) -> Result<(), String> {
                 "[hub] retired sessions left on the disabled local host"
             );
         }
+    } else {
+        use fleet_core::service::hub::LocalRestore;
+        match fleet_core::service::hub::restore_local_host(&s)? {
+            LocalRestore::Visible => {}
+            LocalRestore::Unhidden => tracing::info!(
+                "[hub] the local host is on again: its row, hidden while it was off, is listed"
+            ),
+            LocalRestore::StillHidden => tracing::warn!(
+                "[hub] the local host is on but its row is hidden: Unhide `local` in Hosts to use it"
+            ),
+        }
     }
     Ok(())
 }
@@ -2518,6 +2529,42 @@ mod tests {
             .unwrap_err()
             .contains("unhealthy"),
             "the flag's `off` must win over the env's garbage"
+        );
+    }
+
+    /// Review w50-5: a hub switched back to `--local-host true` lists the
+    /// row it hid itself; a row a person hid stays hidden.
+    #[test]
+    fn persist_unhides_a_local_row_it_hid_and_leaves_a_persons_hide() {
+        let (_dir, store) = store_with_local_row();
+        persist(&store, &resolved(false)).unwrap();
+        assert!(
+            store
+                .lock()
+                .unwrap()
+                .get_host_row("local")
+                .unwrap()
+                .unwrap()
+                .hidden
+        );
+        // Off twice: the second start must not forget who hid it.
+        persist(&store, &resolved(false)).unwrap();
+        persist(&store, &resolved(true)).unwrap();
+        {
+            let s = store.lock().unwrap();
+            assert!(!s.get_host_row("local").unwrap().unwrap().hidden);
+            // The person hides it: the next start leaves that alone.
+            s.set_host_hidden("local", true).unwrap();
+        }
+        persist(&store, &resolved(true)).unwrap();
+        assert!(
+            store
+                .lock()
+                .unwrap()
+                .get_host_row("local")
+                .unwrap()
+                .unwrap()
+                .hidden
         );
     }
 

@@ -3755,7 +3755,10 @@ local_disabled` on every start (nothing probes `local` on such a hub, so
 they would otherwise stay live and refuse every action); they are ghosted
 on the start that finds them and reaped on the next
 (`retire_local_sessions`), and each reconcile pass reaps that `local` the
-same way. A host you hide yourself is different: Hide is reversible, so its
+same way. A hub started again with `--local-host true` lists the row it
+hid itself (one log line says so); a row hidden before the hub kept that
+record, or by a person, stays hidden until you Unhide `local` in Hosts. A
+host you hide yourself is different: Hide is reversible, so its
 sessions are only frozen at their last-known state, and Unhide finds them
 again. `refresh_projects` has no
 local projects directory to scan there and returns the stored list, after

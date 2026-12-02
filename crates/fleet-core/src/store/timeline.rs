@@ -416,6 +416,26 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// [`Self::session_event_details_since`] with each event's time:
+    /// `(at, detail)`, oldest first. The auto-restore tick reads when a
+    /// deferral Jev asked for began (review w50-3).
+    pub fn session_event_times_since(
+        &self,
+        session_id: i64,
+        kind: &str,
+        since: i64,
+    ) -> Result<Vec<(i64, String)>, crate::ipc_error::IpcError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT at, detail FROM session_events \
+             WHERE session_id = ?1 AND at >= ?2 AND kind = ?3 AND detail IS NOT NULL \
+             ORDER BY at, id",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![session_id, since, kind], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// The id of the latest conversation boundary for `session_id`. A
     /// transcript cursor stores it: `turn_seq` keeps counting across a
     /// /clear while the transcript FILE changes, so a moved generation means

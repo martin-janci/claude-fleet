@@ -29,6 +29,30 @@ pub fn context_window_for(model: Option<&str>, tokens: i64) -> i64 {
     }
 }
 
+/// [`context_window_for`] with what the session's row knows (review w47-1).
+/// A transcript names the API model id (`claude-opus-5`), never the launch
+/// alias, so a `[1m]` session read as 200k until it passed 200k tokens, and
+/// again after every compaction. The row settles it: a `launch_model` with
+/// `[1m]` is a 1M window, and a row whose current conversation was already
+/// measured against 1M (proved by a count above 200k) keeps it. Only the
+/// 200k guess is raised: another agent's own window is left alone.
+pub fn window_for_row(row: &crate::store::SessionRow, claude_session_id: &str, window: i64) -> i64 {
+    if window != WINDOW_DEFAULT {
+        return window;
+    }
+    let launched_1m = row
+        .launch_model
+        .as_deref()
+        .is_some_and(|m| m.contains("[1m]"));
+    let proved_1m = row.context.context_window == Some(WINDOW_1M)
+        && row.claude_session_id.as_deref() == Some(claude_session_id);
+    if launched_1m || proved_1m {
+        WINDOW_1M
+    } else {
+        window
+    }
+}
+
 /// The context usage after the transcript's last entry, or `None` when no
 /// usage is known — none in the tail, or a compaction after the last one
 /// (the size is unknown until the next reply).
@@ -124,11 +148,17 @@ pub async fn refresh_context(store: Arc<Mutex<Store>>, ssh: Arc<SshClient>, sess
         }
         if let Some(u) = context_from_jsonl(&text) {
             if let Ok(s) = lock(&store) {
+                // Read again: an earlier pass of this loop, or the panel's
+                // poll, may have proved the window since `row` was read.
+                let window = match s.get_session_by_id(session_id) {
+                    Ok(Some(now)) => window_for_row(&now, &claude_id, u.window),
+                    _ => window_for_row(&row, &claude_id, u.window),
+                };
                 let _ = s.set_context(
                     session_id,
                     &claude_id,
                     u.tokens,
-                    u.window,
+                    window,
                     "transcript",
                     u.model.as_deref(),
                 );
@@ -191,6 +221,56 @@ mod tests {
         assert_eq!(context_window_for(Some("claude-sonnet-5"), 10), 200_000);
         assert_eq!(context_window_for(None, 250_000), 1_000_000);
         assert_eq!(context_window_for(None, 10), 200_000);
+    }
+
+    /// Review w47-1: a transcript carries the API model id, so the row
+    /// decides. `opus[1m]` at 150k is 15%, not 75%; and a window proved once
+    /// (600k) holds after a compaction brings the count back under 200k.
+    #[test]
+    fn a_one_million_launch_is_measured_against_one_million() {
+        const C: &str = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        let s = Store::open_in_memory().unwrap();
+        s.upsert_host("local").unwrap();
+        let id = s
+            .upsert_session("s", "local", None, None, 0, 0, "running", None)
+            .unwrap();
+        s.rebind_conversation(id, C, crate::store::StartSource::Fleet, None, None)
+            .unwrap();
+        let u = context_from_jsonl(&asst("claude-opus-5", 0, 150_000, 0, 0)).unwrap();
+        assert_eq!(u.window, WINDOW_DEFAULT);
+        let row = s.get_session_by_id(id).unwrap().unwrap();
+        assert_eq!(window_for_row(&row, C, u.window), WINDOW_DEFAULT);
+
+        s.set_session_launch_model(id, Some("opus[1m]")).unwrap();
+        let row = s.get_session_by_id(id).unwrap().unwrap();
+        let window = window_for_row(&row, C, u.window);
+        assert_eq!(window, WINDOW_1M);
+        s.set_context(id, C, u.tokens, window, "transcript", None)
+            .unwrap();
+        let row = s.get_session_by_id(id).unwrap().unwrap();
+        assert_eq!(row.context_pct, Some(15.0));
+
+        // No launch alias: 600k proves the window, and 150k after a compact
+        // stays on it.
+        s.set_session_launch_model(id, None).unwrap();
+        s.set_context(
+            id,
+            C,
+            600_000,
+            context_window_for(None, 600_000),
+            "transcript",
+            None,
+        )
+        .unwrap();
+        let row = s.get_session_by_id(id).unwrap().unwrap();
+        assert_eq!(window_for_row(&row, C, WINDOW_DEFAULT), WINDOW_1M);
+        // Another conversation's proof is not this one's, and another
+        // agent's own window is never raised.
+        assert_eq!(
+            window_for_row(&row, "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", WINDOW_DEFAULT),
+            WINDOW_DEFAULT
+        );
+        assert_eq!(window_for_row(&row, C, 272_000), 272_000);
     }
 
     #[test]

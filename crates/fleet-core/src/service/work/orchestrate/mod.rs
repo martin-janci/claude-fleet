@@ -1992,6 +1992,10 @@ pub async fn plan_now(
     .await
 }
 
+/// The largest budget a grant takes, in cents: 1 000 000 USD, the ceiling
+/// the settings give a fleet day. Above it is a unit slip (review w47-3).
+pub const GRANT_MAX_BUDGET_CENTS: i64 = 100_000_000;
+
 /// `work_link { action: mission_grant, mission_id, level, hours?, budget_cents?,
 /// until_done?, hosts?, max_parallel?, profile? }`: a person signs what the
 /// loop may do by itself, for this plan, until it expires: after `hours`, or
@@ -2040,6 +2044,20 @@ pub fn grant(
     if args.budget_cents.is_some_and(|b| b <= 0) {
         return Err(IpcError::new(codes::E_INVALID, "a budget is more than 0"));
     }
+    // Cents, not micro-USD: a figure past the ceiling is a unit slip, and
+    // unbounded it wrapped the micro-USD product negative (review w47-3).
+    if args
+        .budget_cents
+        .is_some_and(|b| b > GRANT_MAX_BUDGET_CENTS)
+    {
+        return Err(IpcError::new(
+            codes::E_INVALID,
+            format!(
+                "budget_cents is in cents, at most {GRANT_MAX_BUDGET_CENTS} (${})",
+                GRANT_MAX_BUDGET_CENTS / 100
+            ),
+        ));
+    }
     let hosts = args.hosts.clone().map(|h| {
         h.into_iter()
             .map(|x| x.trim().to_string())
@@ -2081,7 +2099,7 @@ pub fn grant(
             level,
             granted_by: &who,
             hosts,
-            budget_micros: args.budget_cents.map(|c| c * 10_000),
+            budget_micros: args.budget_cents.map(|c| c.saturating_mul(10_000)),
             max_parallel: args.max_parallel.map(|p| p as i64),
             profile: profile.clone(),
             expires_at: if until_done {
