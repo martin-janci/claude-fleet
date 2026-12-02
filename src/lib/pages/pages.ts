@@ -576,7 +576,10 @@ export function formatCell(ty: ColType, v: unknown, now = Math.floor(Date.now() 
     }
     case 'tokens': {
       const n = Number(v);
-      if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+      // The unit follows the ROUNDED figure (review w47-6): 999_960 is
+      // "1.0M", never "1000.0k".
+      if (n >= 999_950_000) return `${(n / 1_000_000_000).toFixed(1)}B`;
+      if (n >= 999_950) return `${(n / 1_000_000).toFixed(1)}M`;
       if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
       return String(n);
     }
