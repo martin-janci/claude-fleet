@@ -43,8 +43,9 @@
 //! * **`session_events`** (`work.retention.timeline_work_events_days`, by
 //!   `at`): only [`WORK_EVENT_KINDS`]; the newest event of each kind per
 //!   session is kept by BOTH orders its readers use — `at DESC, id DESC`
-//!   (`newest_session_event_of`, a pending handover) and `MAX(id)` (the
-//!   M11.3 keep in `tidy_sessions`) — so a clock step cannot drop either.
+//!   (`newest_session_event_of`) and `MAX(id)` (a pending handover's
+//!   `last_written_session_event_of`, the M11.3 keep in `tidy_sessions`) —
+//!   so a clock step cannot drop either.
 //!
 //! * **`work_item_descriptions`** (the `describe` cache, by `fetched_at`):
 //!   the one table here with NO liveness rule — a cached full description is
