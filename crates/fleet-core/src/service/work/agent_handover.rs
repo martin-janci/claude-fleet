@@ -140,14 +140,16 @@ fn request_detail(nonce: &str, submit_seq: i64) -> String {
 }
 
 /// The pending request's nonce and the `prompt_submit_seq` it was made at
-/// (`None` for a request recorded before M10.1), if the newest handover
-/// event is a request younger than [`PENDING_TTL_SECS`].
+/// (`None` for a request recorded before M10.1), if the handover event
+/// written last is a request younger than [`PENDING_TTL_SECS`]. "Last" is by
+/// insertion, not by `at`: the clock may step back between a request and the
+/// event that settles it, and the request must not then stay pending.
 fn pending(
     s: &Store,
     session_id: i64,
     now: i64,
 ) -> Result<Option<(String, Option<i64>)>, IpcError> {
-    Ok(s.newest_session_event_of(session_id, EV_KINDS)?
+    Ok(s.last_written_session_event_of(session_id, EV_KINDS)?
         .filter(|e| e.kind == EV_REQUESTED && e.at > now - PENDING_TTL_SECS)
         .and_then(|e| e.detail)
         .map(|d| match d.split_once(' ') {
@@ -533,6 +535,29 @@ mod tests {
         assert!(!on_stop(&s, id, "conv-1", Some("I did something else")).unwrap());
         let newest = s.newest_session_event_of(id, EV_KINDS).unwrap().unwrap();
         assert_eq!(newest.kind, EV_MISSING);
+    }
+
+    /// The wall clock may step back between a request and what settles it
+    /// (NTP, a VM's time sync: 3 s on WSL2 under load). The settling event
+    /// is then stamped EARLIER than the request it was written after, and
+    /// must still settle it: a request whose send has already failed is not
+    /// pending, whatever the clock said.
+    #[test]
+    fn a_request_settled_after_the_clock_stepped_back_is_not_pending() {
+        let (st, id) = store();
+        let s = st.lock().unwrap();
+        s.insert_session_event_for(id, Some("conv-1"), EV_REQUESTED, Some("n1 0"))
+            .unwrap();
+        s.insert_session_event(id, EV_SEND_FAILED, Some("no route"))
+            .unwrap();
+        s.conn_for_test()
+            .execute(
+                "UPDATE session_events SET at = at - 3 WHERE session_id = ?1 AND kind = ?2",
+                rusqlite::params![id, EV_SEND_FAILED],
+            )
+            .unwrap();
+        let now = crate::service::catalog::now_secs();
+        assert_eq!(pending(&s, id, now).unwrap(), None);
     }
 
     #[test]
