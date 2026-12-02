@@ -450,11 +450,15 @@ the same disk does not survive the disk.
 **Before a migration.** When a new image is about to migrate the database
 (its schema is older than the build's), the hub first copies it to
 `<data>/backups/pre-migrate-<schema>-<stamp>.db`, `<schema>` being the
-version it migrates from, and keeps the newest three `pre-migrate-*` files.
+version it migrates from. Once the migration went through it keeps the
+newest three `pre-migrate-*` files; a start that fails part-way removes none,
+and a restart of it does not copy an unchanged database again.
 So `docker compose pull && up -d` always leaves a way back to the database
 the previous version wrote. A start with no migration to run copies nothing.
-If the copy fails, the hub does not migrate and exits with the reason; if
-only free space is short, it migrates without a copy and says so on stderr.
+If the copy fails, the hub does not migrate and exits with the reason: fix it,
+go back to the previous image, or set `FLEET_HUB_NO_PRE_MIGRATE_COPY=1` to
+migrate without a copy. If only free space is short (the database's size plus
+256 MiB), it migrates without a copy and says so on stderr.
 
 Or by hand, or from a scheduler:
 

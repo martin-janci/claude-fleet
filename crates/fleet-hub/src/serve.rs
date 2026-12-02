@@ -67,8 +67,16 @@ pub(crate) fn open_store_with_bus(
     // open, and without a copy the only way back is yesterday's daily. Every
     // subcommand opens through here, so whichever runs first copies.
     use fleet_core::service::hub_storage::{backup_before_migrate, PreMigrate};
+    // Review w03-4: a copy that cannot be taken stops the start, and under
+    // `restart: unless-stopped` that is a loop. The operator who accepts a
+    // migration without one says so here.
+    let no_copy = std::env::var_os(NO_PRE_MIGRATE_COPY_ENV).is_some_and(|v| v == "1");
     match backup_before_migrate(&data_dir, fleet_core::store::now_unix()) {
         Ok(PreMigrate::NotNeeded) => {}
+        Ok(PreMigrate::AlreadyTaken(path)) => out::error(&format!(
+            "the copy taken before this migration is still current: {}",
+            path.display()
+        )),
         // stderr, not stdout: a `--json` subcommand's stdout stays its answer.
         Ok(PreMigrate::Taken(info)) => out::error(&format!(
             "copied the database to {} (schema {}) before migrating it",
@@ -79,10 +87,16 @@ pub(crate) fn open_store_with_bus(
             "migrating the database WITHOUT a copy first: {why}. \
              Free space and restart if you want one."
         )),
+        Err(e) if no_copy => out::error(&format!(
+            "migrating the database WITHOUT a copy first ({NO_PRE_MIGRATE_COPY_ENV}=1): \
+             the copy failed: {e}"
+        )),
         Err(e) => {
             return Err(format!(
                 "not migrating the claude-fleet database at {}: the copy taken before a \
-                 migration failed: {e}. Fix that (permissions of {}/backups?) and start again.",
+                 migration failed: {e}. Fix that (permissions of {}/backups?) and start again, \
+                 go back to the previous image, or set {NO_PRE_MIGRATE_COPY_ENV}=1 to migrate \
+                 without a copy.",
                 db_path.display(),
                 data_dir.display()
             ))
@@ -104,8 +118,14 @@ pub(crate) fn open_store_with_bus(
         )
     })?;
     fleet_core::service::provision::set_private_mode(&db_path);
+    // Only now, with the store open and migrated (review w03-1): until then
+    // every copy may be the one to go back to.
+    fleet_core::service::hub_storage::prune_pre_migrate_copies(&data_dir);
     Ok(store)
 }
+
+/// Set to `1`, a pre-migration copy that fails does not stop the start.
+const NO_PRE_MIGRATE_COPY_ENV: &str = "FLEET_HUB_NO_PRE_MIGRATE_COPY";
 
 /// Resolve options against the settings in the opened store, so the checks
 /// in `resolve` — the plaintext refusal above all — see the stored values.
@@ -891,6 +911,13 @@ pub async fn serve(opts: &HubOptions, env: &HashMap<String, String>) -> Result<E
     // File downloads live under the data dir; a copy the last run left
     // half-done fails now, before a client can ask for it.
     if let Ok(s) = store.lock() {
+        // A queued prompt the last run was typing when it stopped is failed
+        // and listed, not left recorded as sent (review w35-1).
+        match s.fail_interrupted_deferred_prompts(fleet_core::store::now_unix()) {
+            Ok(0) => {}
+            Ok(n) => tracing::warn!(n, "queued prompts cut off mid-typing by the last stop"),
+            Err(e) => tracing::warn!(error = %e, "could not fail interrupted queued prompts"),
+        }
         match fleet_core::service::downloads::init(&r.data_dir, &s) {
             Ok(dir) => tracing::info!(dir = %dir.display(), "downloads ready"),
             Err(e) => tracing::warn!(error = %e, "downloads unavailable"),

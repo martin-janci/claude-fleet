@@ -957,7 +957,8 @@ pub fn resume_session_args(
 /// the caller named one (`""` = the host's own); else the past session's,
 /// when its row is still known and was on `host`; else, when it ran on
 /// another host on a known account, the login on `host` a move would take
-/// (review w06-7, `move_session::target_login_in`); else the host's own. A
+/// (review w06-7, `move_session::target_login_in`: the one signed in to the
+/// same account, else the one of the same name); else the host's own. A
 /// login fleet picked (the past session's or the host's own) that is past
 /// `accounts.pause_at` gives way to another login on the host with headroom
 /// ([`account_limits::login_with_headroom_for`]): the conversation resumes under
@@ -990,9 +991,12 @@ pub(crate) fn resume_profile(
         // Review w06-7: the past session ran on another host. The login
         // travels by account, as a move's does
         // (`move_session::target_login_in`): the login on `host` signed in
-        // to the same account first, else the host's own or the one with
-        // headroom. Unknown account, or no login there may take it: the
-        // host's own choice, as before (a resume refuses nothing here).
+        // to the same account first; else the login of the SAME NAME on
+        // `host` when it is signed in, whatever its account (the third
+        // step of `target_login`, review w03-5); else the host's own or
+        // the one with headroom. Unknown account, or no login there may
+        // take it: the host's own choice, as before (a resume refuses
+        // nothing here).
         None => match (plan.link_id, plan.project_id) {
             (Some(id), Some(pid)) => past_session_elsewhere(s, id, host)?
                 .and_then(|(profile, account)| {
@@ -1675,6 +1679,12 @@ mod tests {
         // A host with no login on that account: its own, as before.
         seed_usage(&s, "pi", None, "acct-pi", 10.0, now);
         assert_eq!(profile("pi"), None);
+        // Review w03-5: no login on that account, but a signed-in profile
+        // of the same name: that one, as a move takes it, not the host's
+        // own.
+        seed_usage(&s, "nas", None, "acct-nas", 10.0, now);
+        seed_usage(&s, "nas", Some("work"), "acct-other", 10.0, now);
+        assert_eq!(profile("nas").as_deref(), Some("work"), "same name");
     }
 
     #[test]
