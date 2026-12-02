@@ -17,6 +17,8 @@ pub mod exec;
 pub mod hook_relay;
 pub mod install;
 pub mod launchd;
+#[cfg(unix)]
+pub mod log_cap;
 pub mod proxy;
 pub mod report;
 pub mod scope;

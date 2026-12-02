@@ -195,6 +195,12 @@ fn run(args: cli::RunArgs) -> ExitCode {
         .with(fmt)
         .with(fleet_agent::report::ReportLayer)
         .init();
+    // launchd appends stderr to one file for ever (review w46-3): cap it
+    // here, now and hourly. A no-op wherever stderr is not that file.
+    #[cfg(unix)]
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        fleet_agent::log_cap::watch_stderr(fleet_agent::launchd::log_path(&home));
+    }
     // Settled before the runtime's threads exist: it may set
     // `RUNTIME_DIRECTORY`, which the hub's `update_now` line reads to know
     // where to drop `update-now`. And before the config is read: a new

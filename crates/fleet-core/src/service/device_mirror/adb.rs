@@ -76,9 +76,18 @@ pub async fn server_version(s: &mut (impl Stream + ?Sized)) -> Result<u32, IpcEr
 }
 
 pub async fn forwarded_ports(s: &mut (impl Stream + ?Sized)) -> Result<Vec<u16>, IpcError> {
+    Ok(ports_of(&list_forward(s).await?))
+}
+
+/// The server's forward list, one `serial local remote` line each.
+pub async fn list_forward(s: &mut (impl Stream + ?Sized)) -> Result<String, IpcError> {
     let body = request(s, "host:list-forward").await?;
-    Ok(String::from_utf8_lossy(&body)
-        .lines()
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+/// PURE: the local tcp ports a forward list names.
+pub fn ports_of(list: &str) -> Vec<u16> {
+    list.lines()
         .filter_map(|l| {
             l.split_whitespace()
                 .nth(1)?
@@ -86,7 +95,28 @@ pub async fn forwarded_ports(s: &mut (impl Stream + ?Sized)) -> Result<Vec<u16>,
                 .parse()
                 .ok()
         })
-        .collect())
+        .collect()
+}
+
+/// PURE: the scrcpy forwards `serial` still holds in a forward list: its
+/// lines whose local port is one of [`SCRCPY_PORTS`] and whose remote is a
+/// `localabstract:scrcpy…` socket. A mirror that did not end through its
+/// watcher (the app quit or crashed with the window open) leaves its forward
+/// on the host, adb keeps it until the device detaches, and there are only
+/// 17 ports (review w46-1). The caller holds the device's claim and mirrors
+/// it nowhere, so every such line is a leftover.
+pub fn stale_scrcpy_forwards(list: &str, serial: &str) -> Vec<u16> {
+    list.lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            let (who, local, remote) = (f.next()?, f.next()?, f.next()?);
+            let port: u16 = local.strip_prefix("tcp:")?.parse().ok()?;
+            (who == serial
+                && SCRCPY_PORTS.contains(&port)
+                && remote.starts_with("localabstract:scrcpy"))
+            .then_some(port)
+        })
+        .collect()
 }
 
 pub async fn kill_forward(
@@ -200,6 +230,20 @@ mod tests {
         let (mut c, req) = served(format!("OKAY{:04x}{list}", list.len())).await;
         assert_eq!(forwarded_ports(&mut c).await.unwrap(), vec![27183, 27185]);
         assert_eq!(req.await.unwrap(), "host:list-forward");
+    }
+
+    /// Review w46-1: only this serial's scrcpy forwards in the scrcpy range.
+    #[test]
+    fn stale_scrcpy_forwards_are_this_serials_scrcpy_lines_only() {
+        let list = "R5CT1 tcp:27183 localabstract:scrcpy_1a2b\n\
+                    R5CT1 tcp:27184 tcp:8080\n\
+                    R5CT1 tcp:9000 localabstract:scrcpy_ffff\n\
+                    OTHER tcp:27185 localabstract:scrcpy_3c4d\n\
+                    R5CT1 tcp:27186 localabstract:scrcpy\n\
+                    garbage\n";
+        assert_eq!(stale_scrcpy_forwards(list, "R5CT1"), vec![27183, 27186]);
+        assert_eq!(stale_scrcpy_forwards(list, "NONE"), Vec::<u16>::new());
+        assert_eq!(ports_of(list), vec![27183, 27184, 9000, 27185, 27186]);
     }
 
     #[tokio::test]

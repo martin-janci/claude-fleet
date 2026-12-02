@@ -18,13 +18,14 @@ export interface ClipboardHost {
 }
 
 /** Build the prompt text for a set of uploaded remote paths: space-joined,
- *  POSIX single-quoted (embedded quotes escaped as '\'') when a path
- *  contains whitespace or a quote, trailing space so the user can keep
- *  typing. */
+ *  POSIX single-quoted (embedded quotes escaped as '\'') unless a path is
+ *  made only of characters no shell reads (a file name is a stranger's
+ *  text: `report(1).pdf`, `R&D.pdf`, `$(x).png`), trailing space so the
+ *  user can keep typing. */
 export function pathsToPasteText(paths: string[]): string {
   return (
     paths
-      .map((p) => (/[\s']/.test(p) ? `'${p.replace(/'/g, "'\\''")}'` : p))
+      .map((p) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(p) ? p : `'${p.replace(/'/g, "'\\''")}'`))
       .join(' ') + ' '
   );
 }

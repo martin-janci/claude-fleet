@@ -344,6 +344,20 @@ fn read_log_file(path: &Path) -> std::io::Result<String> {
 
 /// `hub_log`: the matching lines of the log files in `dir`, oldest first.
 pub fn hub_log(dir: &Path, args: &Value, now: i64) -> Result<Value, String> {
+    log_lines(dir, args, now, 1000, ANSWER_MAX_BYTES)
+}
+
+/// [`hub_log`] with its two caps given: at most `max_lines` (and `limit`,
+/// when the call names fewer) and `max_bytes` of lines, the newest kept.
+/// A desktop's log upload reads through here with the upload's own caps
+/// (review w45-2): an answer's 48 KiB is not what an upload may carry.
+pub(crate) fn log_lines(
+    dir: &Path,
+    args: &Value,
+    now: i64,
+    max_lines: usize,
+    max_bytes: usize,
+) -> Result<Value, String> {
     let (since, until) = window(args, now)?;
     let max_level = match args.get("level").and_then(Value::as_str) {
         Some(l) => Some(level_rank(l).ok_or("level: error | warn | info | debug | trace")?),
@@ -358,7 +372,7 @@ pub fn hub_log(dir: &Path, args: &Value, now: i64) -> Result<Value, String> {
         .and_then(Value::as_str)
         .filter(|t| !t.is_empty())
         .map(str::to_lowercase);
-    let want = limit(args, 200, 1000);
+    let want = limit(args, 200, max_lines);
     let files = logging::log_files(dir);
     // Newest first, so the newest lines are the ones kept.
     let mut kept: Vec<String> = Vec::new();
@@ -411,7 +425,7 @@ pub fn hub_log(dir: &Path, args: &Value, now: i64) -> Result<Value, String> {
             matched.push(cut(&line, LINE_MAX_CHARS));
         }
         for line in matched.into_iter().rev() {
-            if kept.len() >= want || bytes + line.len() > ANSWER_MAX_BYTES {
+            if kept.len() >= want || bytes + line.len() > max_bytes {
                 more = true;
                 break 'files;
             }
@@ -643,9 +657,16 @@ pub fn client_log(logs: &Mutex<ClientLogs>, args: &Value, now: i64) -> Result<Va
                 bytes += l.len() + 1;
                 kept.push(l);
             }
-            let more = kept.len() < matched.len();
+            // What the upload really covers (review w45-2): a client sends
+            // its newest lines up to a cap, so a busy one's upload starts
+            // later than the window asked for. Then "no match" is not "no
+            // such line in the window", and `more` says so.
+            let covers_since = u.lines.iter().find_map(|l| line_time(l));
+            let cut_short = client_logs::at_upload_cap(&u.lines)
+                && covers_since.is_some_and(|t| t > since);
+            let more = kept.len() < matched.len() || cut_short;
             kept.reverse();
-            json!({ "client": origin, "app": u.app, "sent_at": u.at, "lines": kept, "more": more })
+            json!({ "client": origin, "app": u.app, "sent_at": u.at, "covers_since": covers_since, "lines": kept, "more": more })
         })
         .collect();
     Ok(json!({ "asked": false, "clients": clients }))

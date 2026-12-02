@@ -5,7 +5,7 @@
 //!
 //! **Whose a row is.** Every row is a person's: a save writes the caller's
 //! person, and a caller reads, replaces and clears only rows it may own
-//! (`ViewScope::may_own_person_row`: its own, and fleet's own rows on a
+//! (`ViewScope::owns_personal_row`: its own, and fleet's own rows on a
 //! single-person fleet or for the hub's own reader). Anyone else's row
 //! answers as absent. A per-host token is not served the tool: a session
 //! runs no wizard.
@@ -145,7 +145,7 @@ fn readable(
     // The caller's own row first; on a single-person fleet, fleet's own.
     for person in [scope.person, None] {
         if let Some(r) = s.wizard_state(kind, key, person)? {
-            if scope.may_own_person_row(None, r.person_id) {
+            if scope.owns_personal_row(r.person_id) {
                 return Ok(Some(r));
             }
         }
@@ -166,7 +166,7 @@ pub fn list(
     let s = lock(store)?;
     Ok(s.wizard_states(kind)?
         .into_iter()
-        .filter(|r| scope.may_own_person_row(None, r.person_id))
+        .filter(|r| scope.owns_personal_row(r.person_id))
         .collect())
 }
 
@@ -179,6 +179,18 @@ pub fn get(
 ) -> Result<Option<WizardStateRow>, IpcError> {
     let s = lock(store)?;
     readable(&s, scope, kind, key)
+}
+
+/// A wizard is a person's: a caller that proves none (and is not the hub's
+/// own desktop) saves nothing, rather than a row of fleet's own (w44-5).
+fn not_nobodys(scope: &ViewScope) -> Result<(), IpcError> {
+    if scope.may_write_personal_row() {
+        return Ok(());
+    }
+    Err(IpcError::new(
+        crate::ipc_error::codes::E_FORBIDDEN,
+        "a wizard is a person's, and this device is bound to no person",
+    ))
 }
 
 /// `wizard_state { save, kind, key?, step, answers, label? }`: where the
@@ -200,6 +212,7 @@ pub fn save(
         return Err(invalid(format!("step must be 1..{STEP_MAX}")));
     }
     let answers = check_answers(args.answers.as_ref())?;
+    not_nobodys(scope)?;
     let s = lock(store)?;
     let person = match readable(&s, scope, kind, &key)? {
         Some(r) => r.person_id,

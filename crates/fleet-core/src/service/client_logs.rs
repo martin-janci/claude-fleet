@@ -30,6 +30,17 @@ const WANT_TTL_SECS: i64 = 600;
 const UPLOAD_TTL_SECS: i64 = 3600;
 /// Most lines one upload keeps, and most characters per line.
 pub const UPLOAD_MAX_LINES: usize = 2000;
+/// Most bytes of lines one upload carries (the phone's cap too): half the
+/// route's 1 MiB body, which leaves room for JSON escaping.
+pub const UPLOAD_MAX_BYTES: usize = 512 * 1024;
+
+/// Whether an upload looks cut at a client's cap, by lines or by bytes
+/// (within one longest line of it): its first line is then where the cap
+/// fell, not where the client's log starts.
+pub fn at_upload_cap(lines: &[String]) -> bool {
+    lines.len() >= UPLOAD_MAX_LINES
+        || lines.iter().map(|l| l.len() + 1).sum::<usize>() + LINE_MAX_CHARS * 4 >= UPLOAD_MAX_BYTES
+}
 const LINE_MAX_CHARS: usize = 2000;
 /// Most clients whose uploads are kept at once.
 const MAX_CLIENTS: usize = 16;
@@ -201,18 +212,25 @@ pub fn own_lines(dir: Option<&Path>, minutes: i64, now: i64) -> Vec<String> {
     let Some(dir) = dir else {
         return Vec::new();
     };
-    let args = json!({ "minutes": minutes.clamp(1, MAX_MINUTES), "limit": 1000 });
-    crate::service::fleet_agents::diagnostics::hub_log(dir, &args, now)
-        .ok()
-        .and_then(|v| {
-            v["lines"].as_array().map(|ls| {
-                ls.iter()
-                    .filter_map(Value::as_str)
-                    .map(|l| crate::logging::redact(l).into_owned())
-                    .collect()
-            })
+    let args = json!({ "minutes": minutes.clamp(1, MAX_MINUTES), "limit": UPLOAD_MAX_LINES });
+    // The upload's own caps, not an answer's 48 KiB (review w45-2).
+    crate::service::fleet_agents::diagnostics::log_lines(
+        dir,
+        &args,
+        now,
+        UPLOAD_MAX_LINES,
+        UPLOAD_MAX_BYTES,
+    )
+    .ok()
+    .and_then(|v| {
+        v["lines"].as_array().map(|ls| {
+            ls.iter()
+                .filter_map(Value::as_str)
+                .map(|l| crate::logging::redact(l).into_owned())
+                .collect()
         })
-        .unwrap_or_default()
+    })
+    .unwrap_or_default()
 }
 
 /// What one poll came to.

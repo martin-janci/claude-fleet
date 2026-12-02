@@ -1098,6 +1098,8 @@ pub async fn serve(opts: &HubOptions, env: &HashMap<String, String>) -> Result<E
         Arc::clone(&bus),
         CONFIRM_EXPIRY_CHECK,
     ));
+    // Kept for the stop path: the cards still waiting then (review w49-3).
+    let confirms_at_stop = Arc::clone(&guards.confirms);
     let (shutdown, serve_task) = mcp::start_with_listener(
         Arc::clone(&store),
         Arc::clone(&ssh),
@@ -1319,6 +1321,16 @@ pub async fn serve(opts: &HubOptions, env: &HashMap<String, String>) -> Result<E
     // still up.
     ticks_cancel.cancel();
     shutdown.cancel();
+    // Control's cards that nobody answered live in memory only, and Control
+    // was told not to retry: tell it they are gone, into the deferred queue,
+    // which is durable (review w49-3). Bounded, so a stuck write cannot hold
+    // the stop.
+    if tokio::time::timeout(CONFIRMS_AT_STOP_TIMEOUT, confirms_at_stop.end_for_stop())
+        .await
+        .is_err()
+    {
+        tracing::warn!("telling Control about its unanswered cards did not finish in time");
+    }
     // Let in-flight requests drain before tearing down what they use.
     if !serve_task.is_finished() {
         match tokio::time::timeout(DRAIN_TIMEOUT, serve_task).await {
@@ -1414,6 +1426,9 @@ fn warn_if_confirm_destructive(store: &Mutex<Store>) {
 
 /// How often the hub looks for confirmation requests that expired.
 const CONFIRM_EXPIRY_CHECK: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// How long the stop path waits for the notes about unanswered cards.
+const CONFIRMS_AT_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Every `every`, drop expired confirmation requests and, when any went,
 /// emit `confirm:changed` so every device re-reads the queue.

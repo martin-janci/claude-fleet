@@ -11,6 +11,7 @@
 // text; the backend checks the rows again.
 
 import { invokeCmd, type Result } from './result';
+import { cutText } from './cut_text';
 import { bumpWorkChanged } from './work';
 
 /** One row (`plan_import::PlanRow`). */
@@ -76,7 +77,7 @@ function plain(cell: string): string {
 export function shortTitle(text: string): string {
   const t = plain(text);
   const cut = t.split(/;|\s\(|:\s/)[0].trim() || t;
-  return cut.length > PLAN_TITLE_MAX ? `${cut.slice(0, PLAN_TITLE_MAX - 1).trimEnd()}…` : cut;
+  return cut.length > PLAN_TITLE_MAX ? `${cutText(cut, PLAN_TITLE_MAX - 1).trimEnd()}…` : cut;
 }
 
 function col(head: string[], ...names: string[]): number {

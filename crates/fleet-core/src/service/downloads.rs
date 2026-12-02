@@ -251,9 +251,19 @@ mod control {
 /// How often a paused copy looks whether it may go on.
 const PAUSE_POLL: Duration = Duration::from_millis(250);
 
+/// The longest a copy stays paused. A paused copy holds its whole size of
+/// the download budget, its `.part` file and this poll, and neither the
+/// retention sweep nor `make_room` touches a `fetching` row: a pause
+/// somebody forgot refused everyone's `send_file` until the hub restarted
+/// (review w46-5).
+const PAUSE_MAX: Duration = Duration::from_secs(24 * 3600);
+
 /// Before each slice: wait while the copy is paused; `E_CANCELLED` once it
-/// was removed (the row is gone, so nothing more is worth reading).
+/// was removed (the row is gone, so nothing more is worth reading), and
+/// `E_TIMEOUT` once it has been paused for [`PAUSE_MAX`] (the copy's error
+/// arm then removes its files and fails the row).
 async fn hold_while_paused(id: i64) -> Result<(), IpcError> {
+    let held_since = tokio::time::Instant::now();
     loop {
         if control::is_stopped(id) {
             return Err(IpcError::new(
@@ -263,6 +273,12 @@ async fn hold_while_paused(id: i64) -> Result<(), IpcError> {
         }
         if !control::is_paused(id) {
             return Ok(());
+        }
+        if held_since.elapsed() >= PAUSE_MAX {
+            return Err(IpcError::new(
+                codes::E_TIMEOUT,
+                "the download was paused for more than 24 hours and was ended; send the file again",
+            ));
         }
         tokio::time::sleep(PAUSE_POLL).await;
     }

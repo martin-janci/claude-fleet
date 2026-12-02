@@ -281,6 +281,20 @@ pub fn plan_end(outcome: &RunOutcome, attempts: u32, max_retries: u32, now: i64)
     }
 }
 
+/// A job that already queued an action ran to that point once: its process
+/// stopped before the run was recorded, and the lease handed it out again.
+/// Running it a second time pays for the model twice and queues (under
+/// `act`: carries out) the same write twice, so it ends `done` with the
+/// action it has (review w49-4). `None` for a job with no action yet.
+pub(crate) fn already_acted(store: &Mutex<Store>, job: &AgentJobRow) -> Option<RunOutcome> {
+    let s = store.lock().ok()?;
+    let first = s.agent_actions_of_job(job.id).ok()?.into_iter().next()?;
+    Some(RunOutcome::Done {
+        result: Some(serde_json::json!({ "action_id": first.id, "resumed": true }).to_string()),
+        cost_micros: 0,
+    })
+}
+
 fn cost_of(outcome: &RunOutcome) -> i64 {
     match outcome {
         RunOutcome::Done { cost_micros, .. }
@@ -415,6 +429,9 @@ pub async fn run_with(store: &Mutex<Store>, reg: &Registry, now: i64) -> usize {
         }
         (jobs, rules, get_u32(&s, settings::AGENTS_MAX_RETRIES))
     };
+    // Each job is recorded as it ends, not when the slowest of the pass has
+    // (review w49-4): a hub stop in between left a finished job `running`,
+    // and its lease then ran it, and carried its action out, a second time.
     let runs = jobs.iter().zip(&rules).map(|(job, rule)| async move {
         let started = std::time::Instant::now();
         let outcome = match reg.runner(&job.agent) {
@@ -425,22 +442,19 @@ pub async fn run_with(store: &Mutex<Store>, reg: &Registry, now: i64) -> usize {
                 cost_micros: 0,
             },
         };
-        (outcome, started.elapsed().as_millis() as i64)
-    });
-    let outcomes = futures_util::future::join_all(runs).await;
-    let ended = crate::store::now_unix().max(now);
-    {
+        let ms = started.elapsed().as_millis() as i64;
+        let ended = crate::store::now_unix().max(now);
+        // Taken after the run, never across it.
         let Ok(s) = store.lock() else {
-            return 0;
+            return;
         };
-        for (job, (outcome, ms)) in jobs.iter().zip(&outcomes) {
-            let end = plan_end(outcome, job.attempts, max_retries, ended);
-            if let Err(e) = s.finish_agent_job(job.id, &end, cost_of(outcome), ended) {
-                tracing::warn!(job_id = job.id, error = %e, "[agents] recording a run failed");
-            }
-            trace::ended(&s, job, outcome, &end, *ms, ended);
+        let end = plan_end(&outcome, job.attempts, max_retries, ended);
+        if let Err(e) = s.finish_agent_job(job.id, &end, cost_of(&outcome), ended) {
+            tracing::warn!(job_id = job.id, error = %e, "[agents] recording a run failed");
         }
-    }
+        trace::ended(&s, job, &outcome, &end, ms, ended);
+    });
+    futures_util::future::join_all(runs).await;
     jobs.len() + execute_approved(store, reg).await
 }
 

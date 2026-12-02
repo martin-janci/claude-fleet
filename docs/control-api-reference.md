@@ -293,7 +293,7 @@ Parameters (* required): `confirm_nonce`, `new_worker`, `prompt`*, `raw`, `reque
 
 Ensure the UX agent's operator session exists on a reachable host; returns its row.
 
-Access: the master, a paired device or a per-host token · deadline 300 s.
+Access: the master or a paired device; not a per-host token · deadline 300 s.
 
 ### `env_vars`
 
@@ -577,7 +577,7 @@ Parameters (* required): `base_branch`, `confirm_nonce`, `host_alias`*, `name`*,
 
 Whether the UX agent can work, and why not: absent|lost|no_mcp|token_revoked|no_host|host_down; fallback: where ensure_operator moves it.
 
-Access: the master, a paired device or a per-host token · readonly tokens too · deadline 60 s.
+Access: the master or a paired device; not a per-host token · readonly tokens too · deadline 60 s.
 
 ### `org_admin`
 

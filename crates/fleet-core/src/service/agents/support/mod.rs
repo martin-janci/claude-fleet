@@ -1011,6 +1011,11 @@ impl SupportRunner {
 #[async_trait::async_trait]
 impl AgentRunner for SupportRunner {
     async fn run(&self, job: &AgentJobRow, rule: Option<&AgentRuleRow>) -> RunOutcome {
+        if rule.is_some() {
+            if let Some(done) = super::already_acted(&self.store, job) {
+                return done;
+            }
+        }
         match rule {
             None => skipped("the rule was revoked"),
             Some(rule) => self.investigate(job, rule).await,

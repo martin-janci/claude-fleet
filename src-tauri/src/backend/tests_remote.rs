@@ -1135,6 +1135,52 @@ async fn a_timed_out_read_is_not_outcome_unknown_but_a_timed_out_mutation_is() {
     assert_eq!(unknown(&e), Some(json!(true)), "{:?}", e.details);
 }
 
+/// Review w49-1: a connection that dropped AFTER the request went out leaves
+/// a mutation's outcome unknown, exactly as a timeout does; a failure to
+/// connect sent nothing, and a read changed nothing.
+#[tokio::test]
+async fn a_dropped_connection_marks_a_mutation_outcome_unknown_but_a_refused_one_does_not() {
+    struct Fails(&'static str);
+    #[async_trait::async_trait]
+    impl HubTransport for Fails {
+        async fn post_json(&self, _: &str, _: &str, _: String) -> Result<HubResponse, String> {
+            Err(self.0.to_string())
+        }
+    }
+    let unknown = |e: &fleet_core::ipc_error::IpcError| {
+        e.details
+            .as_ref()
+            .and_then(|d| d.get("outcome_unknown"))
+            .cloned()
+    };
+    let dropped = HubBackend::with_transport(
+        cfg(),
+        Arc::new(Fails("read from hub:443: connection reset by peer")),
+    );
+    let e = dropped
+        .call_text("kill_session", json!({ "session_id": 1 }))
+        .await
+        .expect_err("dropped");
+    assert_eq!(e.code, codes::E_HUB_UNREACHABLE);
+    assert_eq!(unknown(&e), Some(json!(true)), "{:?}", e.details);
+    let e = dropped
+        .call_text("list_sessions", json!({}))
+        .await
+        .expect_err("dropped");
+    assert_eq!(unknown(&e), Some(json!(false)), "{:?}", e.details);
+
+    let refused = HubBackend::with_transport(
+        cfg(),
+        Arc::new(Fails("connect hub:443: connection refused")),
+    );
+    let e = refused
+        .call_text("kill_session", json!({ "session_id": 1 }))
+        .await
+        .expect_err("refused");
+    assert_eq!(e.code, codes::E_HUB_UNREACHABLE);
+    assert_eq!(unknown(&e), None, "nothing was sent: {:?}", e.details);
+}
+
 /// The table above says which duration each tool gets; this says the bound is
 /// real. A hub that accepts the request and then says nothing must still end
 /// the call — the timeout moved out of the transport into

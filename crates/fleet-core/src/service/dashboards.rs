@@ -5,7 +5,7 @@
 //!
 //! **Whose a row is.** Every row is a person's: a pin writes the caller's
 //! person, and a caller reads, replaces and unpins only rows it may own
-//! (`ViewScope::may_own_person_row`), as `wizard_state` does. Anyone
+//! (`ViewScope::owns_personal_row`), as `wizard_state` does. Anyone
 //! else's row answers as absent. A per-host token is not served the tool.
 //!
 //! **Who pins.** A person, from the card or the Dashboards page, and
@@ -157,6 +157,19 @@ fn own_person(s: &Store, scope: &ViewScope) -> Result<Option<i64>, IpcError> {
     })
 }
 
+/// A dashboard and a feed are a person's: a caller that proves none (and is
+/// not the hub's own desktop) writes nothing, rather than a row of fleet's
+/// own (review w44-5).
+fn not_nobodys(scope: &ViewScope) -> Result<(), IpcError> {
+    if scope.may_write_personal_row() {
+        return Ok(());
+    }
+    Err(IpcError::new(
+        codes::E_FORBIDDEN,
+        "a dashboard is a person's, and this device is bound to no person",
+    ))
+}
+
 /// The row `scope` may read, or `None`.
 fn readable(
     s: &Store,
@@ -167,7 +180,7 @@ fn readable(
     let own = own_person(s, scope)?;
     for person in [own, None] {
         if let Some(r) = s.pinned_dashboard(id, person)? {
-            if scope.may_own_person_row(None, r.person_id) {
+            if scope.owns_personal_row(r.person_id) {
                 return Ok(Some(r));
             }
         }
@@ -184,7 +197,7 @@ pub fn list(store: &Mutex<Store>, scope: &ViewScope) -> Result<Vec<PinnedDashboa
     let s = lock(store)?;
     Ok(s.pinned_dashboards()?
         .into_iter()
-        .filter(|r| scope.may_own_person_row(None, r.person_id))
+        .filter(|r| scope.owns_personal_row(r.person_id))
         .filter_map(shown)
         .collect())
 }
@@ -210,6 +223,7 @@ pub fn pin(
     let (block, id, title) = check_dashboard(args.dashboard.as_ref())?;
     let why = text("why", args.why.as_deref())?;
     let device = text("device", device)?;
+    not_nobodys(scope)?;
     let s = lock(store)?;
     let person = match readable(&s, scope, &id)? {
         Some(r) => r.person_id,
@@ -217,7 +231,7 @@ pub fn pin(
             let held = s
                 .pinned_dashboards()?
                 .into_iter()
-                .filter(|r| scope.may_own_person_row(None, r.person_id))
+                .filter(|r| scope.owns_personal_row(r.person_id))
                 .count();
             if held >= MAX_PINNED {
                 return Err(invalid(format!(
@@ -335,7 +349,7 @@ pub fn feeds(store: &Mutex<Store>, scope: &ViewScope) -> Result<Vec<DashboardFee
     };
     let mut rows: Vec<DashboardFeedRow> = read
         .into_iter()
-        .filter(|r| scope.may_own_person_row(None, r.person_id))
+        .filter(|r| scope.owns_personal_row(r.person_id))
         .collect();
     // Others' first, so the caller's own overwrite them by key.
     rows.sort_by_key(|r| r.person_id == own);
@@ -384,6 +398,7 @@ pub fn feed(
         .value
         .as_deref()
         .ok_or_else(|| invalid("feed needs value (empty removes the feed)"))?;
+    not_nobodys(scope)?;
     let s = lock(store)?;
     let by = if is_person { "person" } else { "agent" };
     let own = own_person(&s, scope)?;
