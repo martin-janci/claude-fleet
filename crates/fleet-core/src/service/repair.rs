@@ -4140,7 +4140,7 @@ mod tests {
     impl RepairExec for PaneExec {
         async fn run_script(&self, script: &str) -> Result<ScriptOutput, IpcError> {
             let fake = format!(
-                "tmux() {{ case \"$1\" in has-session) return 0 ;; display-message) echo {} ;; \
+                "tmux() {{ [ \"$1\" = -u ] && shift; case \"$1\" in has-session) return 0 ;; display-message) echo {} ;; \
                  esac; }}\n",
                 quote(&self.cwd)
             );
