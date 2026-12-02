@@ -56,7 +56,7 @@ pub fn session_target(store: &Mutex<Store>, session_id: i64) -> Result<(String, 
 pub fn repo_script(tmux_name: &str, body: &str) -> String {
     format!(
         "set -e\n\
-         p=\"$(tmux display-message -t {name} -p '#{{pane_current_path}}')\"\n\
+         p=\"$(tmux -u display-message -t {name} -p '#{{pane_current_path}}')\"\n\
          if [ ! -d \"$p\" ]; then printf '%s\\n' '{sentinel}' >&2; exit 3; fi\n\
          root=\"$(git -C \"$p\" rev-parse --show-toplevel)\"\n\
          {body}",

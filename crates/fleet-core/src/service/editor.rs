@@ -26,7 +26,7 @@ const NO_FOLDER_EXIT: i32 = 3;
 /// raised to its git toplevel when it is inside a repository.
 pub fn folder_script(tmux_name: &str) -> String {
     format!(
-        "p=\"$(tmux display-message -t {pane} -p '#{{pane_current_path}}')\" || exit 1\n\
+        "p=\"$(tmux -u display-message -t {pane} -p '#{{pane_current_path}}')\" || exit 1\n\
          [ -d \"$p\" ] || exit {NO_FOLDER_EXIT}\n\
          root=\"$(git -C \"$p\" rev-parse --show-toplevel 2>/dev/null)\" || root=\"$p\"\n\
          [ -n \"$root\" ] || root=\"$p\"\n\

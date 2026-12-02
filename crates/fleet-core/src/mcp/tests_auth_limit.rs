@@ -186,3 +186,20 @@ fn an_expired_device_is_logged_once_per_interval() {
     // A clock that went back does not silence it for good.
     assert!(expired_log_due_in(&mut last, 7, 10));
 }
+
+/// w18-5 / w21-2: a bad derived bearer on `/hook` is a 401 each time, as a
+/// plain one is (its log line goes through the same throttle).
+#[tokio::test]
+async fn a_repeated_bad_derived_bearer_is_still_401() {
+    let addr = serve_test_app().await;
+    for _ in 0..3 {
+        let status = raw_status(
+            addr,
+            "POST /hook HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer fhk1_x\r\n\
+             Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n",
+            b"{}",
+        )
+        .await;
+        assert!(status.contains("401"), "{status}");
+    }
+}

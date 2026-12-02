@@ -317,6 +317,23 @@ fn need<'a>(v: &'a Option<String>, action: &str, field: &str) -> Result<&'a str,
         .ok_or_else(|| IpcError::new(codes::E_VALIDATE, format!("{action} needs {field}")))
 }
 
+/// [`person`] as an org admin may look one up: a person outside their org
+/// answers exactly as a name nobody has, so the answer does not say which
+/// names exist (or existed) in another org on this hub (review w18-8).
+/// Fleet authority (`fence: None`) keeps the distinct answers.
+fn person_within(s: &Store, name: &str, fence: Option<&OrgFence>) -> Result<PersonRow, IpcError> {
+    let Some(f) = fence else {
+        return person(s, name);
+    };
+    match person(s, name) {
+        Ok(p) if f.member(s, p.id).is_ok() => Ok(p),
+        _ => Err(IpcError::new(
+            codes::E_NOTFOUND,
+            format!("no person named {name:?}"),
+        )),
+    }
+}
+
 /// A live person by name, else the one disabled person of that name.
 fn person(s: &Store, name: &str) -> Result<PersonRow, IpcError> {
     if let Some(p) = s.get_person_by_name(name)? {
@@ -508,10 +525,7 @@ fn read(
             Ok(Value::Array(rows))
         }
         Action::GetUser | Action::EffectiveRoles => {
-            let p = person(s, need(&args.user, name, "user")?)?;
-            if let Some(f) = fence {
-                f.member(s, p.id)?;
-            }
+            let p = person_within(s, need(&args.user, name, "user")?, fence)?;
             if action == Action::GetUser {
                 user_json(s, &p, fence, true)
             } else {
@@ -824,7 +838,7 @@ fn member(
     let p = if adding {
         live_person(s, user)?
     } else {
-        person(s, user)?
+        person_within(s, user, fence)?
     };
     let Some((org, role)) = slot else {
         if g.managed {

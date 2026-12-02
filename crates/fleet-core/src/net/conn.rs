@@ -23,19 +23,7 @@ impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> Duplex for 
 /// matches on exactly those prefixes, and a test there pins them against this
 /// function.
 pub async fn connect(at: &Endpoint, timeout: Duration) -> Result<Stream, String> {
-    let tcp = tokio::time::timeout(
-        timeout,
-        tokio::net::TcpStream::connect((at.host(), at.port())),
-    )
-    .await
-    .map_err(|_| {
-        format!(
-            "connect {}:{}: timed out after {timeout:?}",
-            at.host(),
-            at.port()
-        )
-    })?
-    .map_err(|e| format!("connect {}:{}: {e}", at.host(), at.port()))?;
+    let tcp = connect_tcp(at.host(), at.port(), timeout).await?;
     if !at.is_tls() {
         return Ok(Box::new(tcp));
     }
@@ -58,6 +46,43 @@ pub async fn connect(at: &Endpoint, timeout: Duration) -> Result<Stream, String>
         // to hear it verbatim.
         .map_err(|e| format!("TLS handshake with {}:{} failed: {e}", at.host(), at.port()))?;
     Ok(Box::new(stream))
+}
+
+/// TCP to `host:port`, the lookup and every address inside one `timeout`.
+///
+/// Each address gets an equal share of what is left, the last one all of it
+/// (review w19-3). `TcpStream::connect((host, port))` under one timeout
+/// tried the addresses in turn with no bound of their own, so on a network
+/// whose IPv6 route drops packets the AAAA address used the whole budget
+/// and the A address was never tried: a hub a browser opens was
+/// "timed out" on every call.
+async fn connect_tcp(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<tokio::net::TcpStream, String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let timed_out = || format!("connect {host}:{port}: timed out after {timeout:?}");
+    let addrs: Vec<std::net::SocketAddr> =
+        tokio::time::timeout_at(deadline, tokio::net::lookup_host((host, port)))
+            .await
+            .map_err(|_| timed_out())?
+            .map_err(|e| format!("connect {host}:{port}: {e}"))?
+            .collect();
+    let mut last = format!("connect {host}:{port}: the name has no address");
+    for (i, addr) in addrs.iter().enumerate() {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return Err(timed_out());
+        }
+        let share = left / (addrs.len() - i) as u32;
+        match tokio::time::timeout(share, tokio::net::TcpStream::connect(addr)).await {
+            Ok(Ok(s)) => return Ok(s),
+            Ok(Err(e)) => last = format!("connect {host}:{port}: {e}"),
+            Err(_) => last = timed_out(),
+        }
+    }
+    Err(last)
 }
 
 /// Connect to one of `addrs` (already resolved and checked by the caller,
@@ -152,4 +177,32 @@ pub fn too_large(host: &str, port: u16, max: u64) -> String {
          which names the wrong problem)",
         max / (1024 * 1024)
     )
+}
+
+#[cfg(test)]
+mod connect_tests {
+    use super::*;
+
+    /// w19-3: the addresses are tried one by one inside the budget, and the
+    /// errors keep the `connect ` prefix `is_connect_failure` matches.
+    #[tokio::test]
+    async fn connect_tries_each_address_and_keeps_its_error_prefix() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        connect_tcp("127.0.0.1", port, Duration::from_secs(5))
+            .await
+            .unwrap();
+        drop(listener);
+        let err = connect_tcp("127.0.0.1", port, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(
+            err.starts_with(&format!("connect 127.0.0.1:{port}: ")),
+            "{err}"
+        );
+        let err = connect_tcp("no-such-host.invalid", 1, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(err.starts_with("connect no-such-host.invalid:1: "), "{err}");
+    }
 }

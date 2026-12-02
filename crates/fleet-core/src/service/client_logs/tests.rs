@@ -160,3 +160,43 @@ async fn the_desktop_sends_its_log_only_when_asked() {
     let (p, _) = poller(vec![ok(200, "{}")], None);
     assert_eq!(p.poll_once(NOW).await, Poll::Retry);
 }
+
+struct Silent;
+
+#[async_trait::async_trait]
+impl HubTransport for Silent {
+    async fn post_json(&self, _: &str, _: &str, _: String) -> Result<HubResponse, String> {
+        std::future::pending().await
+    }
+}
+
+/// w19-4: a request that never gets an answer is a retry, not the end of
+/// the loop.
+#[tokio::test(start_paused = true)]
+async fn a_poll_that_gets_no_answer_times_out_as_a_retry() {
+    let p = LogPoller {
+        url: "http://hub/log".into(),
+        token: "t".into(),
+        app: "desktop 1".into(),
+        transport: Arc::new(Silent),
+        dir: None,
+    };
+    assert_eq!(p.poll_once(NOW).await, Poll::Retry);
+}
+
+/// w15-8: a refusal (a proxy's 404 while the hub restarts) does not end the
+/// polling; the hub is asked again later.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_is_asked_again_later() {
+    let (p, fake) = poller(vec![ok(404, ""), ok(204, ""), ok(204, "")], None);
+    let stop = tokio_util::sync::CancellationToken::new();
+    let task = tokio::spawn(p.run(stop.clone()));
+    tokio::time::sleep(POLL_EVERY + REFUSED_RETRY + Duration::from_secs(5)).await;
+    assert_eq!(
+        fake.seen.lock().unwrap().len(),
+        2,
+        "asked again after the wait"
+    );
+    stop.cancel();
+    task.await.unwrap();
+}

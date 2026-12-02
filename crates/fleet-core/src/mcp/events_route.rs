@@ -1110,6 +1110,10 @@ struct StreamState {
     /// Fires on the keep-alive beat; each tick re-checks [`StreamState::client`]
     /// and [`StreamState::host`].
     heartbeat: tokio::time::Interval,
+    /// When the stream opened (unix seconds), and when the device token's
+    /// expiry was last re-checked: once a minute, not on every beat.
+    opened_at: i64,
+    expiry_checked_at: i64,
     /// The caller's view scope (work graph M5's org half, multi-user M1's
     /// person half), applied to every frame.
     scope: ViewScope,
@@ -1187,6 +1191,35 @@ fn client_is_live(store: &Mutex<Store>, id: i64, opened_as: crate::store::Client
         Err(e) => {
             tracing::warn!(error = %e.message, "[events] could not re-check the client; ending the stream");
             false
+        }
+    }
+}
+
+/// How often a live stream re-checks its device token's expiry.
+const TOKEN_EXPIRY_CHECK_SECS: i64 = 60;
+
+/// Has the paired client's token expired (`auth.device_token_ttl_days` idle,
+/// `auth.device_token_max_age_days` since pairing)?
+///
+/// `authorize` refuses an expired device per request; a stream is one
+/// request that never ends, so without this a copied token that only holds a
+/// stream was never signed out by max-age (review w18-2). An open stream is
+/// use: the idle clock counts from when it opened at the earliest, so a
+/// device that only listens is not cut for being quiet. Fails closed, as
+/// [`client_is_live`] does.
+fn client_token_expired(store: &Mutex<Store>, id: i64, opened_at: i64, now: i64) -> bool {
+    let Ok(s) = store.lock() else {
+        return true;
+    };
+    match (s.client_token_row(id), s.device_token_policy()) {
+        (Ok(Some(mut row)), Ok(policy)) => {
+            row.last_seen_at = row.last_seen_at.max(Some(opened_at));
+            super::auth::device_token_expired(&row, &policy, now)
+        }
+        (Ok(None), _) => true,
+        (Err(e), _) | (_, Err(e)) => {
+            tracing::warn!(error = %e.message, "[events] could not re-check the token's expiry; ending the stream");
+            true
         }
     }
 }
@@ -1572,6 +1605,8 @@ pub(super) async fn handle_events(
             shutdown,
             client,
             host,
+            opened_at: crate::store::now_unix(),
+            expiry_checked_at: crate::store::now_unix(),
             heartbeat: {
                 let start = tokio::time::Instant::now() + keepalive;
                 let mut i = tokio::time::interval_at(start, keepalive);
@@ -1696,6 +1731,17 @@ pub(super) async fn handle_events(
                                             "[events] stream closed: the client was revoked or re-bound"
                                         );
                                         return None;
+                                    }
+                                    let now = crate::store::now_unix();
+                                    if now - st.expiry_checked_at >= TOKEN_EXPIRY_CHECK_SECS {
+                                        st.expiry_checked_at = now;
+                                        if client_token_expired(store, *id, st.opened_at, now) {
+                                            tracing::info!(
+                                                caller = %label,
+                                                "[events] stream closed: the device token expired"
+                                            );
+                                            return None;
+                                        }
                                     }
                                 }
                                 if let Some((alias, credential)) = &host {
@@ -1876,6 +1922,57 @@ pub(super) async fn handle_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// w18-2: a stream ends when its device's token passes its maximum age,
+    /// and is not cut for being a quiet listener inside the idle TTL.
+    #[test]
+    fn a_streams_device_token_expires_by_max_age_and_not_by_listening() {
+        use crate::service::settings;
+        let store = Mutex::new(Store::open_in_memory().unwrap());
+        let (id, created) = {
+            let s = store.lock().unwrap();
+            let row = s
+                .insert_client_token("phone", &"a".repeat(64), "full")
+                .unwrap();
+            s.set_setting(settings::DEVICE_TOKEN_MAX_AGE_DAYS, "30")
+                .unwrap();
+            (row.id, row.created_at)
+        };
+        let day = 86_400;
+        assert!(!client_token_expired(
+            &store,
+            id,
+            created,
+            created + 29 * day
+        ));
+        assert!(client_token_expired(
+            &store,
+            id,
+            created,
+            created + 31 * day
+        ));
+        // Idle TTL (default 90 days) counts from the stream's opening at the
+        // earliest: opened on day 80, still fine on day 100 with max-age off.
+        store
+            .lock()
+            .unwrap()
+            .set_setting(settings::DEVICE_TOKEN_MAX_AGE_DAYS, "0")
+            .unwrap();
+        assert!(!client_token_expired(
+            &store,
+            id,
+            created + 80 * day,
+            created + 100 * day
+        ));
+        assert!(client_token_expired(
+            &store,
+            id,
+            created,
+            created + 100 * day
+        ));
+        // An unknown row fails closed.
+        assert!(client_token_expired(&store, id + 99, created, created));
+    }
     use crate::events::{BroadcastEventBus, EventBus, RowChange};
 
     fn q(kinds: Option<&str>) -> EventsQuery {

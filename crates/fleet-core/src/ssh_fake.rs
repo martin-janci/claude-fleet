@@ -51,17 +51,23 @@ impl Call {
     /// `shell::quote` undone and the PATH export stripped. `None` for any
     /// other argv shape.
     pub fn script(&self) -> Option<String> {
+        // Without `RemoteTmux`'s UTF-8 wrapper (`tmux::TMUX_UTF8`), as
+        // without the toolchain's PATH export: the script the caller wrote.
+        let bare = |s: String| match s.strip_prefix(crate::tmux::TMUX_UTF8) {
+            Some(rest) => rest.to_string(),
+            None => s,
+        };
         match self.args.as_slice() {
-            [b, l, s] if b == "bash" && l == "-lc" => unquote(s),
+            [b, l, s] if b == "bash" && l == "-lc" => unquote(s).map(bare),
             [b, l, s] if b == "sh" && l == "-c" => {
                 let body = unquote(s)?;
-                Some(match body.strip_prefix("export PATH=") {
+                Some(bare(match body.strip_prefix("export PATH=") {
                     Some(rest) => rest
                         .split_once("; ")
                         .map(|(_, script)| script.to_string())
                         .unwrap_or(body.clone()),
                     None => body,
-                })
+                }))
             }
             _ => None,
         }

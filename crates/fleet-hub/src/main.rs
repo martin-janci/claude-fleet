@@ -522,7 +522,7 @@ async fn main() -> ExitCode {
     // and rollback".
     fleet_core::app_version::set(env!("CARGO_PKG_VERSION"));
     let cli = Cli::parse();
-    let env: std::collections::HashMap<String, String> = std::env::vars().collect();
+    let env = utf8_env(std::env::vars_os());
     let result = match cli.cmd {
         Cmd::Init {
             opts,
@@ -707,9 +707,49 @@ fn demo_seed(
     Ok(ExitCode::SUCCESS)
 }
 
+/// The environment as text. `std::env::vars()` panics on a name or value
+/// that is not Unicode (a Latin-1 byte in `/etc/fleet-hub.env`), before the
+/// panic hook and logging exist: every subcommand, `healthcheck` included,
+/// died with an `unwrap` message naming no variable (review w33-8). Such a
+/// variable is left out, and named when it is one of the hub's.
+fn utf8_env(
+    vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> std::collections::HashMap<String, String> {
+    vars.filter_map(|(k, v)| match (k.into_string(), v.into_string()) {
+        (Ok(k), Ok(v)) => Some((k, v)),
+        (Ok(k), Err(_)) => {
+            if k.starts_with("FLEET_HUB_") {
+                out::error(&format!("ignoring {k}: its value is not valid UTF-8"));
+            }
+            None
+        }
+        (Err(_), _) => None,
+    })
+    .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// w33-8: a variable that is not UTF-8 is left out, not a panic.
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_variable_is_left_out() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let latin1 = OsString::from_vec(vec![b'p', 0xF6]);
+        let env = utf8_env(
+            [
+                (OsString::from("FLEET_HUB_PORT"), OsString::from("4181")),
+                (OsString::from("FLEET_HUB_BIND"), latin1.clone()),
+                (latin1, OsString::from("x")),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(env.len(), 1);
+        assert_eq!(env["FLEET_HUB_PORT"], "4181");
+    }
 
     #[test]
     fn compat_is_what_the_release_manifest_reads() {

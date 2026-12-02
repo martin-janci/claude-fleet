@@ -62,6 +62,11 @@ export function viewerTitle(v: Viewer): string {
   return v.device ? `${v.name} is looking at this session, from ${v.device}` : `${v.name} is looking at this session`;
 }
 
+/** How long after a failed beat (or with no hub yet) the next one runs. */
+const RETRY_MS = 20_000;
+/** Failures that say nothing about this session: the hub was not reached. */
+const TRANSIENT = new Set(['E_HUB_UNREACHABLE', 'E_HUB_TIMEOUT']);
+
 interface Deps {
   report?: typeof reportPresence;
   enabled?: () => boolean;
@@ -91,13 +96,22 @@ export function trackPresence(selected: Readable<SessionRow | null>, deps: Deps 
   const beat = async () => {
     stopTimer();
     const id = current;
-    if (id === null || !enabled() || doc?.visibilityState === 'hidden') return;
+    if (id === null || doc?.visibilityState === 'hidden') return;
+    if (!enabled()) {
+      // Not on a hub yet (a session restored at startup before the hub
+      // answered): look again later instead of never reporting it.
+      timer = setTimer(() => void beat(), RETRY_MS);
+      return;
+    }
     const mine = epoch;
     const r = await report(id);
     if (mine !== epoch) return;
     if (!r.ok) {
-      // An older hub, or a row this person can no longer read: stop asking.
       presence.set(null);
+      // A hub that is restarting or a network blip: keep the beat, or one
+      // failure ends presence for as long as this session stays open. An
+      // older hub, or a row this person can no longer read: stop asking.
+      if (TRANSIENT.has(r.error.code)) timer = setTimer(() => void beat(), RETRY_MS);
       return;
     }
     presence.set(r.value);

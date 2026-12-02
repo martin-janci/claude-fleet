@@ -193,6 +193,18 @@ fn a_claim_holds_off_others_until_released() {
     let d = claim(&st, &a, &b1, Some(600), Some("ui tests"), false).unwrap();
     assert_eq!(d.claimed_by.as_deref(), Some("host:a"));
     assert_eq!(d.claim_note.as_deref(), Some("ui tests"));
+    // Each asker is told whether the claim is its own (w15-2).
+    let mine = |asker: &Asker| {
+        let s = st.lock().unwrap();
+        let all = visible(&s, asker).unwrap();
+        all.into_iter()
+            .find(|d| d.key == "B1")
+            .unwrap()
+            .claimed_by_you
+    };
+    assert_eq!(mine(&a), Some(true));
+    assert_eq!(mine(&b), Some(false));
+    assert_eq!(mine(&person()), Some(false));
     // Another host is refused the claim and the device.
     assert_eq!(
         claim(&st, &b, &b1, None, None, false).unwrap_err().code,

@@ -111,6 +111,13 @@ pub struct DebugDevice {
     pub claim_note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claimed_until: Option<i64>,
+    /// Whether the live claim is the ASKER's own. Absent from a hub older
+    /// than this field, which a caller must read as "not said", not as no:
+    /// a desktop's mirror uses it to leave alone a claim it already held and
+    /// never to release one that became another holder's (reviews w15-2,
+    /// w15-3); its own client name, stored locally, can be stale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_by_you: Option<bool>,
     /// Who waits for the claim, first in line first: each gets it in turn
     /// when the one before releases it or lets it lapse.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -167,6 +174,7 @@ impl DebugDevice {
             claimed_until: r.claimed_until.filter(|_| live),
             queue: vec![],
             waiting: 0,
+            claimed_by_you: None,
             queue_place: None,
             first_seen_at: r.first_seen_at,
             last_seen_at: r.last_seen_at,
@@ -295,6 +303,7 @@ pub fn visible(s: &Store, asker: &Asker) -> Result<Vec<DebugDevice>, IpcError> {
         .map(|r| {
             let mut d = DebugDevice::from_row(r, now);
             let line = lines.remove(&d.id).unwrap_or_default();
+            d.claimed_by_you = Some(d.claimed_by.as_deref() == Some(asker.holder.as_str()));
             d.queue_place = line
                 .iter()
                 .position(|w| w.holder == asker.holder)
@@ -848,6 +857,21 @@ pub async fn run(
     let d = usable(store, asker, reference, false)?;
     let target = target_of(&d)?;
     scripts::check_run_args(&target, args)?;
+    // `adb reverse` lets the device connect to its HOST's loopback. A host's
+    // session may do that to its own host; on a device another host shares
+    // it would reach across the per-host boundary.
+    if let Some(own) = asker.scope.host.as_deref() {
+        if d.host != own && scripts::opens_host_port(&target, args) {
+            return Err(IpcError::new(
+                codes::E_FORBIDDEN,
+                format!(
+                    "adb reverse opens a port of {} (the device's host) to the device; a \
+                     session on another host may not. Ask a person, or a session on {}",
+                    d.host, d.host
+                ),
+            ));
+        }
+    }
     let wall = Duration::from_secs(
         timeout_secs
             .unwrap_or(DEFAULT_RUN_SECS)
@@ -1001,7 +1025,21 @@ pub async fn boot(
                     name: b.key.trim_start_matches("avd:").to_string(),
                 },
             };
-            (h.to_string(), t, None)
+            // The emulator may be inventoried already, and claimed: a boot
+            // by name answers to the claim as a boot by device does, and
+            // moves the row's state (review w15-6).
+            let known = {
+                let s = lock(store)?;
+                visible(&s, asker)?
+                    .into_iter()
+                    .find(|d| d.host == h && d.key == b.key)
+                    .map(|d| d.id)
+            };
+            let id = match known {
+                Some(id) => Some(usable(store, asker, &format!("#{id}"), true)?.id),
+                None => None,
+            };
+            (h.to_string(), t, id)
         }
         _ => {
             return Err(IpcError::new(

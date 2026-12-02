@@ -359,7 +359,9 @@ impl<D: Docker> ContainerRuntime<D> {
         ContainerRuntime {
             docker,
             container: container.to_string(),
-            stop_timeout_secs: 30,
+            // Above the hub's stop watchdog (fleet-hub `STOP_LIMIT`, 35 s),
+            // as the compose files' `stop_grace_period` is.
+            stop_timeout_secs: 45,
         }
     }
 

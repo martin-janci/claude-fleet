@@ -75,14 +75,41 @@ fn claimed(holder: Option<&str>) -> DebugDevice {
 
 #[test]
 fn a_claim_is_pre_held_only_when_this_holder_has_it() {
-    assert!(held_by(&claimed(Some("you (desktop)")), "you (desktop)"));
-    assert!(held_by(&claimed(Some("client:laptop")), "client:laptop"));
-    assert!(!held_by(
-        &claimed(Some("host:mefistos#s1")),
-        "you (desktop)"
+    let me = Some("you (desktop)");
+    assert!(held_by(&claimed(Some("you (desktop)")), me));
+    assert!(!held_by(&claimed(Some("host:mefistos#s1")), me));
+    assert!(!held_by(&claimed(None), me));
+    // On a hub (no local holder string) only the hub's own word counts
+    // (w15-2): a hub that does not say is never read as "mine".
+    let mut d = claimed(Some("client:laptop"));
+    assert!(!held_by(&d, None));
+    d.claimed_by_you = Some(true);
+    assert!(held_by(&d, None));
+    d.claimed_by_you = Some(false);
+    assert!(!held_by(&d, None));
+    // And it wins over a local name.
+    assert!(!held_by(&d, Some("client:laptop")));
+}
+
+/// w15-3: a mirror that ends releases only a claim that is still its own.
+#[test]
+fn a_mirror_releases_only_its_own_live_claim() {
+    let mut d = claimed(Some("host:mefistos#s1"));
+    d.claimed_by_you = Some(false);
+    assert!(!may_release(&d, None), "another holder took it");
+    d.claimed_by_you = Some(true);
+    assert!(may_release(&d, None));
+    // An older hub does not say: release, as before.
+    d.claimed_by_you = None;
+    assert!(may_release(&d, None));
+    // Standalone: the local holder string decides.
+    assert!(!may_release(&d, Some("you (desktop)")));
+    assert!(may_release(
+        &claimed(Some("you (desktop)")),
+        Some("you (desktop)")
     ));
-    assert!(!held_by(&claimed(Some("client:phone")), "client:laptop"));
-    assert!(!held_by(&claimed(None), "you (desktop)"));
+    // No live claim: nothing to release.
+    assert!(!may_release(&claimed(None), None));
 }
 
 #[tokio::test]
@@ -686,4 +713,20 @@ fn a_hosts_live_forward_ports_are_excluded_from_the_next_pick() {
     taken.sort_unstable();
     assert_eq!(taken, [27183, 27184]);
     assert_eq!(adb::free_forward_port(&taken), Some(27185));
+}
+
+/// w15-7: a picked forward port is held until its start ends.
+#[test]
+fn a_reserved_forward_port_is_listed_until_dropped() {
+    let set = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+    let a = ReservedForward::new(&set, "mefistos", 27183);
+    let b = ReservedForward::new(&set, "mefistos", 27184);
+    assert_eq!(set.lock().unwrap().len(), 2);
+    drop(a);
+    assert!(set
+        .lock()
+        .unwrap()
+        .contains(&("mefistos".to_string(), 27184)));
+    drop(b);
+    assert!(set.lock().unwrap().is_empty());
 }

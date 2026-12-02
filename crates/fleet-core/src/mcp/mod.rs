@@ -274,6 +274,47 @@ fn derived_resolver(path: &str) -> Option<(&'static str, DerivedResolver)> {
     }
 }
 
+/// Log one rejected request, at warn at most once per
+/// [`AUTH_FAIL_INTERVAL`] per address and once per [`AUTH_FAIL_WARN_EVERY`]
+/// hub-wide, at debug otherwise. Returns whether it was the warn.
+///
+/// Every refusal `authorize` answers goes through here, whatever its status
+/// (reviews w18-5, w21-2): a 403 for a wrong `Host` / `Origin` and a bad
+/// derived (`fhk1_` / `fvc1_`) or legacy `?token=` bearer used to write one
+/// unthrottled warn line per request, which on a public hub is a log the
+/// sender's request rate fills.
+///
+/// The throttle is the log's, not the answer's: a repeat inside the
+/// interval is still `401` (a client reads 401 as "pair again" and 429 as
+/// "the hub is busy, retry" — a revoked desktop must see the first).
+fn log_rejection(
+    state: &AuthState,
+    request: &axum::extract::Request,
+    status: axum::http::StatusCode,
+    why: &str,
+) -> bool {
+    let peer = pairing::limiter_key(
+        request
+            .extensions()
+            .get::<axum::extract::ConnectInfo<SocketAddr>>()
+            .map(|c| c.0.ip()),
+        request.headers(),
+    );
+    // The path only: the URI / query can carry the legacy `?token=`.
+    let path = request.uri().path();
+    if state
+        .rate
+        .check_capped(&format!("auth:{peer}"), AUTH_FAIL_INTERVAL, AUTH_FAIL_KEYS)
+        .is_err()
+        || state.rate.check("auth:*", AUTH_FAIL_WARN_EVERY).is_err()
+    {
+        tracing::debug!(%status, %peer, %path, why, "[mcp] rejected request (repeat, not logged at warn)");
+        return false;
+    }
+    tracing::warn!(%status, %peer, %path, why, "[mcp] rejected request");
+    true
+}
+
 /// Shared auth middleware for `/mcp` AND `/hook`: DNS-rebinding defense,
 /// then bearer → [`Caller`] (master or per-host token), inserted into the
 /// request extensions for the MCP handler / hook handler to read.
@@ -386,9 +427,11 @@ async fn authorize(
         Err(StatusCode::UNAUTHORIZED) if derived.is_some() => derived
             .and_then(|(token, resolve)| resolve(token, &rows.hosts))
             .ok_or_else(|| {
-                tracing::warn!(
-                    "[mcp] rejected {} request: unknown derived token",
-                    request.uri().path()
+                log_rejection(
+                    &state,
+                    &request,
+                    StatusCode::UNAUTHORIZED,
+                    "unknown derived token",
                 );
                 StatusCode::UNAUTHORIZED
             })?,
@@ -400,39 +443,12 @@ async fn authorize(
             query_token(request.uri().query())
                 .and_then(|t| auth::resolve_token(t, &state.master, &[], &[], personal_owner))
                 .ok_or_else(|| {
-                    tracing::warn!("[mcp] rejected /hook request: no valid token");
+                    log_rejection(&state, &request, StatusCode::UNAUTHORIZED, "no valid token");
                     StatusCode::UNAUTHORIZED
                 })?
         }
         Err(status) => {
-            let peer = pairing::limiter_key(
-                request
-                    .extensions()
-                    .get::<axum::extract::ConnectInfo<SocketAddr>>()
-                    .map(|c| c.0.ip()),
-                request.headers(),
-            );
-            // The throttle is the log's, not the answer's: a repeat inside
-            // the interval is still `401` (a client reads 401 as "pair
-            // again" and 429 as "the hub is busy, retry" — a revoked desktop
-            // must see the first), logged at debug instead of warn.
-            let quiet = |key: &str, every| state.rate.check(key, every).is_err();
-            if status == StatusCode::UNAUTHORIZED
-                && (state
-                    .rate
-                    .check_capped(&format!("auth:{peer}"), AUTH_FAIL_INTERVAL, AUTH_FAIL_KEYS)
-                    .is_err()
-                    || quiet("auth:*", AUTH_FAIL_WARN_EVERY))
-            {
-                tracing::debug!(
-                    %peer,
-                    path = %request.uri().path(),
-                    "[mcp] rejected request (repeat, not logged at warn)"
-                );
-                return Err(status);
-            }
-            // The path only: the URI / query can carry the legacy `?token=`.
-            tracing::warn!(%status, %peer, path = %request.uri().path(), "[mcp] rejected request");
+            log_rejection(&state, &request, status, "bad or missing credentials");
             return Err(status);
         }
     };
@@ -1064,9 +1080,20 @@ pub async fn start_with_handle(
     events: Option<EventFeed>,
 ) -> Result<(CancellationToken, tokio::task::JoinHandle<()>), String> {
     let addr = SocketAddr::from((bind, port));
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(|e| format!("could not bind {addr}: {e}"))?;
+    // A restart on the same port binds right after the previous server was
+    // told to stop, and its accept task may not have run yet to drop its
+    // listener (review w19-6): give "address in use" half a second.
+    let mut tries = 0;
+    let listener = loop {
+        match tokio::net::TcpListener::bind(addr).await {
+            Ok(l) => break l,
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && tries < 10 => {
+                tries += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            Err(e) => return Err(format!("could not bind {addr}: {e}")),
+        }
+    };
     start_with_listener(
         store,
         ssh,
@@ -1242,7 +1269,15 @@ pub async fn start_with_listener<A: TlsAcceptor>(
         // (`ConnectInfo`), which is what `/pair` keys its per-address attempt
         // budget on, and bounds slow and surplus connections.
         match tls {
-            None => conn::serve(listener, app, serve_shutdown, conn::Limits::default()).await,
+            None => {
+                conn::serve(
+                    conn::DeadPeerBound(listener),
+                    app,
+                    serve_shutdown,
+                    conn::Limits::default(),
+                )
+                .await
+            }
             Some(acceptor) => match listener::TlsListener::spawn(listener, acceptor) {
                 Err(e) => {
                     tracing::error!(error = %e, "[mcp] could not take over the listener");
@@ -1759,6 +1794,72 @@ mod tests {
         let ok = round_trip(addr, &pair_req(&unfenced.code, "phone.invalid")).await;
         assert!(ok.contains("200 OK"), "{ok}");
         assert!(body_of(&ok).contains("\"trusted\":true"), "{ok}");
+
+        // w18-1: a code outlives neither the device nor the admin that
+        // minted it. The device is revoked (the person disabled) in the
+        // store only, as `fleet-hub client revoke` does from another process.
+        let (minting_device, eve) = {
+            let s = store.lock().unwrap();
+            let d = s
+                .insert_client_token("owner-laptop", &"d".repeat(64), "full")
+                .unwrap()
+                .id;
+            let eve = s.create_person("eve", None).unwrap().id;
+            (d, eve)
+        };
+        let by_device = pairings.mint(pairing::MintRequest {
+            minter: pairing::Minter {
+                device: Some(minting_device),
+                via: "org_admin",
+                ..mint_req("x", "full", true).minter
+            },
+            ..mint_req("after-revoke", "full", true)
+        });
+        // Eve is not a fleet admin (any more): her unfenced code is void.
+        let by_demoted = pairings.mint(pairing::MintRequest {
+            person: Some("tmp"),
+            minter: pairing::Minter {
+                person: Some(eve),
+                via: "org_admin",
+                ..mint_req("x", "full", false).minter
+            },
+            ..mint_req("after-demote", "full", false)
+        });
+        let by_disabled = pairings.mint(pairing::MintRequest {
+            person: Some("eve"),
+            minter: pairing::Minter {
+                person: Some(eve),
+                via: "oidc",
+                ..mint_req("x", "full", false).minter
+            },
+            ..mint_req("after-disable", "full", false)
+        });
+        {
+            let s = store.lock().unwrap();
+            s.revoke_client_token("owner-laptop").unwrap();
+            s.disable_person(eve).unwrap();
+        }
+        for (code, name) in [
+            (&by_device.code, "after-revoke"),
+            (&by_demoted.code, "after-demote"),
+            (&by_disabled.code, "after-disable"),
+        ] {
+            let refused = round_trip(addr, &pair_req(code, "phone.invalid")).await;
+            assert!(refused.contains("403"), "{name}: {refused}");
+            assert!(
+                body_of(&refused).contains("since this code was minted"),
+                "{name}: {refused}"
+            );
+            assert!(!refused.contains("\"token\""), "{name}: {refused}");
+            let s = store.lock().unwrap();
+            assert!(
+                !s.list_client_tokens(true)
+                    .unwrap()
+                    .iter()
+                    .any(|r| r.name == name),
+                "{name}: no row for a refused redeem"
+            );
+        }
 
         // Review r5-01-6: the three outcomes of the redeem-time check on a
         // code a person minted under fleet authority. Ada is a fleet admin

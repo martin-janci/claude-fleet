@@ -136,6 +136,7 @@ impl<A: TlsAcceptor> TlsListener<A> {
                     tracing::debug!(%peer, "[mcp] too many TLS handshakes in flight; closed");
                     continue;
                 };
+                super::conn::bound_dead_peer(&stream);
                 let tx = tx.clone();
                 let acceptor = Arc::clone(&acceptor);
                 crate::rt::spawn(async move {

@@ -180,7 +180,7 @@ if [ -n "$sp" ] && [ -f "$sp" ]; then f="$sp"; fi
 if [ -z "$f" ]; then
   cwd=''
   if [ -n {tmux_q} ]; then
-    cwd=$(tmux display-message -p -t {tmux_target_q} '#{{pane_current_path}}' 2>/dev/null)
+    cwd=$(tmux -u display-message -p -t {tmux_target_q} '#{{pane_current_path}}' 2>/dev/null)
   fi
   if [ -z "$cwd" ]; then cwd={fallback_q}; fi
   if [ -n "$cwd" ]; then
@@ -3047,7 +3047,7 @@ mod tests {
             "abc",
             1024,
         );
-        assert!(s.contains("tmux display-message -p -t '=dev-x'\\''; rm -rf /:'"));
+        assert!(s.contains("tmux -u display-message -p -t '=dev-x'\\''; rm -rf /:'"));
         assert!(
             s.contains("sp='/h/.claude/projects/it'\\''s/abc.jsonl'"),
             "{s}"

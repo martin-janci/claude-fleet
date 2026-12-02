@@ -174,6 +174,24 @@ mod ssh_dialer {
         );
     }
 
+    /// w19-8: a local close reaches ssh as EOF on its stdin (the fake's
+    /// `cat` then exits and its stdout ends); a `ChildStdin` shutdown alone
+    /// left the pipe open.
+    #[tokio::test]
+    async fn a_local_shutdown_closes_sshs_stdin() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = SshDialer::with_binary(fake_ssh(dir.path()));
+        let mut s = d.dial("mefistos", 5037).await.unwrap();
+        s.write_all(b"bye").await.unwrap();
+        s.shutdown().await.unwrap();
+        let mut rest = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(10), s.read_to_end(&mut rest))
+            .await
+            .expect("ssh saw EOF and ended")
+            .unwrap();
+        assert_eq!(rest, b"bye");
+    }
+
     #[tokio::test]
     async fn it_refuses_a_port_or_an_alias_that_could_escape() {
         let dir = tempfile::tempdir().unwrap();

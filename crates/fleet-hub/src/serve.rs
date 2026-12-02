@@ -41,6 +41,7 @@ pub(crate) fn open_store_with_bus(
     env: &HashMap<String, String>,
     bus: Arc<dyn EventBus>,
 ) -> Result<Store, String> {
+    crate::config::refuse_blank_dir("--data-dir", opts.data_dir.as_ref(), "FLEET_HUB_DATA_DIR")?;
     let data_dir = resolve_data_dir(opts, env);
     std::fs::create_dir_all(&data_dir)
         .map_err(|e| format!("create data dir {}: {e}", data_dir.display()))?;
@@ -659,16 +660,19 @@ async fn healthcheck_probe(
     tls: Option<String>,
     env: &HashMap<String, String>,
 ) -> Result<String, String> {
-    let port = match (port, env.get("FLEET_HUB_PORT")) {
+    // A blank env value is unset, as `serve` reads it (`config::pick`):
+    // parsing it raw made every probe of a serving hub fail (review w33-3).
+    let set = |k: &str| env.get(k).map(|v| v.trim()).filter(|v| !v.is_empty());
+    let port = match (port, set("FLEET_HUB_PORT")) {
         (Some(p), _) => p,
         (None, Some(v)) => {
             crate::config::parse_port(v).map_err(|e| format!("FLEET_HUB_PORT {e}"))?
         }
         (None, None) => mcp::DEFAULT_PORT,
     };
-    let mode = match (tls, env.get("FLEET_HUB_TLS")) {
+    let mode = match (tls, set("FLEET_HUB_TLS")) {
         (Some(v), _) => crate::config::TlsMode::parse(v.trim())?,
-        (None, Some(v)) => crate::config::TlsMode::parse(v.trim())?,
+        (None, Some(v)) => crate::config::TlsMode::parse(v)?,
         (None, None) => crate::config::TlsMode::default(),
     };
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
@@ -690,7 +694,8 @@ pub async fn healthcheck_ready(
 ) -> Result<ExitCode, String> {
     let live = healthcheck_probe(port, tls, env).await.map(|_| ());
     let data_dir = data_dir
-        .or_else(|| env.get("FLEET_HUB_DATA_DIR").map(std::path::PathBuf::from))
+        .filter(|p| p.to_str().is_none_or(|s| !s.trim().is_empty()))
+        .or_else(|| crate::config::env_path(env, "FLEET_HUB_DATA_DIR"))
         .unwrap_or_else(crate::config::default_data_dir);
     let report = crate::ready::judge(
         live,
@@ -887,6 +892,49 @@ fn write_public_key(path: &std::path::Path, text: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// The file whose advisory lock says "a `serve` runs on this data dir".
+const SERVE_LOCK_FILE: &str = "run/serve.lock";
+
+/// Take the data dir's serve lock, or say who has it.
+///
+/// Nothing else stopped a second `serve` on one data dir (review w33-1):
+/// under Docker `docker compose run --rm fleet-hub` has its own network
+/// namespace, so even the bind succeeds and two hubs tick on one
+/// `state.db`; on a bare box the bind fails, but only after the start-up
+/// sweeps had failed the live hub's downloads and agent installs. An
+/// advisory lock (`flock`) holds across containers that share the volume
+/// and is released by the kernel when the process ends, however it ends.
+///
+/// A filesystem that cannot lock at all is not a reason to refuse to
+/// start: that is logged and the hub runs without the guard.
+fn take_serve_lock(data_dir: &std::path::Path) -> Result<std::fs::File, String> {
+    let path = data_dir.join(SERVE_LOCK_FILE);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            return Err(format!(
+                "another fleet-hub serve is using {}; stop it first (one-off commands \
+                 name their subcommand: `fleet-hub token show`, not a second `serve`)",
+                data_dir.display()
+            ));
+        }
+        Err(std::fs::TryLockError::Error(e)) => out::error(&format!(
+            "could not lock {} ({e}); starting without the one-serve-per-data-dir guard",
+            path.display()
+        )),
+    }
+    Ok(file)
+}
+
 pub async fn serve(opts: &HubOptions, env: &HashMap<String, String>) -> Result<ExitCode, String> {
     // The e2e fake-tracker override (work graph M10.2), checked before
     // anything starts: a hub built without the test-only `e2e` feature, or
@@ -899,6 +947,10 @@ pub async fn serve(opts: &HubOptions, env: &HashMap<String, String>) -> Result<E
     // client can be listening on `GET /events`. Every other subcommand is a
     // one-shot with no subscribers and keeps the silent bus.
     let bus = Arc::new(BroadcastEventBus::default());
+    // Before the store is opened: a second `serve` on this data dir must
+    // touch nothing (review w33-1). Held until the process exits.
+    crate::config::refuse_blank_dir("--data-dir", opts.data_dir.as_ref(), "FLEET_HUB_DATA_DIR")?;
+    let _serve_lock = take_serve_lock(&resolve_data_dir(opts, env))?;
     let (r, store) = resolve_with_store(opts, env, Arc::clone(&bus) as Arc<dyn EventBus>)?;
     match fleet_core::logging::init_in_with(&r.log_dir, true) {
         Ok(dir) => tracing::info!(log_dir = %dir.display(), "file logging on"),
@@ -2385,6 +2437,46 @@ mod tests {
             !req.to_ascii_lowercase().contains("authorization"),
             "the probe must carry no credential: {req}"
         );
+    }
+
+    /// w33-1: a second `serve` on a data dir is refused before it opens
+    /// the store, and the lock goes with its holder.
+    #[test]
+    fn a_data_dir_takes_one_serve() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = take_serve_lock(dir.path()).unwrap();
+        let err = take_serve_lock(dir.path()).unwrap_err();
+        assert!(err.contains("another fleet-hub serve"), "{err}");
+        assert!(
+            !dir.path().join("state.db").exists(),
+            "the refusal comes before any store"
+        );
+        drop(first);
+        take_serve_lock(dir.path()).unwrap();
+    }
+
+    /// w33-3: a blank `FLEET_HUB_PORT=` / `FLEET_HUB_TLS=` is unset to the
+    /// probe as it is to `serve`: it probes the default port in plaintext
+    /// (so the failure is "unhealthy", from the dial, not a parse error).
+    #[tokio::test]
+    async fn healthcheck_reads_a_blank_env_value_as_unset() {
+        let env: HashMap<String, String> = [("FLEET_HUB_PORT", ""), ("FLEET_HUB_TLS", " ")]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        match healthcheck_probe(None, None, &env).await {
+            Ok(_) => {}
+            Err(e) => assert!(e.starts_with("unhealthy:"), "{e}"),
+        }
+        let (addr, server) = one_shot(
+            b"HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\n\
+              content-length: 13\r\nconnection: close\r\n\r\nfleet-hub ok\n",
+        );
+        let status = healthcheck_probe(Some(addr.port()), None, &env)
+            .await
+            .unwrap();
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        server.join().unwrap();
     }
 
     #[tokio::test]

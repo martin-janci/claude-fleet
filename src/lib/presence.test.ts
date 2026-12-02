@@ -94,6 +94,43 @@ describe('presence (11.7b)', () => {
     h.stop();
   });
 
+  it('a report the hub did not get (a restart, a blip) keeps the beat (w15-4)', async () => {
+    const h = harness();
+    h.report.mockResolvedValueOnce({ ok: false, error: { code: 'E_HUB_UNREACHABLE', message: 'refused' } } as never);
+    h.selected.set(row(7));
+    await flush();
+    expect(get(presence)).toBeNull();
+    expect(h.timers).toHaveLength(1);
+    h.timers[0]();
+    await flush();
+    expect(get(presence)?.session_id).toBe(7);
+    expect(h.timers).toHaveLength(2);
+    h.stop();
+  });
+
+  it('a session opened before the hub is up is reported once it is (w15-4)', async () => {
+    let on = false;
+    const timers: Array<() => void> = [];
+    const report = vi.fn(async (id: number) => ({ ok: true as const, value: view(id) }));
+    const selected = writable<SessionRow | null>(null);
+    const stop = trackPresence(selected, {
+      report,
+      enabled: () => on,
+      doc: fakeDoc() as never,
+      setTimer: (fn) => timers.push(fn),
+      clearTimer: () => {},
+    });
+    selected.set(row(7));
+    await flush();
+    expect(report).not.toHaveBeenCalled();
+    expect(timers).toHaveLength(1);
+    on = true;
+    timers[0]();
+    await flush();
+    expect(report).toHaveBeenCalledWith(7);
+    stop();
+  });
+
   it('others are everyone but this device, one per person', () => {
     const v = view(7, [
       { person_id: 1, name: 'me', since: 1, you: true },

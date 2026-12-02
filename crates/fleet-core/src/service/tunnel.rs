@@ -388,6 +388,9 @@ impl TunnelHealth {
 /// backoff.
 pub struct TunnelSupervisor {
     tasks: Mutex<HashMap<String, JoinHandle<()>>>,
+    /// The `(remote_port, mcp_port)` each task in `tasks` was started with.
+    /// Locked only while `tasks` is held.
+    ports: Mutex<HashMap<String, (u16, u16)>>,
     stats: Arc<Mutex<HashMap<String, TunnelHealth>>>,
     spawner: TunnelSpawner,
     lister: ProcessLister,
@@ -416,6 +419,7 @@ impl TunnelSupervisor {
     pub fn new() -> Self {
         Self {
             tasks: Mutex::new(HashMap::new()),
+            ports: Mutex::new(HashMap::new()),
             stats: Arc::new(Mutex::new(HashMap::new())),
             spawner: ssh_spawner(),
             lister: ps_lister(),
@@ -446,6 +450,7 @@ impl TunnelSupervisor {
     pub(crate) fn with_parts(p: TestParts) -> Self {
         Self {
             tasks: Mutex::new(HashMap::new()),
+            ports: Mutex::new(HashMap::new()),
             stats: Arc::new(Mutex::new(HashMap::new())),
             spawner: p.spawner,
             lister: p.lister,
@@ -455,15 +460,30 @@ impl TunnelSupervisor {
         }
     }
 
-    /// Ensure a tunnel for `host` is running (idempotent — no-op if already up).
+    /// Ensure a tunnel for `host` is running with these ports: a no-op when
+    /// one already is, and a restart when the running one forwards other
+    /// ports (the Control API moved to another port while it was on, review
+    /// w19-1: the old `-R` kept pointing at a port nothing listens on).
     pub fn ensure(&self, host: &str, remote_port: u16, mcp_port: u16) {
         let mut tasks = self
             .tasks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut ports = self
+            .ports
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if tasks.get(host).map(|h| !h.is_finished()).unwrap_or(false) {
-            return;
+            if ports.get(host) == Some(&(remote_port, mcp_port)) {
+                return;
+            }
+            tracing::info!(host = %host, remote_port, mcp_port, "[tunnel] ports changed; restarting");
+            if let Some(old) = tasks.remove(host) {
+                old.abort();
+            }
         }
+        ports.insert(host.to_string(), (remote_port, mcp_port));
+        drop(ports);
         let host_s = host.to_string();
         let spawner = Arc::clone(&self.spawner);
         let lister = Arc::clone(&self.lister);
@@ -1082,6 +1102,31 @@ mod tests {
         assert_eq!(log.lock().unwrap()[1].0, tunnel_argv("other", 4181, 4180));
         sup.stop_all();
         assert!(sup.snapshot().is_empty());
+    }
+
+    /// w19-1: the Control API moved to another port while its tunnels were
+    /// up; `ensure` with the new ports replaces the tunnel.
+    #[tokio::test]
+    async fn ensure_restarts_a_tunnel_whose_ports_changed() {
+        let log: SpawnLog = Arc::new(Mutex::new(Vec::new()));
+        let sup = supervisor(
+            pending_spawner(Arc::clone(&log)),
+            Duration::from_millis(1),
+            Duration::from_secs(3600),
+            no_processes(),
+            recording_killer(Default::default()),
+        );
+        sup.ensure("h", 4180, 4180);
+        wait_for_spawns(&log, 1).await;
+        sup.ensure("h", 4190, 4190);
+        wait_for_spawns(&log, 2).await;
+        assert_eq!(log.lock().unwrap()[1].0, tunnel_argv("h", 4190, 4190));
+        // And the new ports are now the no-op.
+        sup.ensure("h", 4190, 4190);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(log.lock().unwrap().len(), 2);
+        assert_eq!(sup.snapshot().get("h"), Some(&true));
+        sup.stop_all();
     }
 
     /// A WSL distribution is not dialed over SSH: its tunnel task drops the
