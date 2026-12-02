@@ -487,7 +487,14 @@ Cases that are reported rather than fixed:
   repository. It is never faked with `mkdir`; restore or re-clone it. On a
   remote host a new session and **Recreate** clone it from origin
   automatically when the directory is absent or empty; a directory that
-  exists with other content is left alone and still refused.
+  exists with other content is left alone and still refused. A repository
+  that was **moved** on a remote host while its session kept running is not
+  refused: the live pane's own checkout is used where it is now (its
+  `origin` must be the project's repository), a linked worktree's stale git
+  link is re-linked (`git worktree repair`), and a restart or login switch
+  copies the conversation's transcript to the new directory first, so the
+  agent resumes it there. Once the pane is gone there is nothing to follow:
+  move the repository back, or **Recreate** to clone a fresh copy.
 - `E_BRANCH_CHECKED_OUT` — the worktree's branch is checked out in the main
   checkout. Switch the main checkout to another branch, then repair again.
 - `E_WORKSPACE_LOCKED` — the worktree is `git worktree lock`ed and its

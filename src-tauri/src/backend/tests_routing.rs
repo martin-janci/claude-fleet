@@ -212,7 +212,7 @@ const MOVE_PAYLOAD: &str = r#"{"kind":"moved","source_session_id":7,"target_sess
 /// A complete `RepairReport` (`repair_session` uses `ok_json`, not the
 /// null-stripping `ok_json_compact`, so every `Option` is present as a real
 /// key — `null` included — and every non-`Option` field is required).
-const REPAIR_PAYLOAD: &str = r#"{"session_id":7,"host_alias":"trn","tmux_name":"demo","project_root":"/p","cwd":"/p","cwd_physical":null,"healthy":true,"actions":[],"warnings":[],"needs_explicit_repair":false,"deferred":[],"branch_source":null,"tmux":null,"tmux_alive":true,"tmux_dead":false,"tmux_cwd_stale":false,"worktree_row_updated":false,"sibling_session_ids":[],"vanished_guard":null}"#;
+const REPAIR_PAYLOAD: &str = r#"{"session_id":7,"host_alias":"trn","tmux_name":"demo","project_root":"/p","cwd":"/p","cwd_physical":null,"healthy":true,"actions":[],"warnings":[],"needs_explicit_repair":false,"deferred":[],"branch_source":null,"tmux":null,"tmux_alive":true,"tmux_dead":false,"tmux_cwd_stale":false,"worktree_row_updated":false,"sibling_session_ids":[],"vanished_guard":null,"moved_from":null}"#;
 /// A complete `ResolveMoveReport`: every field is required (no `Option`), so
 /// this is the whole shape, not a null-stripped subset.
 const RESOLVE_MOVE_PAYLOAD: &str = r#"{"action":"finish","source_session_id":7,"target_session_id":43,"from_host":"trn","to_host":"hetzner","source_killed":true,"target_killed":false,"warnings":[]}"#;
