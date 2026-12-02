@@ -363,6 +363,9 @@
       hidden_by_filters: typeof v?.hidden_by_filters === 'number' ? v.hidden_by_filters : 0,
       next_cursor: v?.next_cursor ?? null,
       generated_at: v?.generated_at,
+      // What the filter bar's Sprint, Epic, Type and Label pickers offer
+      // (review w26-4: dropped here, Grouped had none of them).
+      ...(v?.facets ? { facets: v.facets } : {}),
     };
   }
 

@@ -49,6 +49,7 @@
     titleOf,
     type ActionSpec,
     type FieldSpec,
+    type FieldValue,
     type OptionSource,
     type ResourceRecord,
     type ResourceType,
@@ -168,7 +169,15 @@
     if (made !== undefined && records.some((x) => idOf(resource, x) === String(made))) selected = String(made);
   }
 
-  async function reload() {
+  /** Unsaved edits per record id (review w29-2): the editor is remounted
+   *  by every re-read after an action, and takes them back from here. Only
+   *  a successful update (or the page going away) drops them. */
+  const keptDrafts = new Map<string, Record<string, FieldValue>>();
+
+  /** `remount: false` re-reads the list and leaves the open editor (and
+   *  the forms in it) mounted: after a refused action nothing changed, and
+   *  what the person typed must stay. */
+  async function reload(remount = true) {
     const r = await listRecords(resource, fleet);
     loaded = true;
     if (!r.ok) {
@@ -177,7 +186,7 @@
     }
     error = null;
     records = Array.isArray(r.value) ? r.value : [];
-    version += 1;
+    if (remount) version += 1;
     if (!records.some((x) => idOf(resource, x) === selected)) {
       selected = records.length ? idOf(resource, records[0]) : null;
     }
@@ -193,8 +202,11 @@
   /** Run an action; a failure is a toast, and the list is re-read either way. */
   async function run(action: ActionSpec, args: Record<string, unknown>): Promise<boolean> {
     busy = true;
+    const on = selected;
     const r = await runAction(action, args, fleet);
     busy = false;
+    // The record's edits were just written (or it is gone).
+    if (r.ok && on !== null && (action.id === resource.update?.id || action.id === resource.delete?.id)) keptDrafts.delete(on);
     if (!r.ok) pushError(r.error, `${action.label} failed`);
     else if (action.result === 'pairing') pairing = r.value as Pairing;
     else if (action.result === 'output' || action.result === 'image') shown = resultOf(action, r.value);
@@ -204,7 +216,7 @@
       if (rep?.ok) push({ kind: 'success', message: `${action.label}: ok` });
       else push({ kind: 'error', message: `${action.label}: ${rep?.error ?? 'failed'}` });
     }
-    await reload();
+    await reload(r.ok);
     await followUp(resource);
     return r.ok;
   }
@@ -225,9 +237,9 @@
     };
   }
 
-  async function create(params: Record<string, string>) {
+  async function create(params: Record<string, string>): Promise<boolean> {
     const c = resource.create;
-    if (!c) return;
+    if (!c) return false;
     const ok = await run(c, buildArgs(c, null, null, params));
     if (ok) {
       adding = false;
@@ -235,6 +247,7 @@
       const made = records.find((r) => titleOf(resource, r) === name);
       if (made) selected = idOf(resource, made);
     }
+    return ok;
   }
 
   /** The rows an option source offers: the store the renderer already
@@ -369,7 +382,7 @@
         {/if}
       {:else if !readonly && resource.create}
         {#if adding}
-          <ActionForm action={resource.create} {busy} options={createOptions} onrun={(p) => void create(p)} testid="resource-create" />
+          <ActionForm action={resource.create} {busy} options={createOptions} onrun={create} testid="resource-create" />
         {:else}
           <button type="button" class="btn" data-testid="resource-add" onclick={() => (adding = true)}>{resource.create.label}</button>
         {/if}
@@ -407,6 +420,12 @@
             {options}
             {actionOptions}
             {run}
+            kept={selected === null ? undefined : keptDrafts.get(selected)}
+            onkeep={(d) => {
+              if (selected === null) return;
+              if (d) keptDrafts.set(selected, d);
+              else keptDrafts.delete(selected);
+            }}
             reload={() => void reload()} />
         {/key}
       {:else if loaded && records.length > 0}

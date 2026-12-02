@@ -18,9 +18,12 @@ export function isImage(mime: string | null | undefined): boolean {
 export function formatSize(n: number): string {
   if (!Number.isFinite(n) || n < 0) return '';
   if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${Math.round(n / 1024)} KB`;
+  // Each bound is where the ROUNDED value would reach the next format:
+  // never "1024 KB", nor "10.0 MB" beside "10 MB" (review w30-7).
+  if (n < 1024 * 1023.5) return `${Math.round(n / 1024)} KB`;
   const mb = n / (1024 * 1024);
-  return `${mb < 10 ? mb.toFixed(1) : Math.round(mb)} MB`;
+  if (mb < 1023.5) return `${mb < 9.95 ? mb.toFixed(1) : Math.round(mb)} MB`;
+  return `${(mb / 1024).toFixed(1)} GB`;
 }
 
 /** The largest attachment, in bytes: `work.attachment_max_mb` (the hub

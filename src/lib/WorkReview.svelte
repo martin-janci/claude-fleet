@@ -132,8 +132,15 @@
   let changing = $state<string | null>(null);
 
   let loadSeq = 0;
+  /** Pages one refresh reads at most (50 each) to get back to what was shown. */
+  const REFRESH_PAGES_MAX = 20;
   async function load(more = false) {
     const mine = ++loadSeq;
+    // A refresh re-reads as many as were shown (review w26-7): reading the
+    // first page only undid "Load more", dropped the ticks past it and
+    // moved the list under the person.
+    const want = more ? 0 : items.length;
+    const focusedId = items[focusIdx]?.review_id ?? null;
     const r = await workReview({ cursor: more ? cursor : null, limit: 50 });
     if (mine !== loadSeq) return;
     loaded = true;
@@ -142,12 +149,26 @@
       return;
     }
     loadError = null;
-    const got = Array.isArray(r.value?.items) ? r.value.items : [];
+    let got = Array.isArray(r.value?.items) ? r.value.items : [];
+    let next = r.value?.next_cursor ?? null;
+    for (let page = 1; !more && got.length < want && next && page < REFRESH_PAGES_MAX; page++) {
+      const n = await workReview({ cursor: next, limit: 50 });
+      if (mine !== loadSeq) return;
+      // What was read stays; the rest is behind Load more again.
+      if (!n.ok) break;
+      const add = Array.isArray(n.value?.items) ? n.value.items : [];
+      got = [...got, ...add.filter((x) => !got.some((y) => y.review_id === x.review_id))];
+      next = n.value?.next_cursor ?? null;
+    }
     items = more ? [...items, ...got.filter((x) => !items.some((y) => y.review_id === x.review_id))] : got;
     total = typeof r.value?.total === 'number' ? r.value.total : items.length;
-    cursor = r.value?.next_cursor ?? null;
+    cursor = next;
     // Ticks on items that were decided elsewhere go away.
     picked = new Set([...picked].filter((id) => items.some((x) => x.review_id === id)));
+    // y / n stay on the suggestion they were on when a row above it left;
+    // the position is kept only when that row itself is gone.
+    const at = focusedId === null ? -1 : items.findIndex((x) => x.review_id === focusedId);
+    if (at >= 0) focusIdx = at;
     if (focusIdx >= items.length) focusIdx = Math.max(0, items.length - 1);
   }
 

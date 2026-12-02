@@ -42,6 +42,7 @@
   import { savedWithUndo } from '../forms/form_frame';
   import {
     averageRun,
+    runClock,
     autonomyWords,
     fixLabel,
     hostWords,
@@ -326,12 +327,7 @@
 
   // ---- runs -------------------------------------------------------------------
 
-  const clock = (s: number) => {
-    const d = new Date(s * 1000);
-    const today = new Date();
-    const hm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-    return d.toDateString() === today.toDateString() ? `Today ${hm}` : `${d.toLocaleDateString(undefined, { weekday: 'short' })} ${hm}`;
-  };
+  const clock = (s: number) => runClock(s);
   const took = (run: RoutineRunRow) => {
     if (run.finished_at === undefined) return '';
     const s = Math.max(0, run.finished_at - run.started_at);

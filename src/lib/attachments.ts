@@ -54,10 +54,15 @@ const MAX_TOTAL_MB = MAX_TOTAL / (1024 * 1024);
  */
 export const NEEDS_REATTACH = 'Not sent — attach it again to retry.';
 
+/** `512 B`, `340 KB`, `14.2 MB`, `1.20 GB`. Each bound is where the
+ *  ROUNDED value would reach the next unit, so 1 048 575 bytes reads
+ *  "1.0 MB", never "1024 KB" (review w30-7). */
 export function fmtBytes(n: number): string {
+  if (!Number.isFinite(n) || n < 0) return '';
   if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${Math.round(n / 1024)} KB`;
-  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  if (n < 1024 * 1023.5) return `${Math.round(n / 1024)} KB`;
+  if (n < 1024 * 1024 * 1023.95) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
 /** A screenshot pastes as "image.png"; ten of them would be indistinguishable. */

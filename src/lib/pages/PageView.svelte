@@ -19,7 +19,7 @@
   import { SettingDrafts } from './drafts.svelte';
   import { guideChanges, guideSnapshot, type GuideChange } from './guide_changes';
   import { guideApprovals, guideProvenance } from './guides';
-  import { pushError } from '../toasts';
+  import { push, pushError } from '../toasts';
   import { setFleetSetting, type SettingKey } from '../fleet_settings';
   import AccountsUsage from './usage/AccountsUsage.svelte';
   import type { SettingProposal } from './review';
@@ -30,6 +30,7 @@
     evalCondition,
     filterDefaults,
     filterSummary,
+    homeOf,
     isHostFilter,
     sectionsOf,
     type FilterValues,
@@ -105,8 +106,24 @@
    *  bar. A read-only page stages nothing. */
   // svelte-ignore state_referenced_locally
   const drafts = sharedDrafts ?? new SettingDrafts();
-  const saveDrafts = () =>
-    void drafts.save((key, value) => setFleetSetting(key as SettingKey, value));
+  /** A refusal is shown by its setting's own row. The draft is one for the
+   *  whole dialog, so a refused setting can be on another page or tab,
+   *  where no row is mounted: then it is a toast that opens the setting,
+   *  not a bar stuck at "1 change" with no reason on screen (review w29-4). */
+  async function saveDrafts() {
+    const refused = await drafts.save((key, value) => setFleetSetting(key as SettingKey, value));
+    if (refused === 0) return;
+    const here = new Set(visibleSections.flatMap((s) => s.items.flatMap((i) => (i.type === 'field' ? [i.key] : []))));
+    for (const [key, why] of Object.entries(drafts.errors)) {
+      if (here.has(key)) continue;
+      const home = homeOf(pages, key);
+      push({
+        kind: 'error',
+        message: `${descs.get(key)?.label ?? key} was not saved: ${why}`,
+        action: home && onopen ? { label: 'Open', run: () => onopen(home.page, key) } : undefined,
+      });
+    }
+  }
   /** Bumped after a page action ran: every data item re-reads. */
   let dataTick = $state(0);
 
@@ -317,7 +334,7 @@
     <div class="save-bar" role="region" aria-label="Unsaved changes" data-testid="page-save-bar">
       <span class="save-count" data-testid="page-save-count">{drafts.count} {drafts.count === 1 ? 'change' : 'changes'}</span>
       <Button variant="quiet" disabled={drafts.saving} testid="page-discard" onclick={() => drafts.discard()}>Discard</Button>
-      <Button variant="primary" busy={drafts.saving} busyLabel="Saving" testid="page-save" onclick={saveDrafts}>Save</Button>
+      <Button variant="primary" busy={drafts.saving} busyLabel="Saving" testid="page-save" onclick={() => void saveDrafts()}>Save</Button>
     </div>
   {/if}
 </div>

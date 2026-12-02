@@ -32,10 +32,15 @@
   const containers = $derived(target?.containers ?? []);
   let container = $state('');
   // A tracker with one place to put it picks it; another tracker starts
-  // over.
+  // over. Only a change of TRACKER does: the task page re-reads the task on
+  // every work bump and hands a new `targets` array each time, which must
+  // not wipe what the person picked or is typing (review w26-2).
   $effect(() => {
-    const only = containers.length === 1 ? containers[0][0] : '';
-    container = target?.container_required ? only : '';
+    void trackerId;
+    untrack(() => {
+      const only = containers.length === 1 ? containers[0][0] : '';
+      container = target?.container_required ? only : '';
+    });
   });
   let busy = $state(false);
   let failure = $state<string | null>(null);

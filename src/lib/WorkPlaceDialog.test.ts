@@ -195,6 +195,54 @@ describe('WorkPlaceDialog', () => {
       expect(calls('place_work')[0]).toMatchObject({ group: 'Orbit tokens' });
     });
 
+    // Review w26-1: the hub refuses a derived group's NAME as free text,
+    // so such a group is sent by its id.
+    it('a repo, tracker or key group is sent by its id, picked or typed', async () => {
+      workTreeMeta.set({
+        orgs: [],
+        trackers: [],
+        groups: [
+          grp('Infra', 2),
+          { org_id: null, group: { id: 'repo:acme/api', label: 'acme/api', source: 'repo' }, count: 12 },
+          { org_id: null, group: { id: 'key:ABC', label: 'ABC', source: 'key' }, count: 3 },
+        ],
+      });
+      mount(trackerTask);
+      await fireEvent.click(screen.getAllByTestId('work-place-label').find((o) => o.dataset.label === 'acme/api')!);
+      expect((screen.getByTestId('work-place-group') as HTMLInputElement).value).toBe('acme/api');
+      await fireEvent.click(screen.getByTestId('work-place-submit'));
+      await flush();
+      expect(calls('place_work')[0]).toMatchObject({ group: 'repo:acme/api' });
+      expect(screen.getByTestId('work-place-done').textContent).toContain('is now under acme/api');
+    });
+
+    it('typing a key group\'s name in another case still sends its id', async () => {
+      workTreeMeta.set({
+        orgs: [],
+        trackers: [],
+        groups: [{ org_id: null, group: { id: 'key:ABC', label: 'ABC', source: 'key' }, count: 3 }],
+      });
+      mount(trackerTask);
+      await fireEvent.input(screen.getByTestId('work-place-group'), { target: { value: 'abc' } });
+      await fireEvent.click(screen.getByTestId('work-place-submit'));
+      await flush();
+      expect(calls('place_work')[0]).toMatchObject({ group: 'key:ABC' });
+    });
+
+    it('sections of another grouping (sprint, person…) are not offered as groups', () => {
+      workTreeMeta.set({
+        orgs: [],
+        trackers: [],
+        groups: [
+          grp('Infra', 2),
+          { org_id: null, group: { id: 'iteration:7', label: 'Sprint 24', source: 'iteration' }, count: 9 },
+          { org_id: null, group: { id: 'person:3', label: 'Ana', source: 'person' }, count: 4 },
+        ],
+      });
+      mount(keyTask);
+      expect(options().map((o) => o.split('=')[0])).toEqual(['Infra']);
+    });
+
     it('arrow keys and Enter pick an option without submitting', async () => {
       mount(keyTask);
       const input = screen.getByTestId('work-place-group');

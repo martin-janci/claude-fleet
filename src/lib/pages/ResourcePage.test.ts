@@ -430,6 +430,66 @@ describe('Organisations (master_detail over the org resource)', () => {
     vi.restoreAllMocks();
   });
 
+  // Review w29-2: the re-read after any action remounts the editor.
+  it('unsaved edits survive another action on the record, and a refused Apply', async () => {
+    const inv = route({ update_org: Object.assign(new Error('x'), { code: 'E_INVALID', message: 'name taken' }) });
+    show();
+    await fireEvent.input(await screen.findByTestId('edit-name'), { target: { value: 'Company A2' } });
+    await fireEvent.click(screen.getByLabelText('Remove rule: acme/*'));
+    await waitFor(() => expect(calls(inv, 'remove_org_rule')).toHaveLength(1));
+    await waitFor(() => expect(calls(inv, 'list_orgs').length).toBeGreaterThanOrEqual(2));
+    await waitFor(() => expect((screen.getByTestId('edit-name') as HTMLInputElement).value).toBe('Company A2'));
+    expect(screen.getByTestId('record-apply-bar').textContent).toContain('1 unsaved change');
+
+    await fireEvent.click(screen.getByTestId('record-apply'));
+    await waitFor(() => expect(get(toasts).map((t) => t.message).join()).toContain('name taken'));
+    await waitFor(() => expect(calls(inv, 'list_orgs').length).toBeGreaterThanOrEqual(3));
+    expect((screen.getByTestId('edit-name') as HTMLInputElement).value).toBe('Company A2');
+    expect(screen.getByTestId('record-apply-bar').textContent).toContain('1 unsaved change');
+  });
+
+  it('a saved edit is no longer a draft after the re-read', async () => {
+    const inv = route();
+    show();
+    await fireEvent.input(await screen.findByTestId('edit-name'), { target: { value: 'Company A2' } });
+    await fireEvent.click(screen.getByTestId('record-apply'));
+    await waitFor(() => expect(calls(inv, 'update_org')).toHaveLength(1));
+    // The hub still answers the old name here: the editor shows what it says.
+    await waitFor(() => expect((screen.getByTestId('edit-name') as HTMLInputElement).value).toBe('Company A'));
+    expect(screen.queryByTestId('record-apply-bar')).toBeNull();
+  });
+
+  // Review w29-3: a refusal keeps what the person typed.
+  it('a refused action keeps its form filled in; it empties once the action goes through', async () => {
+    const refused = Object.assign(new Error('x'), { code: 'E_INVALID', message: 'no such repository' });
+    const inv = route({ add_org_rule: refused });
+    show();
+    const value = () => screen.getByTestId('param-org.add_rule-value') as HTMLInputElement;
+    await screen.findByTestId('edit-name');
+    await fireEvent.input(value(), { target: { value: 'acme/api' } });
+    await fireEvent.click(screen.getByTestId('run-org.add_rule'));
+    await waitFor(() => expect(get(toasts).map((t) => t.message).join()).toContain('no such repository'));
+    await waitFor(() => expect(calls(inv, 'list_orgs').length).toBeGreaterThanOrEqual(2));
+    expect(value().value).toBe('acme/api');
+
+    inv.mockImplementation(async (cmd: string) => (cmd === 'list_orgs' ? [acme] : null));
+    await waitFor(() => expect((screen.getByTestId('run-org.add_rule') as HTMLButtonElement).disabled).toBe(false));
+    await fireEvent.click(screen.getByTestId('run-org.add_rule'));
+    await waitFor(() => expect(inv.mock.calls.filter((c) => c[0] === 'add_org_rule')).toHaveLength(2));
+    await waitFor(() => expect(value().value).toBe(''));
+  });
+
+  // Review w29-6: the confirm sentence describes turning the switch ON.
+  it('turning a risky switch off does not show the warning for turning it on', async () => {
+    const inv = route({ list_orgs: [{ ...acme, isolate_sessions: true }] });
+    show();
+    await openRecordTab('Settings');
+    await fireEvent.click(await screen.findByTestId('edit-isolate_sessions'));
+    await fireEvent.click(screen.getByTestId('record-apply'));
+    await waitFor(() => expect(argsOf(inv, 'update_org')).toEqual({ org_id: 1, isolate_sessions: false }));
+    expect(screen.queryByTestId('confirm-dialog')).toBeNull();
+  });
+
   it('a failed command is a toast, and the list is still re-read', async () => {
     const inv = route({ remove_org: Object.assign(new Error('x'), { code: 'E_INVALID', message: 'org 1 still has hosts' }) });
     show();

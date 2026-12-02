@@ -1203,7 +1203,25 @@ export function averageRun(runs: readonly RoutineRunRow[]): string | null {
   if (done.length === 0) return null;
   const cost = done.reduce((s, r) => s + r.cost_micros, 0) / done.length;
   const secs = done.reduce((s, r) => s + (r.finished_at! - r.started_at), 0) / done.length;
-  return `${money(Math.round(cost))} · ${secs < 60 ? `${Math.round(secs)}s` : `${Math.round(secs / 60)} min`}`;
+  return `${money(Math.round(cost))} · ${secs < 60 ? `${Math.floor(secs)}s` : `${Math.round(secs / 60)} min`}`;
+}
+
+/**
+ * When a run started, for the run list: `Today 08:30`, within six days
+ * `Mon 08:30`, older `Mon 9 Nov 08:30`. The list holds up to
+ * `ROUTINE_RUNS_SHOWN` runs, which for a daily routine is three weeks: a
+ * bare weekday then names three different days (review w30-4).
+ */
+export function runClock(sec: number, nowMs: number = Date.now(), locale?: string): string {
+  const d = new Date(sec * 1000);
+  if (Number.isNaN(d.getTime())) return '—';
+  const hm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  if (d.toDateString() === new Date(nowMs).toDateString()) return `Today ${hm}`;
+  const far = Math.abs(nowMs - d.getTime()) >= 6 * 86_400_000;
+  const day = new Intl.DateTimeFormat(locale, far ? { weekday: 'short', day: 'numeric', month: 'short' } : { weekday: 'short' })
+    .format(d)
+    .replace(',', '');
+  return `${day} ${hm}`;
 }
 
 /** When it runs next, in words: "in 18h", "Next one skipped", "Paused". */

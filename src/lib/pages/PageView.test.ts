@@ -14,7 +14,7 @@ import PageView from './PageView.svelte';
 import { SettingDrafts, announceUnsaved } from './drafts.svelte';
 import { fleetSettings, SETTING_DEFAULTS } from '../fleet_settings';
 import { allDescriptors, bundle, registryRouter } from './testing';
-import type { Page } from './pages';
+import { homeOf, type Page } from './pages';
 import { expectAccessible } from '../a11y_check';
 import { get } from 'svelte/store';
 import { toasts, runToastAction } from '../toasts';
@@ -247,6 +247,49 @@ describe('PageView — fields', () => {
     await fireEvent.click(screen.getByTestId('page-save'));
     await waitFor(() => expect(screen.queryByTestId('page-save-bar')).toBeNull());
     expect(inv).toHaveBeenCalledWith('set_fleet_setting', { key: 'gc.bg_idle_secs', value: '10800' });
+  });
+
+  // Review w29-4: the draft is one for the whole dialog.
+  it('a refused setting whose row is on another page is said in a toast that opens it', async () => {
+    toasts.set([]);
+    const shared = new SettingDrafts();
+    shared.stage('gc.bg_idle_secs', '7200', descs.get('gc.bg_idle_secs')!.value);
+    const base = registryRouter().impl;
+    inv.mockImplementation((cmd: string, args?: unknown) =>
+      cmd === 'set_fleet_setting' && (args as { key: string }).key === 'gc.bg_idle_secs'
+        ? Promise.reject({ code: 'E_INVALID', message: 'the hub refused it' })
+        : base(cmd, args),
+    );
+    const onopen = vi.fn();
+    render(PageView, {
+      props: { page: pageOf('settings.work'), pages: bundle.pages, descs, values: defaults, sources: bundle.sources, drafts: shared, onnavigate: vi.fn(), onopen },
+    });
+    const days = control('work.recent_days');
+    days.value = '30';
+    await fireEvent.change(days);
+    expect(screen.getByTestId('page-save-count').textContent).toBe('2 changes');
+    await fireEvent.click(screen.getByTestId('page-save'));
+    await waitFor(() => expect(screen.getByTestId('page-save-count').textContent).toBe('1 change'));
+    await waitFor(() => expect(get(toasts)).toHaveLength(1));
+    const t = get(toasts)[0];
+    expect(t.message).toContain(descs.get('gc.bg_idle_secs')!.label);
+    expect(t.message).toContain('the hub refused it');
+    runToastAction(t.id);
+    expect(onopen).toHaveBeenCalledWith(homeOf(bundle.pages, 'gc.bg_idle_secs')!.page, 'gc.bg_idle_secs');
+    toasts.set([]);
+  });
+
+  // Review w29-10.
+  it('typing the stored value back clears an "enter a number" error', async () => {
+    show('settings.limits');
+    const move = control('move.max_transcript_mb');
+    const stored = move.value;
+    move.value = '';
+    await fireEvent.change(move);
+    expect(await screen.findByTestId('setting-error-move.max_transcript_mb')).toBeTruthy();
+    move.value = stored;
+    await fireEvent.change(move);
+    await waitFor(() => expect(screen.queryByTestId('setting-error-move.max_transcript_mb')).toBeNull());
   });
 
   it('a switch saves at once, and its toast puts the old value back', async () => {
@@ -512,6 +555,27 @@ describe('PageView — the notifications matrix (11.9)', () => {
     );
     // Quiet hours stay ordinary rows.
     expect(control('notify.quiet_hours')).toBeTruthy();
+  });
+
+  // Review w29-5: the box is not controlled.
+  it('a refused tick goes back, and the column waits for its write', async () => {
+    const base = registryRouter().impl;
+    let refuse: (e: unknown) => void = () => {};
+    inv.mockImplementation((cmd: string, args?: unknown) =>
+      cmd === 'set_fleet_setting' ? new Promise((_, rej) => (refuse = rej)) : base(cmd, args),
+    );
+    show('settings.notifications');
+    const done = screen.getByTestId('matrix-notify.desktop-done') as HTMLInputElement;
+    const failed = screen.getByTestId('matrix-notify.desktop-failed') as HTMLInputElement;
+    await fireEvent.click(done);
+    expect(done.checked).toBe(true);
+    // One write per column at a time; another column is free.
+    await waitFor(() => expect(failed.disabled).toBe(true));
+    expect((screen.getByTestId('matrix-notify.phone-failed') as HTMLInputElement).disabled).toBe(false);
+    refuse({ code: 'E_HUB_UNREACHABLE', message: 'hub link is down' });
+    await waitFor(() => expect(done.checked).toBe(false));
+    expect(failed.disabled).toBe(false);
+    expect(screen.getByRole('alert').textContent).toBeTruthy();
   });
 
   it('is read-only on a hub client', () => {

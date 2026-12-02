@@ -1523,8 +1523,29 @@ export function switcherLabel(c: ConversationSummary, agent: SessionAgent = 'cla
   return { when: c.current ? 'Current' : clock(c.started_at), source: sourceLabel(c, agent) };
 }
 
-export function conversationTitle(c: ConversationSummary, agent: SessionAgent = 'claude'): string {
-  const when = c.current ? 'Current' : clock(c.started_at);
+/**
+ * When an earlier conversation started, for the switcher's menu: a session
+ * lives for days, so a bare clock time does not say which day (review
+ * w30-3). Today `15:10`; within six days `Thu 15:10`; older `4 Nov 15:10`.
+ */
+export function startedWhen(unixSecs: number, nowMs: number = Date.now(), locale?: string): string {
+  const d = new Date(unixSecs * 1000);
+  if (Number.isNaN(d.getTime())) return '—';
+  const time = d.toLocaleTimeString(locale ?? [], { hour: '2-digit', minute: '2-digit' });
+  const now = new Date(nowMs);
+  if (d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()) return time;
+  const far = Math.abs(nowMs - d.getTime()) >= 6 * 86_400_000;
+  const day = new Intl.DateTimeFormat(locale, far ? { day: 'numeric', month: 'short' } : { weekday: 'short' }).format(d);
+  return `${day} ${time}`;
+}
+
+export function conversationTitle(
+  c: ConversationSummary,
+  agent: SessionAgent = 'claude',
+  nowMs: number = Date.now(),
+  locale?: string,
+): string {
+  const when = c.current ? 'Current' : startedWhen(c.started_at, nowMs, locale);
   const turns = `${c.turns} turn${c.turns === 1 ? '' : 's'}`;
   return `${when} · ${sourceLabel(c, agent)} · ${turns}`;
 }

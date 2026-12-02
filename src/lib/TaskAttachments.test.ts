@@ -174,6 +174,9 @@ describe('task_attachments helpers', () => {
     expect(formatSize(12)).toBe('12 B');
     expect(formatSize(2048)).toBe('2 KB');
     expect(formatSize(15 * 1024 * 1024)).toBe('15 MB');
+    // Review w30-7.
+    expect(formatSize(1_048_575)).toBe('1.0 MB');
+    expect(formatSize(9.97 * 1024 * 1024)).toBe('10 MB');
     expect(attachRefusal({ name: 'a.svg', size: 10, type: 'image/svg+xml' }, 100)).toContain('SVG');
     expect(attachRefusal({ name: 'e', size: 0, type: '' }, 100)).toContain('empty');
     expect(attachRefusal({ name: 'ok', size: 100, type: '' }, 100)).toBeNull();

@@ -128,11 +128,12 @@
     memberPairing.set({ fleet: resourceFleet().fleet, org_id: orgId, person });
   }
 
-  async function add(params: Record<string, string>) {
-    if (!addAction) return;
+  async function add(params: Record<string, string>): Promise<boolean> {
+    if (!addAction) return false;
     const person = (params.person ?? '').trim();
     const ok = await run(addAction, buildArgs(addAction, record, null, params));
     if (ok && person) startPairing(person);
+    return ok;
   }
 
   // --- trust (M15 G7.14) -----------------------------------------------------
@@ -256,7 +257,7 @@
   </table>
 
   {#if !readonly && addAction}
-    <ActionForm action={addAction} {busy} {options} onrun={(params) => void add(params)} />
+    <ActionForm action={addAction} {busy} {options} onrun={add} />
   {/if}
 
   {#if pairingHere}
