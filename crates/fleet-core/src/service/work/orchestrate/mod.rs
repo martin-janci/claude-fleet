@@ -789,8 +789,15 @@ async fn apply_step_inner(
             {
                 return Err(e);
             }
+            // A root that is a tracker's ticket keeps the status its
+            // tracker gives it (`set_item_status` refuses one, which failed
+            // this step before the mission was completed, w23-3).
             if let Some(root) = m.root_item_id {
-                s.set_item_status(root, "done")?;
+                if s.get_work_item(root)?
+                    .is_some_and(|i| i.tracker_id.is_none())
+                {
+                    s.set_item_status(root, "done")?;
+                }
             }
             s.set_mission_state(m.id, None, "completed", &actor.name())?;
             Ok(("the mission is complete".into(), None))

@@ -788,6 +788,42 @@ impl Store {
             "UPDATE work_links SET item_id = ?1 WHERE item_id = ?2",
             rusqlite::params![into, item_id],
         )?;
+        // Its edges move with the work (w23-4): a task that waits for the
+        // proposal now waits for `into`, and what the proposal waited for,
+        // `into` waits for. Left on the rejected proposal, a waiting task
+        // read `blocked` for good. An edge that may not be drawn (a cycle,
+        // another org, the item itself) is dropped with the proposal.
+        let ends = |sql: &str| -> rusqlite::Result<Vec<i64>> {
+            let mut stmt = self.conn.prepare(sql)?;
+            let rows = stmt.query_map([item_id], |r| r.get(0))?;
+            rows.collect()
+        };
+        for waiting in ends("SELECT item_id FROM work_item_deps WHERE depends_on = ?1")? {
+            if waiting != into && self.check_item_dep(waiting, into).is_ok() {
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO work_item_deps \
+                       (item_id, depends_on, kind, source, created_at) \
+                     SELECT item_id, ?1, kind, source, ?2 FROM work_item_deps \
+                      WHERE item_id = ?3 AND depends_on = ?4",
+                    rusqlite::params![into, now, waiting, item_id],
+                )?;
+            }
+        }
+        for needed in ends("SELECT depends_on FROM work_item_deps WHERE item_id = ?1")? {
+            if needed != into && self.check_item_dep(into, needed).is_ok() {
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO work_item_deps \
+                       (item_id, depends_on, kind, source, created_at) \
+                     SELECT ?1, depends_on, kind, source, ?2 FROM work_item_deps \
+                      WHERE item_id = ?3 AND depends_on = ?4",
+                    rusqlite::params![into, now, item_id, needed],
+                )?;
+            }
+        }
+        self.conn.execute(
+            "DELETE FROM work_item_deps WHERE item_id = ?1 OR depends_on = ?1",
+            [item_id],
+        )?;
         self.conn.execute(
             "UPDATE work_items SET proposal_state = 'rejected', updated_at = ?1 WHERE id = ?2",
             rusqlite::params![now, item_id],

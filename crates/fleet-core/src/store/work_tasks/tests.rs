@@ -835,3 +835,30 @@ fn a_bad_priority_label_or_estimate_is_refused_and_writes_nothing() {
     assert_eq!(row.title, "Ship it");
     assert_eq!((row.priority, row.estimate), (None, None));
 }
+
+/// w23-4: merging a duplicate proposal moves its edges to the task it
+/// duplicates, so what waited for the proposal waits for that task.
+#[test]
+fn merging_a_proposal_repoints_the_tasks_that_wait_for_it() {
+    let s = Store::open_in_memory().unwrap();
+    let ticket = s.create_local_work_item(Some("OM-111"), "Qomora").unwrap();
+    let existing = s.create_native_item(&native("Receipt totals")).unwrap();
+    let a = s
+        .propose_subtask(&proposal(ticket.id, "Fix receipt totals"))
+        .unwrap();
+    let b = s.create_native_item(&native("Ship receipts")).unwrap();
+    let before = s.create_native_item(&native("Schema first")).unwrap();
+    assert!(s.add_item_dep(b.id, a.id, "person", "ada").unwrap());
+    assert!(s.add_item_dep(a.id, before.id, "person", "ada").unwrap());
+    s.merge_proposal_into(a.id, existing.id).unwrap();
+    let mut edges: Vec<(i64, i64)> = s
+        .item_deps(&[a.id, b.id, existing.id, before.id])
+        .unwrap()
+        .into_iter()
+        .map(|d| (d.item_id, d.depends_on))
+        .collect();
+    edges.sort_unstable();
+    let mut want = vec![(b.id, existing.id), (existing.id, before.id)];
+    want.sort_unstable();
+    assert_eq!(edges, want);
+}

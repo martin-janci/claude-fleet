@@ -41,7 +41,8 @@ use serde::{Deserialize, Serialize};
 ///   `headless_check`, `dashboard_summary`: fleet's own
 ///   `claude -p` runs, by origin ([`super::AUX_ORIGINS`]);
 /// - `routine`: a routine's fire (a schedule, an event or Run now);
-/// - `review`, `support`: a built-in agent's job (`service::agents`).
+/// - `review`, `support`, `fleet`: an agent's job (`service::agents`,
+///   [`super::AGENT_KINDS`]).
 pub const RUN_KINDS: &[&str] = &[
     "operator",
     "task",
@@ -62,6 +63,7 @@ pub const RUN_KINDS: &[&str] = &[
     "routine",
     "review",
     "support",
+    "fleet",
 ];
 
 /// Every [`RunRow::outcome`], in plain words.
@@ -253,12 +255,18 @@ pub const TASKS_BRANCH: &str = "SELECT 'task' AS src, t.id AS rid, \
        CASE WHEN t.finished_at IS NOT NULL \
             THEN (t.finished_at - COALESCE(t.started_at, t.created_at)) * 1000 END AS duration_ms, \
        CASE t.state WHEN 'done' THEN \
-              CASE WHEN json_valid(t.result_json) \
-                    AND json_extract(t.result_json, '$.outcome') = 'blocked' \
+              CASE WHEN NOT json_valid(t.result_json) THEN 'ok' \
+                   WHEN json_extract(t.result_json, '$.outcome') = 'failed' THEN 'failed' \
+                   WHEN json_extract(t.result_json, '$.outcome') IN ('blocked', 'partial') \
                    THEN 'needs_person' ELSE 'ok' END \
             WHEN 'failed' THEN 'failed' WHEN 'cancelled' THEN 'failed' \
             ELSE 'running' END AS outcome, \
-       CASE t.state WHEN 'failed' THEN COALESCE(t.error, 'failed') \
+       CASE t.state WHEN 'done' THEN \
+              CASE WHEN json_valid(t.result_json) \
+                    AND json_extract(t.result_json, '$.outcome') = 'failed' \
+                   THEN COALESCE(NULLIF(json_extract(t.result_json, '$.summary'), ''), \
+                                 'the worker reported failed') END \
+            WHEN 'failed' THEN COALESCE(t.error, 'failed') \
             WHEN 'cancelled' THEN COALESCE(t.error, 'cancelled') END AS error, \
        NULL AS cost_micros, NULL AS model, ws.host_alias AS host, NULL AS org_id, \
        wi.orchestration_project_id AS mission_id, \
@@ -339,14 +347,20 @@ pub const JEV_BRANCH: &str = "SELECT 'jev' AS src, d.id AS rid, 'jev' AS kind, \
             WHEN d.answer IS NULL OR d.answer IN ('unsure', 'none') \
               OR (d.feature = 'control_route' AND d.answer = 'control') \
               THEN 'nothing_to_do' \
-            WHEN d.feature IN ('turn_outcome', 'routine_run_outcome') THEN 'ok' \
+            WHEN d.feature IN ('turn_outcome', 'routine_run_outcome', 'restore_timing', \
+                               'summary_check', 'pr_triage', 'limit_switch', 'quick_answer') \
+              THEN 'ok' \
             WHEN d.mode = 'assist' AND d.followup IS NULL THEN 'needs_person' \
             ELSE 'ok' END AS outcome, \
        CASE WHEN d.fallback IN ('timeout', 'http_error', 'rate_limited', 'invalid_answer') \
             THEN d.fallback END AS error, \
        d.cost_microusd AS cost_micros, COALESCE(d.model_version, d.provider) AS model, \
        NULL AS host, d.org_id AS org_id, NULL AS mission_id, \
-       CASE WHEN d.subject_kind = 'session' THEN CAST(d.subject_id AS INTEGER) END AS s1, \
+       CASE WHEN d.subject_kind IN ('session', 'session_turn') \
+              THEN CAST(d.subject_id AS INTEGER) \
+            WHEN d.subject_kind = 'routine_run' \
+              THEN (SELECT jr.session_id FROM routine_runs jr \
+                     WHERE jr.id = CAST(d.subject_id AS INTEGER)) END AS s1, \
        NULL AS s2, \
        d.feature || ' (' || d.mode || '): ' || COALESCE(d.answer, d.fallback, 'no answer') \
          AS summary, NULL AS routine_id \
@@ -354,8 +368,23 @@ pub const JEV_BRANCH: &str = "SELECT 'jev' AS src, d.id AS rid, 'jev' AS kind, \
 
 /// The session holding a summary run's conversation (the newest, when a
 /// resumed conversation has more than one).
-const AUX_SESSION: &str = "(SELECT MAX(xs.id) FROM sessions xs \
-     WHERE a.claude_session_id IS NOT NULL AND xs.claude_session_id = a.claude_session_id)";
+///
+/// A conversation the session has since left (`/clear`) is still its own:
+/// `conversations` keeps every id a session held and goes with its row, so
+/// a reused session id inherits nothing (w34-5).
+const AUX_SESSION: &str = "COALESCE((SELECT MAX(xs.id) FROM sessions xs \
+     WHERE a.claude_session_id IS NOT NULL AND xs.claude_session_id = a.claude_session_id), \
+     (SELECT MAX(xc.session_id) FROM conversations xc \
+     WHERE a.claude_session_id IS NOT NULL AND xc.claude_session_id = a.claude_session_id))";
+
+/// The session a Jev run was about: the subject itself, a turn of it
+/// (`session_turn`, id `<session>:<turn>`; CAST stops at the colon) or a
+/// routine run's session (w22-3).
+const JEV_SESSION: &str = "CASE WHEN d.subject_kind IN ('session', 'session_turn') \
+       THEN CAST(d.subject_id AS INTEGER) \
+     WHEN d.subject_kind = 'routine_run' \
+       THEN (SELECT jr.session_id FROM routine_runs jr \
+              WHERE jr.id = CAST(d.subject_id AS INTEGER)) END";
 
 /// `aux_usage` (alias `a`): fleet's own `claude -p` runs (8.2).
 ///
@@ -454,7 +483,7 @@ fn branch_can_match(src: &str, f: &RunsFilter) -> bool {
         "jev" => (&["jev"], &["ok", "failed", "needs_person", "nothing_to_do"]),
         "aux" => (super::AUX_ORIGINS, &["ok"]),
         "agent" => (
-            &["review", "support"],
+            &super::AGENT_KINDS,
             &["ok", "failed", "needs_person", "nothing_to_do", "running"],
         ),
         _ => (
@@ -587,14 +616,28 @@ pub(crate) fn union_sql(f: &RunsFilter) -> (String, Vec<Value>) {
                     format!("{ORCH_TASK} IN (SELECT id FROM tasks WHERE worker_session_id = ?)"),
                     [int(sid)],
                 ),
+                // `<sid>:` ≤ a turn's id < `<sid>;` (the character after
+                // the colon): a range the subject index answers.
                 "jev" => w.push(
-                    "d.subject_kind = 'session' AND d.subject_id = ?",
-                    [Value::Text(sid.to_string())],
+                    "((d.subject_kind = 'session' AND d.subject_id = ?) \
+                      OR (d.subject_kind = 'session_turn' \
+                          AND d.subject_id >= ? AND d.subject_id < ?) \
+                      OR (d.subject_kind = 'routine_run' AND d.subject_id IN \
+                          (SELECT CAST(id AS TEXT) FROM routine_runs WHERE session_id = ?)))",
+                    [
+                        Value::Text(sid.to_string()),
+                        Value::Text(format!("{sid}:")),
+                        Value::Text(format!("{sid};")),
+                        int(sid),
+                    ],
                 ),
                 "aux" => w.push(
-                    "a.claude_session_id IS NOT NULL AND a.claude_session_id = \
-                     (SELECT claude_session_id FROM sessions WHERE id = ?)",
-                    [int(sid)],
+                    "a.claude_session_id IN \
+                     (SELECT claude_session_id FROM sessions \
+                       WHERE id = ? AND claude_session_id IS NOT NULL \
+                      UNION \
+                      SELECT claude_session_id FROM conversations WHERE session_id = ?)",
+                    [int(sid), int(sid)],
                 ),
                 _ => w.push("rr.session_id = ?", [int(sid)]),
             }
@@ -624,13 +667,14 @@ pub(crate) fn union_sql(f: &RunsFilter) -> (String, Vec<Value>) {
                 ),
                 "orchestration" => w.push(format!("e.orchestration_project_id IN {IN_IDS}"), [m]),
                 "jev" if *spend => {}
-                "jev" => w.push(
-                    format!(
-                        "d.subject_kind = 'session' AND CAST(d.subject_id AS INTEGER) IN {IN_IDS}"
-                    ),
-                    [s],
+                "jev" => w.push(format!("{JEV_SESSION} IN {IN_IDS}"), [s]),
+                // Whole-fleet spend sees the runs that belong to no
+                // mission; a mission's own (its planner) stay behind
+                // `sees_mission` (w22-10).
+                "aux" if *spend => w.push(
+                    format!("(a.mission_id IS NULL OR a.mission_id IN {IN_IDS})"),
+                    [m],
                 ),
-                "aux" if *spend => {}
                 "aux" => w.push(
                     format!("(a.mission_id IN {IN_IDS} OR {AUX_SESSION} IN {IN_IDS})"),
                     [m, s],

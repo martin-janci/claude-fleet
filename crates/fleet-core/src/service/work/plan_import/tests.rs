@@ -359,3 +359,33 @@ fn a_lane_name_that_cannot_be_one_refuses_the_table() {
     assert!(e.message.contains("step 1's lane"), "{}", e.message);
     assert!(members(&st, m.id).is_empty(), "nothing written");
 }
+
+/// w23-5: a plan that turns an edge round is imported; the old edge goes
+/// before the new one is drawn, so the cycle check does not refuse it.
+#[test]
+fn an_import_that_turns_an_edge_round_goes_through() {
+    let st = store();
+    let m = mission(&st, "plan");
+    import_rows(
+        &st,
+        m.id,
+        vec![
+            row("1.1", "One", "A", &[]),
+            row("1.2", "Two", "A", &["1.1"]),
+        ],
+    )
+    .unwrap();
+    let out = import_rows(
+        &st,
+        m.id,
+        vec![
+            row("1.1", "One", "A", &["1.2"]),
+            row("1.2", "Two", "A", &[]),
+        ],
+    )
+    .unwrap();
+    assert_eq!((out.deps_added, out.deps_removed), (1, 1));
+    let got = members(&st, m.id);
+    assert_eq!(deps_of(&st, got["1.1"].id), vec![got["1.2"].id]);
+    assert!(deps_of(&st, got["1.2"].id).is_empty());
+}
