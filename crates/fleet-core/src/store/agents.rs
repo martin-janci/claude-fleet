@@ -469,7 +469,7 @@ impl Store {
         if agents.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.immediate_transaction()?;
         let picked: Vec<i64> = {
             let mut stmt = tx.prepare(
                 "SELECT j.id, j.agent, j.subject FROM agent_jobs j \

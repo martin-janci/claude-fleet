@@ -1178,6 +1178,19 @@ fn rows_have_creators(conn: &Connection) -> rusqlite::Result<bool> {
     Ok(n == 2)
 }
 
+/// `already_applied` guard of migration 231: `session_events` is the
+/// AUTOINCREMENT table and `pull_requests` has the opener's person.
+fn event_ids_never_reused(conn: &Connection) -> rusqlite::Result<bool> {
+    let n: i64 = conn.query_row(
+        "SELECT (SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'session_events'
+                    AND sql LIKE '%AUTOINCREMENT%')
+              + (SELECT COUNT(*) FROM pragma_table_info('pull_requests') WHERE name = 'opener_person_id')",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(n == 2)
+}
+
 /// `already_applied` guard of migration 228.
 fn hosts_has_login_fingerprints(conn: &Connection) -> rusqlite::Result<bool> {
     let n: i64 = conn.query_row(
@@ -2651,6 +2664,14 @@ const MIGRATIONS: &[Migration] = &[
         version: 230,
         sql: include_str!("../../migrations/230_row_creators.sql"),
         already_applied: Some(rows_have_creators),
+    },
+    // `session_events.id` never reused (a table rebuild), the PR opener's
+    // person kept past its session, the search index knows a ticket's
+    // fleet key. A rebuild and an ADD COLUMN, so guarded.
+    Migration {
+        version: 231,
+        sql: include_str!("../../migrations/231_event_ids_and_snapshots.sql"),
+        already_applied: Some(event_ids_never_reused),
     },
 ];
 

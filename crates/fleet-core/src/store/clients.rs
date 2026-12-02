@@ -244,7 +244,7 @@ impl Store {
         displaced: i64,
     ) -> Result<ClientTokenRow, crate::ipc_error::IpcError> {
         let name = name.trim();
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.immediate_transaction()?;
         let live: Option<i64> = tx
             .query_row(
                 "SELECT id FROM client_tokens WHERE name = ?1 AND revoked_at IS NULL",

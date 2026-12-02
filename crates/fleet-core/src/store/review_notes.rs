@@ -249,7 +249,7 @@ impl Store {
         author_person_id: Option<i64>,
         now: i64,
     ) -> Result<(bool, Vec<ReviewNoteRow>), IpcError> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.immediate_transaction()?;
         let exists: bool = tx
             .query_row(
                 "SELECT 1 FROM review_notes WHERE session_id = ?1 AND batch = ?2 LIMIT 1",

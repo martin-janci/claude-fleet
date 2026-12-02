@@ -471,7 +471,7 @@ impl Store {
             ));
         }
         let at = now_unix();
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.immediate_transaction()?;
         // `disabled_at` is stamped below, with the realm rows, so the
         // fleet-admin check sees who held the role before this person left.
         // Half of "disabled" is that no device of theirs answers any more —

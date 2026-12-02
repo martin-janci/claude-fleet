@@ -764,7 +764,7 @@ impl Store {
         project_id: i64,
         fp_keys: &FingerprintKeys,
     ) -> Result<(), crate::ipc_error::IpcError> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.immediate_transaction()?;
         // The rows that go, with their facts read first, so every client
         // drops them (`killed_payloads`; `delete_host` does the same) instead
         // of listing them until its next full re-list.
@@ -1326,7 +1326,7 @@ impl Store {
     /// deleted. Emits `worktree:removed` per deleted row and
     /// `session:updated` per re-pointed session.
     pub fn dedupe_worktree_paths(&self) -> Result<usize, rusqlite::Error> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.immediate_transaction()?;
         let groups: Vec<(String, String)> = {
             let mut stmt = tx.prepare(
                 "SELECT host_alias, path FROM worktrees GROUP BY host_alias, path HAVING COUNT(*) > 1",
