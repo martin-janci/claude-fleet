@@ -37,6 +37,7 @@
   import { pendingAgentCount } from './agents';
   import { failingCount } from './routines';
   import { reviewRequestCount } from './review_requests';
+  import { workChanged } from './work';
   import { fleetInboxCount } from './fleets';
   import { waitsOnMeOf } from './access';
   import { landOn } from './workspace';
@@ -125,12 +126,36 @@
       void refresh();
       return;
     }
+    scheduleRefresh();
+  });
+  // 2 s after the last change, and at most 10 s after the first one waited
+  // for: a busy fleet's row events come less than 2 s apart, and the page
+  // used to stand still until the fleet went quiet (review w27-2).
+  let pendingSince: number | null = null;
+  function scheduleRefresh() {
+    const at = Date.now();
+    pendingSince ??= at;
     clearTimeout(refreshTimer);
-    refreshTimer = setTimeout(() => void refresh(), 2_000);
+    refreshTimer = setTimeout(
+      () => {
+        pendingSince = null;
+        void refresh();
+      },
+      Math.max(0, Math.min(2_000, pendingSince + 10_000 - at)),
+    );
+  }
+  // A mission that starts waiting, a ticket moved to done in a tracker:
+  // work changes that move no session row.
+  let firstWork = true;
+  let unsubWork: (() => void) | null = workChanged.subscribe(() => {
+    if (firstWork) firstWork = false;
+    else scheduleRefresh();
   });
   function stopFollowing() {
     unsub?.();
     unsub = null;
+    unsubWork?.();
+    unsubWork = null;
     clearTimeout(refreshTimer);
   }
   onDestroy(() => {
@@ -158,7 +183,7 @@
 
   async function copyStandup() {
     if (!view) return;
-    if (!(await copyText(standupText(view)))) return;
+    if (!(await copyText(standupText(view, { setAside, notMine: extras.notMine })))) return;
     copied = true;
     clearTimeout(copyTimer);
     copyTimer = setTimeout(() => (copied = false), 1_500);
@@ -176,6 +201,9 @@
     // A Read share or a teammate's row waits on its owner (review w03-5).
     notMine: new Set($sessions.filter((s) => !$waitsOnMeOf(s)).map((s) => s.id)),
   });
+  /** One number for the section, the empty line and the rows under them
+   *  (review w27-3): what the tile counts beside sessions and missions. */
+  const extrasTotal = $derived(extras.approvals + extras.failedRoutines + extras.reviewAsks + extras.fleets);
   const kpis = $derived(view ? todayKpis(view, extras) : null);
   const dateLine = $derived(
     todayLine(
@@ -335,10 +363,10 @@
   <MissionNudge />
 
   {#if view}
-    {#if isEmptyView(view) && extras.approvals + extras.failedRoutines === 0}
+    {#if isEmptyView(view) && extrasTotal === 0}
       <p class="empty" data-testid="details-empty">Nothing running today. Pick a session, or start work from {shortcutLabel('switcher', IS_MAC)}.</p>
     {/if}
-    {#if view.waiting.length > 0 || (view.missions?.length ?? 0) > 0 || extras.approvals + extras.failedRoutines > 0}
+    {#if view.waiting.length > 0 || (view.missions?.length ?? 0) > 0 || extrasTotal > 0}
       <section class="block">
         <h3 class="waiting" data-testid="today-waiting">
           Waiting on you <span class="count">{kpis?.needsYou}</span>
@@ -361,7 +389,7 @@
             {/each}
           </ul>
         {/if}
-        {#if extras.approvals + extras.failedRoutines > 0}
+        {#if extrasTotal > 0}
           <!-- Review w11-8: what the Inbox lists beside sessions; each opens it. -->
           <ul class="groups" data-testid="today-inbox-extras">
             {#if extras.approvals > 0}
@@ -384,6 +412,31 @@
                     >{extras.failedRoutines === 1 ? '1 failed routine' : `${extras.failedRoutines} failed routines`}</button
                   >
                   <span class="meta">the newest run failed</span>
+                </div>
+                <span class="tag">Inbox</span>
+              </li>
+            {/if}
+            <!-- Review w27-3: the tile counts these too; each has its row. -->
+            {#if extras.reviewAsks > 0}
+              <li class="group">
+                <span class="sdot tone-waiting" aria-hidden="true"></span>
+                <div class="smain">
+                  <button class="btn btn--quiet session" type="button" data-testid="today-review-asks" onclick={() => landOn('inbox')}
+                    >{extras.reviewAsks === 1 ? '1 review ask' : `${extras.reviewAsks} review asks`}</button
+                  >
+                  <span class="meta">someone asked you to review</span>
+                </div>
+                <span class="tag">Inbox</span>
+              </li>
+            {/if}
+            {#if extras.fleets > 0}
+              <li class="group">
+                <span class="sdot tone-waiting" aria-hidden="true"></span>
+                <div class="smain">
+                  <button class="btn btn--quiet session" type="button" data-testid="today-other-fleets" onclick={() => landOn('inbox')}
+                    >{extras.fleets} in other fleets</button
+                  >
+                  <span class="meta">waiting in the fleets beside this one</span>
                 </div>
                 <span class="tag">Inbox</span>
               </li>

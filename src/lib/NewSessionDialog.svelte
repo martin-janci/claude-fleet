@@ -13,7 +13,7 @@
   import { readPref, writePref } from './prefs';
   import { MODEL_OPTIONS, LAUNCH_EFFORT_OPTIONS, CODEX_MODEL_OPTIONS, CODEX_EFFORT_OPTIONS } from './conversation';
   import { slugifyBranch, finalizeBranchSlug } from './branch-slug';
-  import { generateName, nameWords, tmuxNameSuffix } from './names';
+  import { generateName, nameWords, tmuxNameSuffix, TMUX_NAME_MAX, tmuxNameTooLong, tmuxNameTooLongText } from './names';
   import Modal from './Modal.svelte';
   import PickerList from './PickerList.svelte';
   import HostChips from './HostChips.svelte';
@@ -1502,6 +1502,8 @@
 
   /** Why the start cannot go yet, or null: the Create button's `disabled`
    *  and title, and the keyboard's guard (review w12-2). */
+  /** The typed tmux name is over the hub's 240 bytes: its sentence. */
+  const nameTooLong = $derived(tmuxNameTooLong(name.trim()) ? tmuxNameTooLongText(name.trim()) : null);
   const cannotSubmit = $derived.by((): string | null => {
     if (fleetChoice) return fleetHost ? null : `Pick a host on ${fleetChoice.fleet.label}`;
     if (asBackground) {
@@ -1516,6 +1518,8 @@
       if (crossOrg && !forceCrossOrg) return 'Tick "Start across organisations" to start this ticket here';
       return null;
     }
+    // The hub's limit on a tmux name, said before the call (review w16-5).
+    if (nameTooLong) return nameTooLong;
     return newSessionBlocked;
   });
 
@@ -2218,7 +2222,10 @@
       value={name}
       oninput={(e) => onNameInput((e.target as HTMLInputElement).value)}
       placeholder="empty = let fleet pick one"
+      maxlength={TMUX_NAME_MAX}
+      aria-invalid={nameTooLong !== null}
     />
+    {#if nameTooLong}<p class="err" role="alert" data-testid="new-session-name-error">{nameTooLong}</p>{/if}
     {#if !fleetChoice}
     <p class="preview" data-testid="path-preview" title={pathPreview}>
       <span class="k">cwd</span> <code>{pathPreview}</code>

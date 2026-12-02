@@ -5,6 +5,7 @@
 // backend returned in a store.
 import { derived, writable } from 'svelte/store';
 import { invokeCmd, type Result } from './result';
+import { refreshTrackersHealth } from './tracker_health';
 
 export const SETTING_KEYS = {
   reconcileIntervalSecs: 'reconcile.interval_secs',
@@ -453,6 +454,20 @@ function took(map: FleetSettings): void {
 export async function loadFleetSettings(): Promise<Result<FleetSettings>> {
   const r = await invokeCmd<FleetSettings>('get_fleet_settings');
   if (r.ok && r.value) took(r.value);
+  else if (!r.ok) {
+    // (Imported both ways with tracker_health; each uses the other only
+    // inside a function.) The hub refuses this device its settings (a colleague's or an
+    // org-bound device, or a role taken away while the window runs): an
+    // earlier answer is no longer this device's to go by. Back to "not
+    // known", where the Writing help toggles follow the hub's own list,
+    // re-read here for every caller (review w04-4): an org-bound device
+    // gets no `settings:changed` frame to prompt it.
+    if (r.error.code === 'E_FORBIDDEN') {
+      fleetSettings.set({ ...SETTING_DEFAULTS });
+      hubSettingKeys.set(null);
+      void refreshTrackersHealth();
+    }
+  }
   return r;
 }
 

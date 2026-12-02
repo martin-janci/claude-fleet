@@ -173,6 +173,30 @@ export function checksComplete(known: readonly SetupCheck[]): boolean {
 }
 
 /**
+ * Why the backend would refuse `alias` as a host's name (`validate.rs`,
+ * `host_alias_syntax`), in its words; null when it would not, and for an
+ * empty field, which says nothing yet. Asked on the first step (review
+ * w25-5): the refusal used to come at the last one, four Backs from the field.
+ */
+export function hostAliasProblem(alias: string): string | null {
+  const a = alias.trim();
+  if (a === "") return null;
+  if (a.length > 255) return "host alias is too long";
+  if (a.startsWith("-")) return "host alias must not start with '-'";
+  if (!/^[A-Za-z0-9._-]+$/.test(a))
+    return "host alias may contain only letters, digits, '.', '_' and '-'";
+  return null;
+}
+
+/** The same for the SSH alias, which also may not be `local`
+ *  (`service/host_setup.rs`, `validate`). */
+export function sshAliasProblem(sshAlias: string): string | null {
+  if (sshAlias.trim() === "local")
+    return "this machine is already in fleet as `local`; the wizard adds SSH hosts";
+  return hostAliasProblem(sshAlias);
+}
+
+/**
  * Whether Next is open on `step`. The Connection step needs an alias; the
  * Check step needs every answer and an SSH that answered (a host fleet
  * cannot reach cannot be added). Missing tmux or Claude Code is a warning
@@ -185,7 +209,10 @@ export function canAdvance(
   checks: readonly SetupCheck[],
   running: boolean,
 ): boolean {
-  if (step === 1) return sshAlias.trim() !== "" && alias.trim() !== "";
+  if (step === 1) {
+    if (sshAlias.trim() === "" || alias.trim() === "") return false;
+    return sshAliasProblem(sshAlias) === null && hostAliasProblem(alias) === null;
+  }
   if (step === 2) {
     if (running || !checksComplete(checks)) return false;
     return checks.find((c) => c.key === "ssh")?.state === "ok";

@@ -360,6 +360,8 @@
    *  archived shown. */
   function triagePredicate(work: SessionPredicate): SessionPredicate {
     const opts = attentionOpts;
+    // The Needs you chip lists what its pill counts: not a teammate's or a
+    // Read share's wait, which is its owner's (review w02-5).
     // Last active: by each session's own activity, in every section (it
     // used to weigh only a project's newest session, and only in the tree).
     const r = recency;
@@ -368,7 +370,7 @@
     const ag = $agentFilter;
     const agent: SessionPredicate = ag === 'any' ? null : (s) => sessionAgent(s) === ag;
     return bothPredicates(
-      bothPredicates(bothPredicates(needsYouOnly ? (s) => needsYou(s, opts) : null, recent), agent),
+      bothPredicates(bothPredicates(needsYouOnly ? (s) => needsYou(s, opts) && $waitsOnMeOf(s) : null, recent), agent),
       work,
     );
   }
@@ -2505,9 +2507,11 @@
     targets={bulkKillMode === 'cleanup' ? bulkCleanUpTargets : bulkKillTargets}
     mode={bulkKillMode}
     onkill={confirmBulkKill}
-    oncleaned={(removed) => {
+    oncleaned={(removed, _asked, failed) => {
       bulkKillOpen = false;
-      clearSelected();
+      // What failed stays selected, to retry or Kill instead (review w31-6).
+      if (failed.length > 0) selectedIds = new Set(failed.map((r) => r.id));
+      else clearSelected();
       cleanedUp(removed);
     }}
     oncancel={() => (bulkKillOpen = false)}
@@ -2592,7 +2596,14 @@
     oncancel={cancelPurge}
     confirmTestId="confirm-purge"
   >
-    This will permanently delete all Claude Code state for <code>{pendingPurge.repo}</code>. This is irreversible.
+    {@const purgeRows = $sessions.filter((r) => r.project_id === pendingPurge?.id).length}
+    <span data-testid="purge-what"
+      >This removes <code>{pendingPurge.repo}</code> from the fleet{purgeRows > 0
+        ? ` with its ${purgeRows} session ${purgeRows === 1 ? 'row' : 'rows'} and their history`
+        : ''}, and permanently deletes Claude Code's state for it (transcripts, memory) on
+      {purgeHostsForProject(pendingPurge.id, $sessions).join(', ')}. The repository's files and branches stay. This
+      cannot be undone.</span
+    >
     {#if purgeKeys.length > 0}
       <p class="purge-work" data-testid="purge-work-keys">
         Past work loses its conversations: {purgeKeys.join(', ')}. It can only be restarted

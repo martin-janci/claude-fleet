@@ -1840,6 +1840,7 @@
       onclear={clearTerminal}
       onpopout={() => void popOutTerminal()}
       host={tsel.host_alias}
+      sessionId={tsel.id}
       opensOn={$terminalOpensOn}
       onopenson={(at) => terminalOpensOn.set(at)}
       {activity}

@@ -68,9 +68,14 @@ export function mutedKeys(j: ControlJournal | null | undefined): Set<string> {
   return out;
 }
 
+let mutesGen = 0;
+
 /** Re-read the mutes; a failed read keeps what is shown. */
 export async function refreshMutes(): Promise<void> {
+  // Only the newest read lands (review w27-10).
+  const mine = ++mutesGen;
   const r = await controlJournal<ControlJournal | null>({ action: 'read' });
+  if (mine !== mutesGen) return;
   if (r.ok) {
     mutedThreads.set(mutedKeys(r.value));
     threadFollows.set(followMarks(r.value));

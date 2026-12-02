@@ -583,6 +583,10 @@
       // What the person had seen before this visit (redesign 5.9): read
       // once, before this visit's own stamp moves `last_viewed_at`.
       seenAt = session.last_viewed_at ?? null;
+      // A confirm opened for the session before this one would act on this
+      // one: its handler reads `session` at click time (review w31-1).
+      relaunchPick = null;
+      forkOpen = false;
       dividerAnchor = null;
       dividerSet = false;
       projectCmds = [];
@@ -845,6 +849,11 @@
       // not a form that closed, and its predecessor's line does not follow.
       lastFormSessionId = sKey;
       closedForm = null;
+      // A dismissed card hides for this visit only (review w29-7): the
+      // dismiss may have been of a read that failed once (a link blip),
+      // and the next visit reads it again (FormCard retries) rather than
+      // never drawing a form the row still lists.
+      hiddenForm = null;
       lastFormId = id;
       return;
     }

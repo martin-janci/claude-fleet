@@ -23,6 +23,9 @@
     agentDetail,
     agentsLead,
     canAdvance,
+    checksComplete,
+    hostAliasProblem,
+    sshAliasProblem,
     checkLoader,
     checkRows,
     discoveryLoader,
@@ -77,6 +80,9 @@
   const agents = $derived(agentLines(checks));
   const live = $derived(checkLoader(running, sshAlias));
   const discovery = discoveryLoader();
+  // Why the backend would refuse a name, under its field (review w25-5).
+  const sshAliasWhy = $derived(sshAliasProblem(sshAlias));
+  const aliasWhy = $derived(alias.trim() === sshAlias.trim() && sshAliasWhy ? null : hostAliasProblem(alias));
   const nextOpen = $derived(canAdvance(step, sshAlias, alias, checks, running !== null));
 
   onMount(async () => {
@@ -95,15 +101,28 @@
       running = null;
       checks = [];
       answers = { ...answers, account: undefined };
+      // The draft this run saved under the alias before this one is for a
+      // host that is no longer being added: without this it came back as
+      // "Continue where you left off" for good (review w25-6).
+      if (savedAs !== null && savedAs !== a.trim()) {
+        void discardHostSetup(savedAs);
+        savedAs = null;
+      }
     }
     sshAlias = a;
     if (!aliasEdited) alias = a;
   }
 
+  /** The SSH alias this run last saved a draft under. */
+  let savedAs: string | null = null;
   async function save() {
-    if (!sshAlias.trim()) return;
-    const r = await saveHostSetup({ ssh_alias: sshAlias.trim(), alias: alias.trim(), step, answers });
+    const as = sshAlias.trim();
+    if (!as) return;
+    const r = await saveHostSetup({ ssh_alias: as, alias: alias.trim(), step, answers });
     if (!r.ok) error = errorText(r.error);
+    else if (sshAlias.trim() === as) savedAs = as;
+    // Saved for an alias the field has left meanwhile: not kept either.
+    else void discardHostSetup(as);
   }
 
   function resume(d: HostSetup) {
@@ -113,7 +132,7 @@
     answers = d.answers ?? {};
     checks = d.checks;
     step = Math.min(Math.max(d.step, 1), LAST_STEP);
-    if (step === 2 && !checks.length) void runChecks();
+    if (step === 2 && checksWanted()) void runChecks();
     if (step === 4 && answers.account === undefined) void readAccount();
   }
 
@@ -126,11 +145,19 @@
     drafts = drafts.filter((x) => x.ssh_alias !== d.ssh_alias);
   }
 
-  /** One pass: every check in order, each row landing as it answers. */
+  /** Entering the Check step: a pass is run unless every check already has
+   *  its answer. A part of them (Back pressed mid-pass, the wizard closed
+   *  mid-pass and resumed) is not an answer: the rest read "next" for good
+   *  and Next stayed off (review w25-4). */
+  function checksWanted(): boolean {
+    return running === null && !checksComplete(checks);
+  }
+
+  /** One pass: every check in order, each row landing as it answers. What
+   *  `save()` said just before stays up (review w25-5); Check again clears. */
   async function runChecks() {
     const mine = ++pass;
     checks = [];
-    error = null;
     for (const key of CHECK_KEYS) {
       if (mine !== pass) return;
       running = key;
@@ -165,7 +192,7 @@
     if (step === LAST_STEP) return finish();
     step += 1;
     await save();
-    if (step === 2 && !checks.length) void runChecks();
+    if (step === 2 && checksWanted()) void runChecks();
     if (step === 4 && answers.account === undefined) void readAccount();
   }
 
@@ -282,6 +309,7 @@
             autocomplete="off"
             spellcheck="false"
           />
+          {#if sshAliasWhy}<span class="err" data-testid="wizard-ssh-alias-why">{sshAliasWhy}</span>{/if}
         </label>
         <label class="field">
           Name in fleet
@@ -295,6 +323,7 @@
             autocomplete="off"
             spellcheck="false"
           />
+          {#if aliasWhy}<span class="err" data-testid="wizard-alias-why">{aliasWhy}</span>{/if}
         </label>
       {:else if step === 2}
         <p class="sub">Fleet connects over SSH and checks what sessions need. Nothing is installed without asking.</p>
@@ -331,7 +360,7 @@
             <span class="live-step" data-testid="wizard-live-step" aria-live="polite">{live.text}</span>
           </div>
         {/if}
-        <button type="button" class="quiet" data-testid="wizard-recheck" disabled={running !== null} onclick={runChecks}
+        <button type="button" class="quiet" data-testid="wizard-recheck" disabled={running !== null} onclick={() => ((error = null), void runChecks())}
           >Check again</button
         >
       {:else if step === 3}

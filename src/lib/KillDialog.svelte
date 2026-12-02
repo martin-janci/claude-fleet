@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, type Snippet } from 'svelte';
+  import { untrack, type Snippet } from 'svelte';
   import Modal from './Modal.svelte';
   import { pushError } from './toasts';
   import type { SessionRow } from './sessions';
@@ -28,7 +28,7 @@
     onkill: () => void;
     /** Clean up was pressed: `removed` are gone already, `asked` finish
      *  through their agent (Clean up…) and stay listed until then. */
-    oncleaned: (removed: SessionRow[], asked: SessionRow[]) => void;
+    oncleaned: (removed: SessionRow[], asked: SessionRow[], failed: SessionRow[]) => void;
     oncancel: () => void;
     confirmTestId?: string;
   } = $props();
@@ -36,16 +36,23 @@
   let checks = $state<Record<number, WorkCheck>>({});
   let busy = $state(false);
 
-  onMount(() => {
-    for (const t of targets) {
-      const refused = $sessionBlocked(t, 'inspect_safe_kill');
-      if (refused !== null) {
-        checks[t.id] = { state: 'unknown', why: refused };
-        continue;
+  // Each target is checked once, when it is first listed: also one that
+  // joins a dialog already open (review w31-1), which used to read
+  // "Checking…" for ever with Clean up off.
+  $effect(() => {
+    const list = targets;
+    untrack(() => {
+      for (const t of list) {
+        if (checks[t.id]) continue;
+        const refused = $sessionBlocked(t, 'inspect_safe_kill');
+        if (refused !== null) {
+          checks[t.id] = { state: 'unknown', why: refused };
+          continue;
+        }
+        checks[t.id] = { state: 'checking' };
+        void checkWork(t).then((c) => (checks[t.id] = c));
       }
-      checks[t.id] = { state: 'checking' };
-      void checkWork(t).then((c) => (checks[t.id] = c));
-    }
+    });
   });
 
   const checking = $derived(targets.some((t) => (checks[t.id]?.state ?? 'checking') === 'checking'));
@@ -67,16 +74,23 @@
     busy = true;
     const removed: SessionRow[] = [];
     const asked: SessionRow[] = [];
+    const failed: SessionRow[] = [];
     await Promise.all(
       cleanable.map(async (t) => {
         if ($sessionBlocked(t, 'safe_kill_session') !== null) return;
         const r = await cleanUp(t, checks[t.id] ?? { state: 'unknown', why: '' });
         if (r.ok) (r.value === 'removed' ? removed : asked).push(t);
-        else pushError(r.error, `Clean up ${nameOf(t)} failed`);
+        else {
+          failed.push(t);
+          pushError(r.error, `Clean up ${nameOf(t)} failed`);
+        }
       }),
     );
     busy = false;
-    oncleaned(removed, asked);
+    // Nothing was cleaned up: the dialog stays, with the selection, to try
+    // again or Kill instead (review w31-6).
+    if (removed.length + asked.length === 0) return;
+    oncleaned(removed, asked, failed);
   }
 </script>
 

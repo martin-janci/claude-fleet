@@ -1195,6 +1195,20 @@ impl Store {
     }
 
     /// Pause every local workspace link synced from `alias` that still
+    /// runs, and announce each. For a paired desktop, whose hosts live on
+    /// its hub: when the hub removes `alias`, this desktop's own links would
+    /// keep syncing to it over SSH, and the alias may come to name another
+    /// machine (review w02-7). Returns the ids paused.
+    pub fn pause_local_workspaces_of(&self, alias: &str) -> Result<Vec<i64>, rusqlite::Error> {
+        let ids = Self::pause_local_workspaces_in(&self.conn, alias)?;
+        for id in &ids {
+            self.bus
+                .emit(&crate::events::RowChange::LocalWorkspaceChanged(*id));
+        }
+        Ok(ids)
+    }
+
+    /// Pause every local workspace link synced from `alias` that still
     /// runs; returns their ids, for the caller to announce after its commit.
     fn pause_local_workspaces_in(
         tx: &rusqlite::Connection,

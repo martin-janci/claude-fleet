@@ -202,6 +202,10 @@ describe('AccountsPage', () => {
       expect(inv).toHaveBeenCalledWith('add_account', { args: { action: 'remove', host_alias: 'mefistos', profile: 'ci' } }),
     );
     await waitFor(() => expect(get(accounts).some((a) => a.uuid === token.uuid)).toBe(false));
+    // Review w25-9: the account that was on show left the list; the page
+    // shows the first one, not "That account is not in this fleet's list."
+    await waitFor(() => expect(screen.getByTestId('account-detail')).toBeTruthy());
+    expect(screen.queryByTestId('account-missing')).toBeNull();
   });
 
   it("the host's own login has no Remove", async () => {
@@ -243,6 +247,35 @@ describe('AccountsPage', () => {
     accounts.set([]);
     render(AccountsPage, props);
     expect(screen.getByTestId('accounts-empty')).toBeTruthy();
+  });
+});
+
+// Review w25-2: an account held by a model's own weekly window showed two
+// healthy meters beside its paused sessions.
+describe('AccountsPage: a model\'s weekly window', () => {
+  it('shows the Opus week that is used up, on the card and in the detail', async () => {
+    const far = NOW + 3 * HOUR;
+    accountUsage.set({
+      ...fleetUsage(),
+      [ADMIN.uuid]: snapshot(ADMIN.uuid, {
+        source_host: 'mefistos',
+        usage: {
+          five_hour: { utilization: 10, resets_at: far },
+          seven_day: { utilization: 60, resets_at: far + 86400 },
+          seven_day_opus: { utilization: 100, resets_at: far + 86400 },
+          seven_day_sonnet: { utilization: 20, resets_at: far + 86400 },
+        },
+      }),
+    });
+    accountsPageRequest.set(ADMIN.uuid);
+    render(AccountsPage, props);
+    const rows = await screen.findAllByTestId('account-model-window');
+    expect(rows).toHaveLength(1);
+    expect(rows[0].textContent).toContain('Opus week');
+    expect(rows[0].textContent).toContain('0% left');
+    const onCard = screen.getAllByTestId('account-card-model-limit');
+    expect(onCard).toHaveLength(1);
+    expect(onCard[0].textContent).toContain('Opus week');
   });
 });
 
@@ -491,6 +524,22 @@ describe('AccountsPage automatic switching', () => {
     await waitFor(() =>
       expect(inv).toHaveBeenCalledWith('auto_switch_account', { args: { continue_after: true } }),
     );
+  });
+
+  // Review w25-1: a one-way `checked` whose value did not change is not
+  // written again, so a failed save left the box as clicked.
+  it('puts the box back when the change was not saved', async () => {
+    answering({ enabled: true, fleet_enabled: true });
+    render(AccountsPage, props);
+    const box = (await screen.findByTestId('accounts-auto-switch-toggle')) as HTMLInputElement;
+    await waitFor(() => expect(box.checked).toBe(true));
+    inv.mockImplementation(async (cmd: string) => {
+      if (cmd === 'auto_switch_account') throw { code: 'E_HUB_UNREACHABLE', message: 'link down' };
+      return null;
+    });
+    await fireEvent.click(box);
+    await waitFor(() => expect(inv).toHaveBeenCalledWith('auto_switch_account', { args: { enabled: false } }));
+    await waitFor(() => expect(box.checked).toBe(true));
   });
 
   it('says when the fleet has it off', async () => {

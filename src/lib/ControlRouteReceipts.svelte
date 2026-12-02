@@ -16,7 +16,7 @@
   import ProposedBy from './ProposedBy.svelte';
   import { outbox, type OutboxMessage } from './outbox';
   import { openInControl, openMissionInControl } from './control_room';
-  import { CONTROL, choose, dismissReceipt, handOn, optionOf, quoteOf, receipts, routeSent, shownOption, targetOf, type Receipt } from './control_route';
+  import { CONTROL, choose, dismissReceipt, handOn, handingOn, optionOf, quoteOf, receipts, routeSent, shownOption, targetOf, type Receipt } from './control_route';
 
   let { sessionId }: { sessionId: number } = $props();
 
@@ -109,7 +109,7 @@
             >
           {/if}
           {#if t}
-            <button type="button" class="hand" data-testid="control-route-send" onclick={() => void send(r)}
+            <button type="button" class="hand" data-testid="control-route-send" disabled={$handingOn.has(r.key)} onclick={() => void send(r)}
               >↳ Send to {t.name}</button
             >
           {/if}

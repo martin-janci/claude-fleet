@@ -79,6 +79,56 @@ pub trait RemoteEventSink: Send + Sync {
     fn emit_remote(&self, name: &'static str, payload: Value);
 }
 
+/// The primary hub's sink on a paired desktop: forwards everything, and when
+/// the hub says a host is gone (`host:removed`, live or as a resync's "gone"
+/// alias) first pauses this desktop's own local workspace links to it.
+///
+/// Those links live in the desktop's store and sync over the desktop's own
+/// SSH, so the hub's removal never reached them: they kept syncing to an
+/// alias that may come to name another machine (review w02-7). Only for the
+/// primary hub: an extra fleet's aliases are another namespace.
+pub struct PausingSink {
+    inner: Arc<dyn RemoteEventSink>,
+    store: Arc<Mutex<fleet_core::store::Store>>,
+}
+
+impl PausingSink {
+    pub fn new(
+        inner: Arc<dyn RemoteEventSink>,
+        store: Arc<Mutex<fleet_core::store::Store>>,
+    ) -> Self {
+        Self { inner, store }
+    }
+}
+
+impl RemoteEventSink for PausingSink {
+    fn emit_remote(&self, name: &'static str, payload: Value) {
+        if name == "host:removed" {
+            if let Some(alias) = payload.get("alias").and_then(Value::as_str) {
+                // One UPDATE under the guard, released before the forward.
+                let paused = match self.store.lock() {
+                    Ok(store) => store.pause_local_workspaces_of(alias),
+                    Err(_) => Ok(Vec::new()),
+                };
+                match paused {
+                    Ok(ids) if !ids.is_empty() => tracing::info!(
+                        alias,
+                        links = ids.len(),
+                        "[hub-events] host removed on the hub; its local workspace links are paused"
+                    ),
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!(
+                        alias,
+                        error = %e,
+                        "[hub-events] could not pause the local workspace links of a removed host"
+                    ),
+                }
+            }
+        }
+        self.inner.emit_remote(name, payload);
+    }
+}
+
 /// What the bridge emits after every re-list that reached the hub. Not a
 /// row event: the window re-fetches the stores whose list tools answer a
 /// different shape than their events (projects with their worktrees,

@@ -227,8 +227,11 @@ export function blockedCopy(
 export async function refreshOperator(): Promise<void> {
   operatorError.set(null);
   const r = await invokeCmd<OperatorStatus>('operator_status');
-  if (!r.ok) {
-    operatorState.set('absent');
+  if (!r.ok || !r.value) {
+    // A read that failed (the hub link dropped) says nothing about the
+    // agent: what was known stands (review w27-1). Only a first read has
+    // nothing to keep, and falls to `absent` with its Wake button.
+    if (get(operatorState) === 'unknown') operatorState.set('absent');
     return;
   }
   operatorSession.set(r.value.session);
@@ -240,6 +243,28 @@ export async function refreshOperator(): Promise<void> {
 
 /** The in-flight `ensureAgent`, or null. */
 let opening: Promise<void> | null = null;
+
+/**
+ * Read status again because something says it may have moved (review w27-1):
+ * the agent's row changed or left, the hub resynced, or a blocked panel has
+ * been up for a while. Stands aside while the agent is being woken, whose
+ * own answer is the newer one.
+ */
+export async function rereadOperator(): Promise<void> {
+  if (opening || get(operatorState) === 'waking') return;
+  const error = get(operatorError);
+  await refreshOperator();
+  // Not a press of the button: what it last said stays under it.
+  if (error !== null && get(operatorState) !== 'ready') operatorError.set(error);
+}
+
+/** PURE: what of the agent's live row a status read depends on; `gone` when
+ *  no row is at the anchor. A change is a reason to read status again. */
+export function operatorRowKey(anchor: SessionRow | null, rows: readonly SessionRow[]): string {
+  if (!anchor) return 'none';
+  const r = rows.find((x) => x.host_alias === anchor.host_alias && x.tmux_name === anchor.tmux_name);
+  return r ? `${r.id}:${r.status}:${r.lost_at ?? ''}` : 'gone';
+}
 
 /**
  * Make sure there is an agent: what Control (redesign step 9.1) runs when it

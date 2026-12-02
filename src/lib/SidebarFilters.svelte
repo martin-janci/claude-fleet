@@ -28,7 +28,6 @@
   import { hintAnchor } from './hints';
   import { accountByUuid, accounts, accountLabel as accountName } from './accounts';
   import { attentionIdleMinutes } from './notify';
-  import Attention from './Attention.svelte';
   import ScopeAttention from './ScopeAttention.svelte';
   import { scopes, scopeSelectorShown, scopeFilter, effectiveScope, UNASSIGNED } from './orgs';
   import { workViewChordLabel } from './app_views';
@@ -633,7 +632,6 @@
     <ActiveFilters facets={stripFacets} onclear={clearFacet} onclearall={clearAll} emptyFocus={() => filtersBtn} />
   {/if}
 
-  <Attention />
   <ScopeAttention />
   <TrackerAttention />
   <!-- Redesign 1.2: one quiet attention line, "3 links to review · 4 to

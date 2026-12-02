@@ -425,6 +425,11 @@
   function endRight() {
     rawRight = null;
   }
+  // As Control's panel (review w27-7): a drag that hides the panel never
+  // sees its pointerup, and the width it left would snap the next drag.
+  $effect(() => {
+    if (!$missionPanelOpen) rawRight = null;
+  });
   const grid = $derived(`minmax(0, 1fr) 4px ${$missionRightPx}px`);
   /** A mission is on show (not the starter, not the New mission form). */
   const showing = $derived(!!mission && !!detail && !$roomCreating && !$roomComparing);

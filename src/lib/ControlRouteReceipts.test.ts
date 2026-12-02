@@ -239,6 +239,29 @@ describe('Control routing receipts', () => {
     expect(screen.getByTestId('control-route-handed').textContent).toBe('↳ Sent to mission Hub federation v2 ↗');
   });
 
+  // Review w27-8: the mission path awaits before it marks the receipt.
+  it('a second press while a mission hand-on is on its way sends nothing more', async () => {
+    let answer: (v: unknown) => void = () => {};
+    getMission.mockReset();
+    decideCard.mockReset();
+    getMission.mockImplementation(() => new Promise((res) => (answer = res)));
+    decideCard.mockResolvedValue({ ok: true, value: null });
+    render(ControlRouteReceipts, { sessionId: 1 });
+    await send(msg('a', 'Use the staging hub for the handshake'));
+    const btn = screen.getByTestId('control-route-send') as HTMLButtonElement;
+    await fireEvent.click(btn);
+    await tick();
+    expect(btn.disabled).toBe(true);
+    await fireEvent.click(btn);
+    await tick();
+    expect(getMission).toHaveBeenCalledTimes(1);
+    answer({ ok: true, value: { plan: { cards: [{ id: 71, kind: 'ask', state: 'open', created_at: 3 }] } } });
+    await tick();
+    await tick();
+    await tick();
+    expect(decideCard).toHaveBeenCalledTimes(1);
+  });
+
   it('a mission with no open question takes nothing and says so', async () => {
     getMission.mockResolvedValue({ ok: true, value: { plan: { cards: [] } } });
     render(ControlRouteReceipts, { sessionId: 1 });

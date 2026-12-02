@@ -213,7 +213,7 @@
         {#if !editing}
           <button class="sync-btn" onclick={() => { editing = true; onsection?.('source'); }} data-testid="asset-edit">Edit</button>
         {/if}
-        <button class="sync-btn danger" onclick={() => (showDeleteConfirm = true)} data-testid="asset-delete">Delete…</button>
+        <button class="sync-btn danger" onclick={() => ((deleteError = null), (showDeleteConfirm = true))} data-testid="asset-delete">Delete…</button>
       </div>
     </div>
     {#if showLint}

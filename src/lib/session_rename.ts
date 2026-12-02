@@ -1,3 +1,4 @@
+import { tmuxNameTooLong, tmuxNameTooLongText } from './names';
 import { get } from 'svelte/store';
 import { renameSession, setFriendlyName, type SessionRow } from './sessions';
 import { pushError } from './toasts';
@@ -91,6 +92,13 @@ export async function applySessionRename(
     return { kind: 'ok', row: null };
   }
   if (!next || next === target.tmux_name) return { kind: 'noop' };
+  // The hub's limit, before the call (review w16-5): the name field's
+  // `maxlength` counts characters, the hub bytes.
+  if (tmuxNameTooLong(next)) {
+    const error: IpcError = { code: 'E_INVALID', message: tmuxNameTooLongText(next) };
+    pushError(error, 'Rename failed');
+    return { kind: 'error', error };
+  }
   const hubWhy = hubActionBlocked('rename_session', get(hubStatus), get(hubConnection));
   const blocked = hubWhy ?? accessBlocked(target, 'rename_session');
   if (blocked) {

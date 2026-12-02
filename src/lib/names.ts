@@ -15,6 +15,21 @@
 // "the second blue sirius" rather than as noise.
 import words from './names.json';
 
+/** The hub's limit on a tmux session name, in BYTES (`validate.rs`,
+ *  `TMUX_NAME_MAX`). An input's `maxlength` counts UTF-16 units, so it is
+ *  only the first fence: `tmuxNameTooLong` is the same test the hub runs. */
+export const TMUX_NAME_MAX = 240;
+
+/** Whether `name` is longer than the hub takes (review w16-5). */
+export function tmuxNameTooLong(name: string): boolean {
+  return new TextEncoder().encode(name).length > TMUX_NAME_MAX;
+}
+
+/** The hub's sentence for a name that is too long. */
+export function tmuxNameTooLongText(name: string): string {
+  return `session name is ${new TextEncoder().encode(name).length} bytes; the limit is ${TMUX_NAME_MAX}`;
+}
+
 export const ADJECTIVES: readonly string[] = words.adjectives;
 export const NOUNS: readonly string[] = words.nouns;
 export const SEPARATOR = '-';

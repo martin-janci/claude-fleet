@@ -108,6 +108,8 @@ export async function answerConfirm(nonce: string, approved: boolean): Promise<b
 }
 
 let started = false;
+/** The newest `resync` asked for. */
+let resyncGen = 0;
 
 /** How often a non-empty queue is re-read so expired requests leave it. */
 export const EXPIRY_RESYNC_MS = 30_000;
@@ -118,7 +120,11 @@ export const EXPIRY_RESYNC_MS = 30_000;
  * on another device (the phone) must leave this one too.
  */
 async function resync(): Promise<void> {
+  // Only the newest read lands (review w27-10): an older answer, computed
+  // before a request existed, would take that request's card off again.
+  const mine = ++resyncGen;
   const r = await mcpPendingConfirms();
+  if (mine !== resyncGen) return;
   if (!r.ok || !Array.isArray(r.value)) return;
   const queue = r.value.map(normalise).filter((p) => !dismissed.has(p.nonce));
   confirmQueue.set(queue);

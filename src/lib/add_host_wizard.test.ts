@@ -7,6 +7,8 @@ import {
   agentsLead,
   attentionChecks,
   canAdvance,
+  hostAliasProblem,
+  sshAliasProblem,
   checkLoader,
   checkRows,
   discoveryLoader,
@@ -38,6 +40,14 @@ describe('add-host wizard', () => {
   it('opens Next on the Check step only when SSH answered and every check is in', () => {
     expect(canAdvance(1, 'mercury', 'mercury', [], false)).toBe(true);
     expect(canAdvance(1, '', 'mercury', [], false)).toBe(false);
+    // Review w25-5: what the backend refuses is refused on the first step.
+    expect(canAdvance(1, 'mercury', 'Mac mini', [], false)).toBe(false);
+    expect(hostAliasProblem('Mac mini')).toBe("host alias may contain only letters, digits, '.', '_' and '-'");
+    expect(hostAliasProblem('-mac')).not.toBeNull();
+    expect(hostAliasProblem('mac-mini.lan_2')).toBeNull();
+    expect(hostAliasProblem('')).toBeNull();
+    expect(canAdvance(1, 'local', 'box', [], false)).toBe(false);
+    expect(sshAliasProblem('local')).toContain('already in fleet');
     expect(canAdvance(2, 'm', 'm', all(), false)).toBe(true);
     expect(canAdvance(2, 'm', 'm', all(), true)).toBe(false);
     expect(canAdvance(2, 'm', 'm', all().slice(1), false)).toBe(false);
