@@ -75,6 +75,11 @@ while read -r repo count token; do
     sudo -u runner -H "$dir/config.sh" --unattended \
       --url "https://github.com/martin-janci/${repo}" --token "$token" \
       --name "$name" --labels apollo --work _work --replace
+    # Each runner its own rustup home: four jobs installing the pinned
+    # toolchain into one ~/.rustup at once collide ("could not rename
+    # component file ... Directory not empty"). CARGO_HOME (the registry,
+    # installed tools) stays shared; cargo locks it across processes.
+    echo "RUSTUP_HOME=/home/runner/.rustup-${name}" >>"$dir/.env"
     (cd "$dir" && ./svc.sh install runner && ./svc.sh start)
   done
 done <"$TOKENS_FILE"
