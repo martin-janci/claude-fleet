@@ -748,6 +748,10 @@ export interface RepairReport {
   /** Set when this worktree's registered directory was found missing: which
    *  conditions of the automatic stale-entry removal held. */
   vanished_guard?: VanishedGuard | null;
+  /** Set when the repository was found moved on the host: the root the
+   *  settings name, where there is no checkout any more. `project_root` and
+   *  `cwd` are then the live pane's own checkout. */
+  moved_from?: string | null;
 }
 
 /** Mirrors `service::repair::VanishedGuard`: an automatic repair may drop the

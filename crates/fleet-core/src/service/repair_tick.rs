@@ -735,6 +735,7 @@ mod tests {
             worktree_row_updated: false,
             sibling_session_ids: Vec::new(),
             vanished_guard: None,
+            moved_from: None,
         }
     }
 
@@ -1297,6 +1298,7 @@ mod tests {
             other_sessions_mapped: Some(false),
             allow_auto_unregister: true,
             recorded_parent_fp: Some((42, 7)),
+            checkout_moved: false,
         };
         let click = AutoContext {
             allow_auto_unregister: false,
