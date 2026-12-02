@@ -106,9 +106,12 @@ fn hub_url(a: &ApplyArgs, env: &HashMap<String, String>) -> String {
     if let Some(u) = &a.hub_url {
         return u.clone();
     }
+    // Whether the hub terminates TLS itself, not "the variable is set":
+    // the documented `FLEET_HUB_TLS=off` read as TLS on and sent a hub
+    // behind a proxy to its own public name (review w33-6).
     let tls = env
         .get("FLEET_HUB_TLS")
-        .is_some_and(|v| !v.trim().is_empty());
+        .is_some_and(|v| config::TlsMode::parse(v.trim()).is_ok_and(|m| m.terminates_tls()));
     match env.get("FLEET_HUB_PUBLIC_URL") {
         Some(public) if tls => public.clone(),
         _ => format!(
@@ -121,6 +124,24 @@ fn hub_url(a: &ApplyArgs, env: &HashMap<String, String>) -> String {
     }
 }
 
+/// The unit's environment file as pairs, and this process's environment
+/// with those added where it has none: what `serve` under the unit sees.
+/// `apply` and `pair` both read it (review w33-6: `sudo fleet-hub update
+/// pair` has none of the unit's variables, and dialed the default port).
+fn merged_env(
+    a: &ApplyArgs,
+    env: &HashMap<String, String>,
+) -> (Vec<(String, String)>, HashMap<String, String>) {
+    let unit_env = std::fs::read_to_string(&a.env_file)
+        .map(|t| fleet_updater::systemd::parse_env_file(&t))
+        .unwrap_or_default();
+    let mut all = env.clone();
+    for (k, v) in &unit_env {
+        all.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+    (unit_env, all)
+}
+
 async fn apply(
     a: ApplyArgs,
     status: bool,
@@ -131,7 +152,7 @@ async fn apply(
     use fleet_updater::binary::{BinState, BinaryConfig, BinaryUpdater, Outcome};
     use fleet_updater::common::{trusted_keys, FileSequences};
     use fleet_updater::net::{hub_host_header, GitFetch, HubHttp};
-    use fleet_updater::systemd::{parse_env_file, HubCommands, SystemdHost};
+    use fleet_updater::systemd::{HubCommands, SystemdHost};
 
     let state = BinState::load(&a.state_dir)?;
     if status {
@@ -140,13 +161,7 @@ async fn apply(
     }
     // The unit's environment, then this process's (the timer's unit loads
     // the same file), so the healthcheck and the backup see what serve sees.
-    let mut unit_env = std::fs::read_to_string(&a.env_file)
-        .map(|t| parse_env_file(&t))
-        .unwrap_or_default();
-    let mut all = env.clone();
-    for (k, v) in &unit_env {
-        all.entry(k.clone()).or_insert_with(|| v.clone());
-    }
+    let (mut unit_env, all) = merged_env(&a, env);
     let data_dir = config::resolve_data_dir(opts, &all);
     // `update_now`'s trigger, consumed: fleet-hub-update.path fires again
     // only on a new one.
@@ -233,7 +248,8 @@ pub async fn run(
     match cmd {
         UpdateCmd::Apply { bin, status, clear } => apply(bin, status, clear, opts, env).await,
         UpdateCmd::Pair { code, bin } => {
-            let (token, name) = fleet_updater::common::redeem(&hub_url(&bin, env), &code).await?;
+            let (_, all) = merged_env(&bin, env);
+            let (token, name) = fleet_updater::common::redeem(&hub_url(&bin, &all), &code).await?;
             let path = fleet_updater::common::save_token(&bin.state_dir, TOKEN_FILE, &token)?;
             out::line(&format!(
                 "paired as `{name}`; the token is in {}",
@@ -375,6 +391,28 @@ mod tests {
             "https://h.example"
         );
         assert_eq!(hub_url(&a(Some("http://x:1")), &env(&[])), "http://x:1");
+        // w33-6: `off` is TLS off; the hub behind a proxy is reached on
+        // loopback, not through its public name.
+        assert_eq!(
+            hub_url(
+                &a(None),
+                &env(&[
+                    ("FLEET_HUB_TLS", "off"),
+                    ("FLEET_HUB_PUBLIC_URL", "https://h.example")
+                ])
+            ),
+            "http://127.0.0.1:4180"
+        );
+        // And `pair` reads the unit's file as `apply` does.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("fleet-hub.env");
+        std::fs::write(&file, "FLEET_HUB_PORT=5000\n").unwrap();
+        let mut args = a(None);
+        args.env_file = file;
+        let (_, all) = merged_env(&args, &env(&[]));
+        assert_eq!(hub_url(&args, &all), "http://127.0.0.1:5000");
+        let (_, all) = merged_env(&args, &env(&[("FLEET_HUB_PORT", "6000")]));
+        assert_eq!(hub_url(&args, &all), "http://127.0.0.1:6000");
     }
 
     #[test]

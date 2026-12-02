@@ -522,6 +522,20 @@ fn without_auto_provision_only_a_linked_account_gets_in() {
     assert!(s.get_identity(ISS, "0b7d-uuid").unwrap().is_none());
 }
 
+/// w18-9: auto-provisioning never makes "Ada" beside "ada".
+#[test]
+fn a_name_that_differs_only_by_case_is_not_provisioned() {
+    let s = Store::open_in_memory().unwrap();
+    s.create_person("ada", None).unwrap();
+    let oidc = OidcProvider::with_transport(provisioning_config(), Arc::new(FakeTransport::new()));
+    let err = oidc
+        .resolve_person(&s, &signed_in(Some("Ada"), &[]))
+        .unwrap_err();
+    assert!(matches!(err, Refusal::Forbidden(_)), "{err:?}");
+    assert!(err.message().contains("letter case"), "{err:?}");
+    assert!(s.get_person_by_name("Ada").unwrap().is_none());
+}
+
 #[test]
 fn a_generated_device_name_skips_the_taken_ones() {
     assert_eq!(device_name_for("ada", &[]), "ada-sso");

@@ -708,6 +708,10 @@ that leaves them untracked or ignored is provisioned as usual.
 **tmux 3.0 or newer** (`load-buffer -` reads from stdin only from 3.0). A host
 missing either one fails every send with `E_TMUX` carrying the shell's own
 complaint — `base64: illegal option` or `load-buffer: invalid option`.
+Starting a session (and a shell terminal, and a move onto the host) needs
+**tmux 3.2 or newer** (`new-session -e`): on 3.0 / 3.1 (Ubuntu 20.04,
+Debian 11) reconcile and sends work, and every start fails with `E_TMUX`
+naming the version it needs.
 
 ## A host that cannot be reached
 

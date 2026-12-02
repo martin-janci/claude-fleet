@@ -447,7 +447,66 @@ pub fn check_run_args(target: &Target, args: &[String]) -> Result<(), IpcError> 
             allowed.join(", ")
         ));
     }
+    if matches!(target, Target::Adb { .. }) {
+        check_adb_rest(verb, &args[1..])?;
+    }
     Ok(())
+}
+
+/// A `tcp:<port>` forward spec: the only kind `run` passes on. The others
+/// (`localfilesystem:`, `localabstract:`, `dev:`, `jdwp:` …) name a socket
+/// or a file, on the host for one side of every forward.
+fn is_tcp_spec(a: &str) -> bool {
+    a.strip_prefix("tcp:")
+        .is_some_and(|p| !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// What may follow an adb verb whose arguments adb reads itself (the rest
+/// go to the device as they are).
+///
+/// `wait-for-*` is a prefix to adb: after the wait it runs what follows as
+/// a command of its own (`adb wait-for-device pull …`), so nothing may
+/// follow it here. `forward` / `reverse` take `tcp:` specs only. The emulator
+/// console's `screenrecord` writes to a path on the host.
+fn check_adb_rest(verb: &str, rest: &[String]) -> Result<(), IpcError> {
+    let bad = |m: String| Err(IpcError::new(codes::E_INVALID, m));
+    match verb {
+        "wait-for-device" if !rest.is_empty() => bad(
+            "wait-for-device takes no further args here (adb would run them as a second command); \
+             run the command on its own"
+                .into(),
+        ),
+        "forward" | "reverse" => {
+            let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+            let ok = match rest.as_slice() {
+                ["--list"] | ["--remove-all"] => true,
+                ["--remove", a] => is_tcp_spec(a),
+                [a, b] | ["--no-rebind", a, b] => is_tcp_spec(a) && is_tcp_spec(b),
+                _ => false,
+            };
+            if ok {
+                Ok(())
+            } else {
+                bad(format!(
+                    "adb {verb} takes tcp:<port> tcp:<port> (optionally after --no-rebind), \
+                     --list, --remove tcp:<port> or --remove-all here"
+                ))
+            }
+        }
+        "emu" if rest.first().is_some_and(|a| a == "screenrecord") => {
+            bad("adb emu screenrecord writes a file on the host; use screenshot".into())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Whether `args` (already [`check_run_args`]-checked) opens a way from the
+/// device to its host's loopback: `adb reverse` with a pair of specs.
+pub fn opens_host_port(target: &Target, args: &[String]) -> bool {
+    matches!(target, Target::Adb { .. })
+        && args.first().is_some_and(|v| v == "reverse")
+        && args.iter().skip(1).any(|a| is_tcp_spec(a))
+        && !args.iter().any(|a| a == "--remove")
 }
 
 fn quoted(args: &[String]) -> String {
@@ -936,6 +995,48 @@ mod tests {
         assert!(ok(&sim, &["spawn", "/bin/sh"]).is_err());
         let long = "x".repeat(MAX_ARG_BYTES + 1);
         assert!(ok(&adb, &["shell", &long]).is_err());
+    }
+
+    /// w15-1: adb reads these verbs' arguments itself, and each had a way to
+    /// the device's host.
+    #[test]
+    fn run_args_cannot_reach_the_host_through_adbs_own_arguments() {
+        let adb = Target::Adb { serial: "S".into() };
+        let ok = |a: &[&str]| {
+            check_run_args(&adb, &a.iter().map(|s| s.to_string()).collect::<Vec<_>>()).is_ok()
+        };
+        assert!(ok(&["wait-for-device"]));
+        assert!(!ok(&[
+            "wait-for-device",
+            "pull",
+            "/sdcard/k",
+            "/home/u/.ssh/authorized_keys"
+        ]));
+        assert!(!ok(&["wait-for-device", "shell", "id"]));
+        assert!(ok(&["forward", "tcp:9000", "tcp:5432"]));
+        assert!(ok(&["reverse", "--no-rebind", "tcp:9000", "tcp:5432"]));
+        assert!(ok(&["forward", "--list"]));
+        assert!(ok(&["reverse", "--remove", "tcp:9000"]));
+        assert!(ok(&["reverse", "--remove-all"]));
+        assert!(!ok(&[
+            "reverse",
+            "tcp:9000",
+            "localfilesystem:/var/run/docker.sock"
+        ]));
+        assert!(!ok(&["forward", "localfilesystem:/tmp/x", "tcp:1"]));
+        assert!(!ok(&["forward", "tcp:1"]));
+        assert!(!ok(&["forward", "tcp:1", "tcp:2", "shell"]));
+        assert!(!ok(&["reverse", "tcp:x", "tcp:2"]));
+        assert!(!ok(&["emu", "screenrecord", "start", "/home/u/x.webm"]));
+        assert!(ok(&["emu", "kill"]));
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(opens_host_port(&adb, &v(&["reverse", "tcp:1", "tcp:2"])));
+        assert!(!opens_host_port(&adb, &v(&["reverse", "--list"])));
+        assert!(!opens_host_port(
+            &adb,
+            &v(&["reverse", "--remove", "tcp:1"])
+        ));
+        assert!(!opens_host_port(&adb, &v(&["forward", "tcp:1", "tcp:2"])));
     }
 
     #[test]

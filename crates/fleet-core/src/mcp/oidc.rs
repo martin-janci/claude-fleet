@@ -419,8 +419,12 @@ impl OidcProvider {
         {
             return Err(unknown());
         }
-        cache.refetched_at = Some(Instant::now());
+        // Stamped after the fetch, not before (review w18-10): a refetch
+        // that failed must not make the next minute's sign-ins "signed by a
+        // key the provider does not publish" (their fault, not retried)
+        // when the provider was simply not reached.
         self.fetch_jwks(&mut cache).await?;
+        cache.refetched_at = Some(Instant::now());
         match jwks::verify(jwt, &cache.keys) {
             jwks::Verdict::Valid => Ok(()),
             jwks::Verdict::Invalid(why) => Err(Refusal::Invalid(format!("id_token: {why}"))),
@@ -697,6 +701,24 @@ impl OidcProvider {
                 link_hint.replace("<person>", &name)
             )));
         }
+        // Nor does a sign-in make a person whose name differs from an
+        // existing one (live or disabled) only by letter case: "Martin"
+        // beside "martin" in a share picker is somebody else's sessions
+        // shared to the wrong one (review w18-9).
+        let folded = name.to_lowercase();
+        if let Some(near) = s
+            .list_people()
+            .map_err(internal)?
+            .iter()
+            .find(|p| p.name != name && p.name.to_lowercase() == folded)
+        {
+            return Err(Refusal::Forbidden(format!(
+                "a person named {:?} exists on this hub, and {name:?} differs from it only \
+                 by letter case. If that is you, ask the operator to run: {}",
+                near.name,
+                link_hint.replace("<person>", &near.name)
+            )));
+        }
         // Nor is a disabled one brought back as a new live person under the
         // same name: `person disable` ends SSO reach too, also for somebody
         // who was paired by code before SSO was set up (review w07-3).
@@ -706,7 +728,8 @@ impl OidcProvider {
             .any(|p| p.disabled_at.is_some() && p.name == name)
         {
             return Err(Refusal::Forbidden(format!(
-                "a person named {name:?} was disabled on this hub; ask its operator                  (fleet-hub person enable {name}, then: {})",
+                "a person named {name:?} was disabled on this hub; ask its operator \
+                 (fleet-hub person enable {name}, then: {})",
                 link_hint.replace("<person>", &name)
             )));
         }

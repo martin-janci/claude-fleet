@@ -33,6 +33,8 @@ export interface DebugDevice {
   claimed_by?: string;
   claim_note?: string;
   claimed_until?: number;
+  /** Whether the live claim is this caller's own (absent from an older hub). */
+  claimed_by_you?: boolean;
   queue?: QueuedHolder[];
   waiting?: number;
   /** The asker's own place in `queue` (1: next). */

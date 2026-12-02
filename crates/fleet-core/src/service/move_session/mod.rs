@@ -895,7 +895,7 @@ hint={hint}
 br={br}
 wt=''
 if [ -n "$name" ]; then
-  c=$(tmux display-message -p -t "=$name:" '#{{pane_current_path}}' 2>/dev/null)
+  c=$(tmux -u display-message -p -t "=$name:" '#{{pane_current_path}}' 2>/dev/null)
   if [ -n "$c" ] && {g}git -C "$c" rev-parse --git-dir >/dev/null 2>&1; then wt="$c"; fi
 fi
 if [ -z "$wt" ] && [ -n "$hint" ] && {g}git -C "$hint" rev-parse --git-dir >/dev/null 2>&1; then wt="$hint"; fi

@@ -120,6 +120,15 @@ where
     let mut chunk = vec![0u8; 16 * 1024];
     // The head.
     let split = loop {
+        // A chunked response's last `\r\n` (the end of its empty trailer
+        // section) can arrive after the read that ended it: `Dechunker`
+        // stops at the zero-size chunk's line, and the connection went back
+        // to the pool with those two bytes still to come (review w19-5).
+        // They are then the first bytes read here, and the status line read
+        // as empty: one spurious failed call, not retried. Skip them.
+        while buf.starts_with(b"\r\n") {
+            buf.drain(..2);
+        }
         if let Some(i) = http1::find(&buf, b"\r\n\r\n") {
             break i;
         }

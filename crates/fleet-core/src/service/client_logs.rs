@@ -215,6 +215,11 @@ pub fn own_lines(dir: Option<&Path>, minutes: i64, now: i64) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The longest one `/log` request may take.
+const POST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long [`LogPoller::run`] waits after a refusal before it asks again.
+const REFUSED_RETRY: Duration = Duration::from_secs(600);
+
 /// What one poll came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Poll {
@@ -240,15 +245,20 @@ pub struct LogPoller {
 
 impl LogPoller {
     pub async fn poll_once(&self, now: i64) -> Poll {
-        let asked = match self
-            .transport
-            .post_json(&self.url, &self.token, "{}".to_string())
-            .await
+        // The transport sets no clock of its own (w19-4): a request written
+        // into a connection that went away while the laptop slept would wait
+        // for ever, and the loop with it.
+        let asked = match tokio::time::timeout(
+            POST_TIMEOUT,
+            self.transport
+                .post_json(&self.url, &self.token, "{}".to_string()),
+        )
+        .await
         {
-            Ok(r) if r.status == 204 => return Poll::Idle,
-            Ok(r) if r.status == 200 => r.body,
-            Ok(r) if matches!(r.status, 401 | 403 | 404) => return Poll::Stop,
-            Ok(_) | Err(_) => return Poll::Retry,
+            Ok(Ok(r)) if r.status == 204 => return Poll::Idle,
+            Ok(Ok(r)) if r.status == 200 => r.body,
+            Ok(Ok(r)) if matches!(r.status, 401 | 403 | 404) => return Poll::Stop,
+            Ok(Ok(_)) | Ok(Err(_)) | Err(_) => return Poll::Retry,
         };
         let want: Value = serde_json::from_str(&asked).unwrap_or(Value::Null);
         let (Some(id), Some(minutes)) = (
@@ -265,23 +275,41 @@ impl LogPoller {
             .unwrap_or_default();
         let n = lines.len();
         let body = json!({ "id": id, "lines": lines, "app": self.app }).to_string();
-        match self.transport.post_json(&self.url, &self.token, body).await {
-            Ok(r) if r.status / 100 == 2 => Poll::Sent(n),
+        match tokio::time::timeout(
+            POST_TIMEOUT,
+            self.transport.post_json(&self.url, &self.token, body),
+        )
+        .await
+        {
+            Ok(Ok(r)) if r.status / 100 == 2 => Poll::Sent(n),
             _ => Poll::Retry,
         }
     }
 
-    /// Every [`POLL_EVERY`] until `shutdown`, or until the hub says stop.
+    /// Every [`POLL_EVERY`] until `shutdown`. A hub that says stop (it has no
+    /// `/log`, or refuses this client) is asked again after
+    /// [`REFUSED_RETRY`]: the same statuses come from a proxy in front of a
+    /// hub that is restarting, and leaving for good then meant no desktop
+    /// log until the app restarted (w15-8).
     pub async fn run(self, shutdown: tokio_util::sync::CancellationToken) {
+        let mut wait = POLL_EVERY;
         loop {
             tokio::select! {
                 () = shutdown.cancelled() => return,
-                () = tokio::time::sleep(POLL_EVERY) => {}
+                () = tokio::time::sleep(wait) => {}
             }
-            match self.poll_once(crate::store::now_unix()).await {
+            let poll = tokio::select! {
+                () = shutdown.cancelled() => return,
+                p = self.poll_once(crate::store::now_unix()) => p,
+            };
+            wait = POLL_EVERY;
+            match poll {
                 Poll::Stop => {
-                    tracing::info!("[log] the hub takes no client log from this app; not polling");
-                    return;
+                    tracing::info!(
+                        retry_in = ?REFUSED_RETRY,
+                        "[log] the hub takes no client log from this app now"
+                    );
+                    wait = REFUSED_RETRY;
                 }
                 Poll::Sent(n) => tracing::info!(lines = n, "[log] sent this app's log to the hub"),
                 Poll::Idle | Poll::Retry => {}

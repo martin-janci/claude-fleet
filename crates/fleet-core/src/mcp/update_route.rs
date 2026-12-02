@@ -26,9 +26,17 @@ fn refusal(e: IpcError) -> Response {
             StatusCode::INTERNAL_SERVER_ERROR
         }
     };
+    // An internal failure's own text (SQLite's, a fetch's URL) stays in the
+    // log: any caller that may ask, a readonly phone included, reads this
+    // body (review w21-7).
+    let message = if status == StatusCode::INTERNAL_SERVER_ERROR {
+        "the hub could not answer; see its log".to_string()
+    } else {
+        e.message
+    };
     (
         status,
-        Json(serde_json::json!({"code": e.code, "message": e.message})),
+        Json(serde_json::json!({"code": e.code, "message": message})),
     )
         .into_response()
 }
@@ -53,7 +61,7 @@ pub async fn handle_check(
         Err(e) => return refusal(e),
     };
     if req.refresh {
-        update::refresh_asked(state.store(), crate::store::now_unix()).await;
+        let _ = update::refresh_asked(state.store(), crate::store::now_unix()).await;
     }
     let keys = update::trusted_keys();
     match update::check(
@@ -74,8 +82,9 @@ pub async fn handle_check(
 /// but what the poll does: re-read the channel, which is signed, verified
 /// against the compiled-in release key, and fetched from the hub's own
 /// configured base URL — never from anything in the request. It takes no
-/// body, answers 202 at once, and the re-read itself runs at most once a
-/// minute across every caller (`refresh_asked`), so a flood costs nothing.
+/// body, answers 202 at once, and the re-read and the decision pass it
+/// wakes run at most once a minute across every caller (`refresh_asked`),
+/// so a flood costs a spawned task that returns at once.
 ///
 /// The channel is served through a CDN that may hold the old document for up
 /// to five minutes after the push, so a poke reads it now and once more
@@ -103,8 +112,12 @@ static POKE_REREAD_PENDING: std::sync::atomic::AtomicBool =
 /// Re-read the channel, then push the decisions it moves now (waking the
 /// hub's own updater when its target moved) rather than at the next beat.
 async fn read_and_decide(store: &std::sync::Mutex<crate::store::Store>) {
-    update::refresh_asked(store, crate::store::now_unix()).await;
-    update::decisions_may_have_changed();
+    // Only when the channel was read (review w21-1): the route takes no
+    // token, and waking the pusher on every poke ran a full decision pass
+    // (the store's writer lock, every manifest's signature) per request.
+    if update::refresh_asked(store, crate::store::now_unix()).await {
+        update::decisions_may_have_changed();
+    }
 }
 
 /// `GET /update/artifact/<sha256>`: a release file from the hub's mirror
@@ -119,16 +132,33 @@ pub async fn handle_artifact(
     if let Err(e) = update::identity(&caller) {
         return refusal(e);
     }
-    let fetch = update::HttpsFetch::for_artifacts(Some(&update::channel_base_url()));
-    let path = match update::mirror::local_copy(
-        state.store(),
-        &fetch,
-        &update::trusted_keys(),
-        &sha256,
-        crate::store::now_unix(),
-    )
+    // The mirror's first fetch of a file runs in a task of its own, which
+    // this request only waits for (review w21-5). Run inside the request, a
+    // client that gave up (the phone waits 30 s for headers) dropped the
+    // handler and with it the download so far, so each retry began at zero
+    // and a slow hub never filled its mirror. A dropped `JoinHandle` leaves
+    // the task running, and the retry finds the file.
+    let store = state.store_arc();
+    let sha = sha256.clone();
+    let fetched = crate::rt::spawn(async move {
+        let fetch = update::HttpsFetch::for_artifacts(Some(&update::channel_base_url()));
+        update::mirror::local_copy(
+            &store,
+            &fetch,
+            &update::trusted_keys(),
+            &sha,
+            crate::store::now_unix(),
+        )
+        .await
+    })
     .await
-    {
+    .unwrap_or_else(|e| {
+        Err(IpcError::new(
+            codes::E_INTERNAL,
+            format!("the mirror fetch task ended: {e}"),
+        ))
+    });
+    let path = match fetched {
         Ok(p) => p,
         Err(e) if e.code == codes::E_NOTFOUND => {
             return (StatusCode::NOT_FOUND, "no such artifact\n").into_response()
@@ -137,7 +167,10 @@ pub async fn handle_artifact(
             tracing::warn!(code = %e.code, error = %e.message, "[update] mirror fetch failed");
             return (
                 StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({"code": e.code, "message": e.message})),
+                Json(serde_json::json!({
+                    "code": e.code,
+                    "message": "the hub could not fetch this file; see its log",
+                })),
             )
                 .into_response();
         }

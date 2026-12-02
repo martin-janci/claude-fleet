@@ -184,8 +184,12 @@ pub(crate) fn pick(
         }
         return Ok(Some(f.trim().to_string()));
     }
+    // An empty env value is unset, so the stored setting is read (review
+    // w33-4): `.cloned().or(setting)` kept the `Some("")`, the default won,
+    // and `persist` then wrote the default over the stored value.
     Ok(env
         .get(env_key)
+        .filter(|v| !v.trim().is_empty())
         .cloned()
         .or(setting)
         .map(|s| s.trim().to_string())
@@ -194,11 +198,42 @@ pub(crate) fn pick(
 
 /// The data dir alone (flag > env > default): it locates the store the other
 /// values are then resolved against, so it cannot depend on them.
+///
+/// An empty value is no value (review w33-5): `PathBuf::from("")` is the
+/// current directory to everything that joins a file name onto it, so a
+/// wrapper's unset variable made a new, empty hub wherever it was run from.
+/// `resolve` (serve, init) refuses an empty `--data-dir` outright.
 pub fn resolve_data_dir(opts: &HubOptions, env: &HashMap<String, String>) -> PathBuf {
     opts.data_dir
         .clone()
-        .or_else(|| env.get("FLEET_HUB_DATA_DIR").map(PathBuf::from))
+        .filter(|p| !blank_path(p))
+        .or_else(|| env_path(env, "FLEET_HUB_DATA_DIR"))
         .unwrap_or_else(default_data_dir)
+}
+
+fn blank_path(p: &std::path::Path) -> bool {
+    p.to_str().is_some_and(|s| s.trim().is_empty())
+}
+
+/// A directory from the environment; an empty value is unset.
+pub(crate) fn env_path(env: &HashMap<String, String>, key: &str) -> Option<PathBuf> {
+    env.get(key)
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from)
+}
+
+/// An explicitly empty directory flag is an error, as [`pick`]'s is.
+pub(crate) fn refuse_blank_dir(
+    option: &str,
+    flag: Option<&PathBuf>,
+    env_key: &str,
+) -> Result<(), String> {
+    match flag {
+        Some(p) if blank_path(p) => Err(format!(
+            "{option} was given an empty value; omit it to fall back to {env_key} or the default"
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// A hub port from a flag, `FLEET_HUB_PORT` or the stored `mcp.port`.
@@ -219,6 +254,8 @@ pub fn resolve(
     env: &HashMap<String, String>,
     settings: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Resolved, String> {
+    refuse_blank_dir("--data-dir", opts.data_dir.as_ref(), "FLEET_HUB_DATA_DIR")?;
+    refuse_blank_dir("--log-dir", opts.log_dir.as_ref(), "FLEET_HUB_LOG_DIR")?;
     let data_dir = resolve_data_dir(opts, env);
 
     let bind_s = pick(
@@ -427,7 +464,7 @@ pub fn resolve(
     let log_dir = opts
         .log_dir
         .clone()
-        .or_else(|| env.get("FLEET_HUB_LOG_DIR").map(PathBuf::from))
+        .or_else(|| env_path(env, "FLEET_HUB_LOG_DIR"))
         .unwrap_or_else(|| data_dir.join("logs"));
 
     Ok(Resolved {
@@ -691,6 +728,25 @@ mod tests {
         let err = resolve(&o, &env(&[]), &|_| None).unwrap_err();
         assert!(err.contains("--public-url"), "{err}");
 
+        // w33-4: an empty env value falls back to the STORED setting, it
+        // does not erase it.
+        let stored = |k: &str| match k {
+            SETTING_BIND => Some("127.0.0.9".to_string()),
+            _ => None,
+        };
+        let r = resolve(&opts(), &env(&[("FLEET_HUB_BIND", " ")]), &stored).unwrap();
+        assert_eq!(r.bind.to_string(), "127.0.0.9");
+
+        // w33-5: an empty directory is no directory, never the current one.
+        let e = env(&[("FLEET_HUB_DATA_DIR", ""), ("FLEET_HUB_LOG_DIR", "")]);
+        let r = resolve(&opts(), &e, &|_| None).unwrap();
+        assert_eq!(r.data_dir, default_data_dir());
+        assert_eq!(r.log_dir, default_data_dir().join("logs"));
+        let mut o = opts();
+        o.data_dir = Some("".into());
+        let err = resolve(&o, &env(&[]), &|_| None).unwrap_err();
+        assert!(err.contains("--data-dir"), "{err}");
+
         // An empty ENV value or an empty stored setting still means "unset":
         // `persist` writes "" for "none given".
         let r = resolve(&opts(), &env(&[("FLEET_HUB_BIND", "")]), &|_| {
@@ -769,6 +825,20 @@ mod tests {
         o.public_url = Some("https://Fleet.Example.com".into());
         let r = resolve(&o, &env(&[]), &|_| None).unwrap();
         assert_eq!(r.allowed_hosts, vec!["fleet.example.com".to_string()]);
+        // w19-2: a default port typed out, or an uncompressed IPv6 address,
+        // is listed as clients send it in `Host`.
+        for (url, host) in [
+            ("https://fleet.example.com:443", "fleet.example.com"),
+            ("https://fleet.example.com:8443", "fleet.example.com:8443"),
+            ("https://[2001:db8:0:0:0:0:0:1]", "[2001:db8::1]"),
+            ("https://[2001:db8:0:0:0:0:0:1]:443", "[2001:db8::1]"),
+            ("https://[2001:db8::1]:8443", "[2001:db8::1]:8443"),
+        ] {
+            o.public_url = Some(url.into());
+            let r = resolve(&o, &env(&[]), &|_| None).unwrap();
+            assert_eq!(r.allowed_hosts, vec![host.to_string()], "{url}");
+        }
+        o.public_url = Some("https://Fleet.Example.com".into());
         let e = env(&[(
             "FLEET_HUB_ALLOWED_HOSTS",
             "a.example.com, b.example.com:8443",

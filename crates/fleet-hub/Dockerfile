@@ -34,7 +34,8 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends openssh-client git ca-certificates tini \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --uid 1000 --create-home --shell /usr/sbin/nologin fleet \
- && mkdir -p /var/lib/fleet-hub && chown fleet:fleet /var/lib/fleet-hub
+ && mkdir -p /var/lib/fleet-hub && chown fleet:fleet /var/lib/fleet-hub \
+ && install -d -o fleet -g fleet -m 700 /home/fleet/.ssh
 COPY --from=build /fleet-hub /usr/local/bin/fleet-hub
 USER fleet
 ENV FLEET_HUB_DATA_DIR=/var/lib/fleet-hub

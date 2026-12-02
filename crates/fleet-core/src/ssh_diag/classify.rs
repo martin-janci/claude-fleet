@@ -77,13 +77,15 @@ pub struct SshFailure {
 
 /// Substrings of a dead ControlMaster, matched ANYWHERE in stderr. Not the
 /// bare "Broken pipe", which a remote `foo | head` can print: a reset+retry
-/// of a possibly non-idempotent command must not hang on that.
+/// of a possibly non-idempotent command must not hang on that. Nor
+/// "Connection closed by remote host": OpenSSH prints exactly that only in
+/// the pre-auth `kex_exchange_identification:` line, a refused handshake
+/// (a mid-session drop reads "Connection to <h> closed by remote host.").
 const MUX_NEEDLES: &[&str] = &[
     "mux_client_request_session",
     "Control socket",
     "read from master failed",
     "send disconnect: Broken pipe",
-    "Connection closed by remote host",
 ];
 
 const TAIL_LINES: usize = 40;

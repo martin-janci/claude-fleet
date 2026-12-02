@@ -529,6 +529,6 @@ fn stat_script_reads_a_tilde_path_from_home() {
     let home = script
         .find(r#""~"/*) p="$HOME/${p#\~/}" ;;"#)
         .expect("the arm");
-    let relative = script.find("*) d=$(tmux display-message").unwrap();
+    let relative = script.find("*) d=$(tmux -u display-message").unwrap();
     assert!(home < relative, "{script}");
 }

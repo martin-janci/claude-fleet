@@ -500,6 +500,9 @@ pub async fn sweep_with(
     // The admin audit log: `auth.audit_retention_days` (0 = forever). One
     // statement under one brief lock, like the decision record's.
     report.swept_admin_events = sweep_admin_events(store, now);
+    // Devices whose token expired (idle TTL, max age): revoked, so a
+    // signed-out device is signed out for good (review w18-3). Ungated.
+    revoke_expired_devices(store, now);
     // File downloads past `downloads.keep_secs`, and bytes no row owns.
     report.swept_downloads = crate::service::downloads::sweep(store, now);
     // Wizard drafts nobody resumed within `wizard_state::KEEP_SECS` (G7.2).
@@ -571,6 +574,57 @@ fn sweep_agent_actions(store: &Mutex<Store>, now: i64) -> usize {
         "agent_actions",
         |s, want| s.sweep_agent_actions(cutoff, want),
     )
+}
+
+/// Revoke every live client token `authorize` would refuse as expired
+/// (`auth.device_token_ttl_days` idle, `auth.device_token_max_age_days`
+/// since pairing), with an admin event each; the number revoked.
+///
+/// Expiry was only ever computed per request (review w18-3): an expired
+/// device was still listed as paired, kept its name (a re-pair under it was
+/// refused, an SSO sign-in became `ada-sso-2`), and came back when an admin
+/// later relaxed the policy, a lost phone included. Revoked, it is gone the
+/// way a revoke makes it gone. Errors are logged, never raised.
+pub(crate) fn revoke_expired_devices(store: &Mutex<Store>, now: i64) -> usize {
+    let Ok(s) = store.lock() else {
+        return 0;
+    };
+    let (rows, policy) = match (s.active_client_tokens(), s.device_token_policy()) {
+        (Ok(r), Ok(p)) => (r, p),
+        (Err(e), _) | (_, Err(e)) => {
+            tracing::warn!(error = %e.message, "[gc] expired device sweep failed");
+            return 0;
+        }
+    };
+    let mut n = 0;
+    for row in rows
+        .iter()
+        .filter(|r| crate::mcp::auth::device_token_expired(r, &policy, now))
+    {
+        match s.revoke_client_token_id(row.id) {
+            Ok(true) => {
+                n += 1;
+                tracing::info!(device = %row.name, "[gc] revoked a device whose token expired");
+                s.record_admin_event_or_log(&crate::store::AdminEvent {
+                    actor_person: None,
+                    actor_device: None,
+                    action: "revoke_client",
+                    resource_type: "device",
+                    resource_id: &row.name,
+                    representation: serde_json::json!({
+                        "name": row.name,
+                        "reason": "token expired",
+                        "last_seen_at": row.last_seen_at,
+                    }),
+                });
+            }
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(device = %row.name, error = %e.message, "[gc] could not revoke an expired device")
+            }
+        }
+    }
+    n
 }
 
 /// Admin events older than `auth.audit_retention_days` (`0` keeps them
@@ -1450,6 +1504,52 @@ mod tests {
     /// Identity sub-project 1: the admin audit log is kept for
     /// `auth.audit_retention_days` (365 by default; 0 = forever), swept on
     /// every install like the other retention windows.
+    /// w18-3: an expired device is revoked (its name freed, an admin event
+    /// recorded); a live one and a machine token are left alone.
+    #[test]
+    fn expired_devices_are_revoked() {
+        let store = Mutex::new(Store::open_in_memory().unwrap());
+        let (old, peer, fresh) = {
+            let s = store.lock().unwrap();
+            settings::set(&s, settings::DEVICE_TOKEN_MAX_AGE_DAYS, "30").unwrap();
+            (
+                s.insert_client_token("old-phone", &"a".repeat(64), "full")
+                    .unwrap(),
+                s.insert_client_token("hub-b", &"b".repeat(64), "peer")
+                    .unwrap(),
+                s.insert_client_token("laptop", &"c".repeat(64), "full")
+                    .unwrap(),
+            )
+        };
+        let later = old.created_at + 31 * 86_400;
+        // The laptop paired a day before the sweep.
+        store
+            .lock()
+            .unwrap()
+            .conn_ref()
+            .execute(
+                "UPDATE client_tokens SET created_at = ?1 WHERE id = ?2",
+                rusqlite::params![later - 86_400, fresh.id],
+            )
+            .unwrap();
+        assert_eq!(revoke_expired_devices(&store, later), 1);
+        let s = store.lock().unwrap();
+        assert!(!s.client_token_is_live(old.id).unwrap());
+        assert!(s.client_token_is_live(peer.id).unwrap());
+        assert!(s.client_token_is_live(fresh.id).unwrap());
+        let events = s
+            .admin_events(&crate::store::AdminEventQuery {
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(events
+            .iter()
+            .any(|e| e.action == "revoke_client" && e.resource_id == "old-phone"));
+        drop(s);
+        assert_eq!(revoke_expired_devices(&store, later), 0, "once");
+    }
+
     #[tokio::test]
     async fn sweep_drops_admin_events_past_their_retention() {
         let store = Mutex::new(Store::open_in_memory().unwrap());

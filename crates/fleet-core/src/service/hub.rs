@@ -213,11 +213,30 @@ impl HubBase {
     }
 
     /// The authority part (`host[:port]`), for the Host allowlist.
+    ///
+    /// Written as clients send it in `Host` (review w19-2): without a port
+    /// that is its scheme's default (`https://hub:443` is `Host: hub` from a
+    /// browser and from the desktop, and an allowlist entry with a port
+    /// never matches a `Host` without one), and with a bracketed IPv6
+    /// address in its canonical form.
     pub fn host(&self) -> String {
-        self.url
-            .trim_start_matches("https://")
-            .trim_start_matches("http://")
-            .to_string()
+        let (default_port, authority) = match self.url.strip_prefix("https://") {
+            Some(a) => (":443", a),
+            None => (":80", self.url.trim_start_matches("http://")),
+        };
+        // An IPv6 literal's own colons are inside the brackets.
+        let host_end = authority.rfind(']').map_or(0, |i| i + 1);
+        let (host, port) = match authority[host_end..].rfind(':') {
+            Some(i) => authority.split_at(host_end + i),
+            None => (authority, ""),
+        };
+        let host = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .and_then(|h| h.parse::<std::net::Ipv6Addr>().ok())
+            .map_or_else(|| host.to_string(), |ip| format!("[{ip}]"));
+        let port = if port == default_port { "" } else { port };
+        format!("{host}{port}")
     }
 }
 

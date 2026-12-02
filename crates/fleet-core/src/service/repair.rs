@@ -366,7 +366,7 @@ if ! command -v tmux >/dev/null 2>&1; then
 elif tmux has-session -t "=$sess" >/dev/null 2>&1; then
   echo tmux_alive=1
   echo tmux_dead=0
-  cwd="$(tmux display-message -p -t "=$sess" '#{{pane_current_path}}' 2>/dev/null)"
+  cwd="$(tmux -u display-message -p -t "=$sess" '#{{pane_current_path}}' 2>/dev/null)"
   echo "tmux_cwd=$cwd"
   if [ -n "$cwd" ]; then echo "tmux_cwd_exists=$(yn test -d "$cwd")"; fi
 else

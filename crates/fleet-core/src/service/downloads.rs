@@ -334,7 +334,7 @@ p={p}
 case "$p" in
   /*) ;;
   "~"/*) p="$HOME/${{p#\~/}}" ;;
-  *) d=$(tmux display-message -t {target} -p '#{{pane_current_path}}' 2>/dev/null)
+  *) d=$(tmux -u display-message -t {target} -p '#{{pane_current_path}}' 2>/dev/null)
      [ -n "$d" ] || {{ printf '{STAT_ERR} nocwd\n'; exit 0; }}
      r=$(cd "$d" 2>/dev/null && git rev-parse --show-toplevel 2>/dev/null) || r=$d
      [ -n "$r" ] || r=$d

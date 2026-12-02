@@ -163,3 +163,20 @@ async fn an_oversized_mcp_body_is_413() {
         "a body under the cap still reaches /mcp: {ok}"
     );
 }
+
+/// w18-5 / w21-2: a bad derived bearer on `/hook` is a 401 each time, as a
+/// plain one is (its log line goes through the same throttle).
+#[tokio::test]
+async fn a_repeated_bad_derived_bearer_is_still_401() {
+    let addr = serve_test_app().await;
+    for _ in 0..3 {
+        let status = raw_status(
+            addr,
+            "POST /hook HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer fhk1_x\r\n\
+             Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n",
+            b"{}",
+        )
+        .await;
+        assert!(status.contains("401"), "{status}");
+    }
+}
