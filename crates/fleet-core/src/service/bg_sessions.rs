@@ -781,6 +781,23 @@ pub fn due_stops(s: &Store, now: i64) -> Result<Vec<StopDecision>, IpcError> {
     Ok(out)
 }
 
+/// PURE: `due` without the stops of a host in `down` (review w11-9). A stop
+/// is an SSH round trip that fails for as long as the host is away, once per
+/// reconcile tick and with a warning each time; the limit is kept and fires
+/// on the first tick after the host answers. A limit whose agent is gone
+/// needs no host and is closed as before.
+fn stops_on_reachable_hosts(
+    due: Vec<StopDecision>,
+    down: &std::collections::HashSet<String>,
+) -> Vec<StopDecision> {
+    due.into_iter()
+        .filter(|d| match d {
+            StopDecision::Stop { host_alias, .. } => !down.contains(host_alias),
+            StopDecision::Gone { .. } => true,
+        })
+        .collect()
+}
+
 /// Close a limit: the agent was stopped for `reason`, or is gone.
 pub fn mark_stopped(
     s: &Store,
@@ -806,7 +823,17 @@ pub fn spawn_enforce_stop_limits(store: &Arc<Mutex<Store>>, ssh: &Arc<SshClient>
     use std::sync::atomic::{AtomicBool, Ordering};
     static RUNNING: AtomicBool = AtomicBool::new(false);
     let now = now_unix();
-    let due = match lock(store).and_then(|s| due_stops(&s, now)) {
+    let due = lock(store).and_then(|s| {
+        let down: std::collections::HashSet<String> = s
+            .list_hosts()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|h| !h.reachable)
+            .map(|h| h.alias)
+            .collect();
+        Ok(stops_on_reachable_hosts(due_stops(&s, now)?, &down))
+    });
+    let due = match due {
         Ok(due) if !due.is_empty() => due,
         Ok(_) => return,
         Err(e) => {

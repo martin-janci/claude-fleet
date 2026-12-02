@@ -2638,6 +2638,9 @@ pub async fn restart_session(
     // the controller under the same lock and refuse to restart ourselves
     // unless forced ([`restart_guard`], which exempts the operator).
     let was_killed;
+    // Lost to a reboot or a vanished tmux server: the row this restart must
+    // itself bring back (see below, review w10-1).
+    let mass_lost;
     // The login the pane runs under now: the config a switch leaves, which
     // may hold the folder's trust (`service::folder_trust`).
     let leaving: Option<String>;
@@ -2648,6 +2651,13 @@ pub async fn restart_session(
         was_killed = row
             .as_ref()
             .is_some_and(|r| r.lost_reason.as_deref() == Some("killed"));
+        mass_lost = row.as_ref().is_some_and(|r| {
+            r.lost_at.is_some()
+                && matches!(
+                    r.lost_reason.as_deref(),
+                    Some("host_reboot" | "tmux_server_gone")
+                )
+        });
         let gone_cwd = gone_pane_cwd(&s, row.as_ref(), &args.host_alias, &args.name)?;
         match row {
             // Killed while an account switch was on its way: the switch
@@ -2905,7 +2915,17 @@ pub async fn restart_session(
             "restarted",
         )
         .await?;
-        settle_relaunched_waits(&*lock(store)?, id);
+        let s = lock(store)?;
+        settle_relaunched_waits(&s, id);
+        // The pass below does not revive a reboot- or server-lost row whose
+        // tmux session is not the one it tracked (`NOT_STALE`, review
+        // w13-3), and the one just started never is. So the restart says it
+        // itself, as `recreate_session` does (review w10-1): otherwise
+        // Control read `lost` for good after a reboot, and each automatic
+        // restart respawned the pane that was already running.
+        if mass_lost {
+            s.restore_session(id)?;
+        }
     }
     if launch_switched {
         if let Some(id) = session_id {

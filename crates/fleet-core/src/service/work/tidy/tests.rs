@@ -1287,3 +1287,91 @@ async fn a_manual_archive_of_a_ghost_skips_the_live_work_protections() {
     assert_eq!(got, vec![(ghost, true), (live, false)], "{report:?}");
     assert!(exec.calls().is_empty(), "an archive never kills");
 }
+
+/// Review w11-4: a session with a Send later prompt waiting is neither a
+/// tidy-up candidate nor an idle-killer target; the kill deleted the prompt
+/// with the row.
+#[tokio::test]
+async fn a_session_with_a_queued_prompt_is_never_collected() {
+    let store = Mutex::new(Store::open_in_memory().unwrap());
+    let done = seed(&store, "done", "done");
+    {
+        let s = store.lock().unwrap();
+        s.insert_deferred_prompt(done, "continue with step 3", NOW)
+            .unwrap();
+        settings::set(&s, settings::WORK_AUTO_TIDY, "true").unwrap();
+        settings::set(&s, settings::WORK_AUTO_TIDY_REASONS, "done_idle").unwrap();
+    }
+    let exec = FakeExec::default();
+    let killer = GcConfig {
+        enabled: true,
+        work_idle_secs: 50,
+        ..GC_OFF
+    };
+    let report = sweep_with(&store, &exec, &killer, NOW).await;
+    assert_eq!((report.killed, report.tidied), (0, 0));
+    assert!(exec.calls().is_empty(), "{:?}", exec.calls());
+    // A person's own tidy-up is refused the same way, and says why.
+    let r = tidy_apply(&store, &exec, &[item(done, "kill")], &OrgScope::All, NOW)
+        .await
+        .unwrap();
+    assert!(!r.results[0].ok);
+    assert!(
+        r.results[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("queued_prompt"),
+        "{:?}",
+        r.results[0]
+    );
+    assert!(exec.calls().is_empty());
+}
+
+/// Review w11-3: a hidden host's sessions are not planned or acted on, as
+/// the idle killer has it.
+#[tokio::test]
+async fn a_hidden_hosts_session_is_no_tidy_candidate() {
+    let store = Mutex::new(Store::open_in_memory().unwrap());
+    let done = seed(&store, "done", "done");
+    assert_eq!(reason_of(&store, done), Some(TidyReason::DoneIdle));
+    store
+        .lock()
+        .unwrap()
+        .set_host_hidden("local", true)
+        .unwrap();
+    assert_eq!(reason_of(&store, done), None);
+}
+
+/// Review w11-8: a kill the idle killer could not complete is not tried
+/// again on the next sweep.
+#[tokio::test]
+async fn a_failed_idle_kill_is_not_retried_every_sweep() {
+    let store = Mutex::new(Store::open_in_memory().unwrap());
+    let id = seed(&store, "failing", "todo");
+    let exec = FakeExec {
+        failing: vec!["failing".into()],
+        ..Default::default()
+    };
+    let killer = GcConfig {
+        enabled: true,
+        work_idle_secs: 50,
+        ..GC_OFF
+    };
+    let first = sweep_with(&store, &exec, &killer, NOW).await;
+    assert_eq!(first.failed, 1);
+    for later in [NOW + 300, NOW + 600] {
+        let again = sweep_with(&store, &exec, &killer, later).await;
+        assert_eq!(again.failed, 0);
+    }
+    assert_eq!(exec.calls(), vec!["kill failing"]);
+    let failed = store
+        .lock()
+        .unwrap()
+        .list_session_events(id, 50)
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == "gc_failed")
+        .count();
+    assert_eq!(failed, 1);
+}

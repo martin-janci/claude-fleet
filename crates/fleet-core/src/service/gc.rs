@@ -168,8 +168,34 @@ pub fn plan(
     out
 }
 
-/// Whether session `id` is still a kill target now: Pause all is off and
-/// [`plan`] still picks its current row.
+/// The sessions with a queued or Send later prompt still waiting.
+fn sessions_with_queued_prompts(s: &Store) -> HashSet<i64> {
+    s.sessions_with_deferred_prompts()
+        .unwrap_or_default()
+        .into_iter()
+        .collect()
+}
+
+fn note_gc_killed(s: &Store, session_id: i64, detail: &str) {
+    if let Err(e) = s.insert_session_event(session_id, "gc_killed", Some(detail)) {
+        tracing::warn!(session_id, error = %e, "[gc] session_event insert failed");
+    }
+}
+
+/// How long a session whose kill failed is left alone by the idle killer.
+const FAILED_KILL_RETRY_SECS: i64 = 3_600;
+
+/// Whether a kill of `session_id` failed within [`FAILED_KILL_RETRY_SECS`]
+/// (a `gc_failed` on its timeline, the idle killer's or tidy-up's).
+fn failed_lately(s: &Store, session_id: i64, now: i64) -> bool {
+    s.count_session_events_since(session_id, &["gc_failed"], now - FAILED_KILL_RETRY_SECS)
+        .unwrap_or(0)
+        > 0
+}
+
+/// Whether session `id` is still a kill target now: Pause all is off, no
+/// prompt was queued for it meanwhile, and [`plan`] still picks its current
+/// row.
 fn still_planned(
     s: &Store,
     id: i64,
@@ -178,7 +204,7 @@ fn still_planned(
     reachable: &HashSet<String>,
     now: i64,
 ) -> bool {
-    if crate::service::loops::paused(s) {
+    if crate::service::loops::paused(s) || sessions_with_queued_prompts(s).contains(&id) {
         return false;
     }
     match s.get_session_by_id(id) {
@@ -347,7 +373,12 @@ pub async fn sweep_with(
     if cfg.enabled {
         let (rows, controller, reachable) = {
             if let Ok(s) = store.lock() {
-                let rows = s.list_all_sessions().unwrap_or_default();
+                // A session with a Send later prompt waiting is idle by
+                // definition and is not collected (review w11-4): the kill
+                // deleted the prompt with the row, silently.
+                let queued = sessions_with_queued_prompts(&s);
+                let mut rows = s.list_all_sessions().unwrap_or_default();
+                rows.retain(|r| !queued.contains(&r.id));
                 let controller = s.get_controller().ok().flatten();
                 // One hidden/local rule for every host loop (hub-ops F6):
                 // a hidden row's sessions are never a kill target.
@@ -365,6 +396,15 @@ pub async fn sweep_with(
             }
         };
         for p in plan(&rows, cfg, controller.as_ref(), &reachable, now) {
+            // A kill that could not be completed is not tried again on
+            // every sweep (review w11-8): each try wrote two events, 576 a
+            // day, which pushed the session's history out of its timeline.
+            if store
+                .lock()
+                .is_ok_and(|s| failed_lately(&s, p.session_id, now))
+            {
+                continue;
+            }
             acted.insert(p.session_id);
             let via_claude = match p.action {
                 GcAction::Kill => false,
@@ -408,12 +448,12 @@ pub async fn sweep_with(
                 {
                     continue;
                 }
-                if let Err(e) = s.insert_session_event(p.session_id, "gc_killed", Some(&detail)) {
-                    tracing::warn!(
-                        session_id = p.session_id,
-                        error = %e,
-                        "[gc] session_event insert failed"
-                    );
+                // A plain kill reaps the row, so its event is written
+                // first. A safe-kill request leaves the row: its event is
+                // written once the request went out, so a request that
+                // failed does not read "gc_killed" (review w11-8).
+                if !via_claude {
+                    note_gc_killed(&s, p.session_id, &detail);
                 }
             }
             let result = if via_claude {
@@ -422,7 +462,12 @@ pub async fn sweep_with(
                 exec.kill(&p.host_alias, &p.tmux_name).await
             };
             match result {
-                Ok(()) if via_claude => report.safe_kill_requested += 1,
+                Ok(()) if via_claude => {
+                    if let Ok(s) = store.lock() {
+                        note_gc_killed(&s, p.session_id, &detail);
+                    }
+                    report.safe_kill_requested += 1;
+                }
                 Ok(()) => report.killed += 1,
                 Err(e) => {
                     report.failed += 1;
@@ -644,6 +689,13 @@ pub async fn maybe_sweep(store: &Arc<Mutex<Store>>, ssh: &Arc<SshClient>) -> Opt
     let cfg = {
         let s = store.lock().ok()?;
         let cfg = GcConfig::from_store(&s);
+        // `gc.sweep_interval_secs = 0` is "off", as the setting says
+        // (review w11-5). Read as an interval it made every pass due: all
+        // retention deletes, the idle killer and auto-tidy on each
+        // reconcile tick.
+        if cfg.sweep_interval_secs == 0 {
+            return None;
+        }
         // Pause all (redesign 8.1) stops every GC write, retention included.
         if !crate::service::loops::gate_in("gc", &s, Some(cfg.period())) {
             return None;

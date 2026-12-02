@@ -232,8 +232,9 @@ pub struct Candidate {
     pub row_failures: u32,
     /// The [`EVENT_SKIPPED`] details already written this loss episode.
     pub skipped: Vec<String>,
-    /// An [`EVENT_DEFERRED`] was already written this loss episode.
-    pub deferred_noted: bool,
+    /// The reasons ([`defer_word`]) of the [`EVENT_DEFERRED`] events
+    /// already written this loss episode.
+    pub deferred_noted: Vec<String>,
     /// The host is active and reachable.
     pub host_ready: bool,
     /// The host's health sample was taken after `lost_at`, or the host
@@ -766,6 +767,20 @@ fn candidates(s: &Store, cfg: &AutoRestoreConfig, now: i64) -> Option<Vec<Candid
     Some(
         rows.iter()
             .filter(|r| eligible(r, controller.as_ref()))
+            // A Control that was moved off this row's host is superseded
+            // (review w10-2): its token is revoked and another Control
+            // runs. Resumed when the host came back, it was a second
+            // `fleet-operator` whose every MCP call failed. A person's
+            // Restore still brings it back; the tick does not.
+            .filter(|r| {
+                let is_operator = operator
+                    .as_ref()
+                    .is_some_and(|o| o.host_alias == r.host_alias && o.tmux_name == r.tmux_name);
+                is_operator
+                    || s.count_session_events_since(r.id, &[EVENT_OPERATOR_MOVED], 0)
+                        .unwrap_or(0)
+                        == 0
+            })
             .map(|r| {
                 let lost_at = r.lost_at.unwrap_or(now);
                 let host = hosts.iter().find(|h| h.alias == r.host_alias);
@@ -838,9 +853,11 @@ fn candidates(s: &Store, cfg: &AutoRestoreConfig, now: i64) -> Option<Vec<Candid
                         .session_event_details_since(r.id, EVENT_SKIPPED, lost_at)
                         .unwrap_or_default(),
                     deferred_noted: s
-                        .count_session_events_since(r.id, &[EVENT_DEFERRED], lost_at)
-                        .unwrap_or(0)
-                        > 0,
+                        .session_event_details_since(r.id, EVENT_DEFERRED, lost_at)
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|d| defer_word(d).to_string())
+                        .collect(),
                     host_ready: host.is_some_and(|h| h.reachable),
                     sampled_since_loss: host
                         .is_some_and(|h| h.health_at.is_none_or(|at| at > lost_at)),
@@ -859,6 +876,12 @@ fn candidates(s: &Store, cfg: &AutoRestoreConfig, now: i64) -> Option<Vec<Candid
             })
             .collect(),
     )
+}
+
+/// PURE: the reason at the head of a deferral's detail (`move:calm: Jev: …`
+/// → `move`, `cpu_saturated` → itself).
+fn defer_word(detail: &str) -> &str {
+    detail.split([':', ' ']).next().unwrap_or(detail)
 }
 
 /// Write one attempt's event. Best-effort, like every timeline write.
@@ -973,7 +996,10 @@ pub async fn run_with(
             }
             Action::Defer(detail) => {
                 report.deferred += 1;
-                if !c.deferred_noted {
+                // One event per distinct reason an episode (review w10-6):
+                // with one per episode the timeline's last word stayed
+                // "cpu_saturated" for hours under a spent daily limit.
+                if !c.deferred_noted.iter().any(|w| w == defer_word(&detail)) {
                     tracing::info!(
                         host = %c.host_alias,
                         session = %c.tmux_name,
@@ -996,6 +1022,17 @@ pub async fn run_with(
                         }
                     }
                     Err(e) if not_now(&e) => {}
+                    // An SSH flap is the host's, not Control's (review
+                    // w10-4): forgiven as a batch row's is, and bounded by
+                    // the same per-episode count, instead of spending the
+                    // budget of the one session that goes first.
+                    Err(e)
+                        if codes::is_transport_failure(&e.code)
+                            && c.row_failures < TRANSPORT_GRACE_PER_EPISODE =>
+                    {
+                        tracing::info!(host = %c.host_alias, session = %c.tmux_name, error = %e.message, "[auto-restore] operator restart hit a transport failure; trying again");
+                        record(store, c.session_id, ROW_RESTORE_FAILED, &e.message);
+                    }
                     Err(e) => {
                         tracing::warn!(host = %c.host_alias, session = %c.tmux_name, error = %e.message, "[auto-restore] operator restart failed");
                         record(
@@ -1166,7 +1203,7 @@ mod tests {
             failed_attempts: 0,
             row_failures: 0,
             skipped: vec![],
-            deferred_noted: false,
+            deferred_noted: Vec::new(),
             host_ready: true,
             sampled_since_loss: true,
             load: None,
@@ -1534,6 +1571,8 @@ mod tests {
         /// Every row of the batch fails with this code (the batch itself
         /// answers).
         row_fails_with: Option<&'static str>,
+        /// `restart_operator` fails with this code.
+        operator_fails_with: Option<&'static str>,
     }
 
     #[async_trait]
@@ -1564,6 +1603,9 @@ mod tests {
         }
         async fn restart_operator(&self, _host: &str, tmux: &str) -> Result<i64, IpcError> {
             self.restarted.lock().unwrap().push(tmux.to_string());
+            if let Some(code) = self.operator_fails_with {
+                return Err(IpcError::new(code, "boom"));
+            }
             Ok(42)
         }
         async fn queue_note(&self, id: i64, body: String) -> Result<(), IpcError> {
@@ -2116,6 +2158,90 @@ mod tests {
             .1
             .starts_with("[fleet] Your session was restarted automatically"));
         assert_eq!(events(&store, ids[0]).len(), 1);
+    }
+
+    /// Review w10-4: an SSH flap during Control's restart is forgiven as a
+    /// batch row's is, a bounded number of times.
+    #[tokio::test]
+    async fn a_transport_failure_of_the_operators_restart_spends_no_budget_at_first() {
+        let now = crate::store::now_unix();
+        let (store, ids) = store_with(&[("fleet-operator", "process_died")], now - 120);
+        crate::service::operator::set_operator_ref(
+            &store.lock().unwrap(),
+            &crate::service::operator::OperatorRef {
+                host_alias: "h".into(),
+                tmux_name: "fleet-operator".into(),
+            },
+        )
+        .unwrap();
+        let fake = Fake {
+            operator_fails_with: Some(codes::E_SSH_TIMEOUT),
+            ..Default::default()
+        };
+        for _ in 0..TRANSPORT_GRACE_PER_EPISODE {
+            let r = run_with(&store, &fake, &NoAdvice, &CFG, now).await;
+            assert_eq!(r.failed, 0);
+        }
+        assert!(events(&store, ids[0]).is_empty(), "no attempt was spent");
+        let flaps = store
+            .lock()
+            .unwrap()
+            .count_session_events_since(ids[0], &[ROW_RESTORE_FAILED], 0)
+            .unwrap();
+        assert_eq!(flaps, TRANSPORT_GRACE_PER_EPISODE);
+        // Past the grace it is an attempt like any other.
+        let r = run_with(&store, &fake, &NoAdvice, &CFG, now).await;
+        assert_eq!(r.failed, 1);
+        assert!(events(&store, ids[0])
+            .iter()
+            .any(|(k, _)| k == EVENT_FAILED));
+    }
+
+    /// Review w10-2: the row Control was moved away from is not resumed by
+    /// the tick when its host comes back.
+    #[tokio::test]
+    async fn a_control_that_was_moved_away_is_not_resumed() {
+        let now = crate::store::now_unix();
+        let (store, ids) = store_with(&[("fleet-operator", "process_died")], now - 120);
+        event_at(
+            &store,
+            ids[0],
+            EVENT_OPERATOR_MOVED,
+            "h -> other",
+            now - 3_600,
+        );
+        let fake = Fake::default();
+        let r = run_with(&store, &fake, &NoAdvice, &CFG, now).await;
+        assert_eq!(r.restored, 0);
+        assert!(fake.restored.lock().unwrap().is_empty());
+        assert!(fake.restarted.lock().unwrap().is_empty());
+        assert!(events(&store, ids[0]).is_empty(), "nothing was planned");
+    }
+
+    /// Review w10-6: a later, different hold is written too; the same one
+    /// is still written once.
+    #[tokio::test]
+    async fn a_second_reason_to_defer_is_recorded() {
+        assert_eq!(defer_word("move:calm: Jev: better on calm"), "move");
+        assert_eq!(defer_word(DEFER_CPU), DEFER_CPU);
+        let now = crate::store::now_unix();
+        let (store, ids) = store_with(&[("a", "process_died")], now - 120);
+        event_at(&store, ids[0], EVENT_DEFERRED, DEFER_CPU, now - 60);
+        short_of_memory(&store, now);
+        let fake = Fake::default();
+        for _ in 0..3 {
+            run_with(&store, &fake, &NoAdvice, &CFG, now).await;
+        }
+        let mut details = store
+            .lock()
+            .unwrap()
+            .session_event_details_since(ids[0], EVENT_DEFERRED, 0)
+            .unwrap();
+        details.sort();
+        assert_eq!(
+            details,
+            vec![DEFER_CPU.to_string(), DEFER_MEMORY_LOW.to_string()]
+        );
     }
 
     fn stranded_at(silent_for: Option<i64>, attempts: u32) -> Stranded {

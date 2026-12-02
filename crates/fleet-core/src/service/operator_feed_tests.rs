@@ -73,6 +73,34 @@ fn each_reported_kind_is_classified_and_the_rest_are_not() {
         classify("auto_restore_skipped", Some("budget_spent")),
         Some(What::NotRestorable)
     );
+    // Review w10-5: one failed attempt is not "needs a Restore", and a
+    // restore held for its account is said; a load deferral is not.
+    assert_eq!(
+        classify("auto_restore_failed", Some("host_reboot: timed out")),
+        Some(What::RestoreRetrying)
+    );
+    assert!(!What::RestoreRetrying.needs_control());
+    assert_eq!(
+        classify("auto_restore_deferred", Some("account_forbidden")),
+        Some(What::RestoreWaits("account_forbidden".into()))
+    );
+    assert!(What::RestoreWaits("account_forbidden".into()).needs_control());
+    assert_eq!(
+        classify("auto_restore_deferred", Some("daily_limit")),
+        Some(What::RestoreWaits("daily_limit".into()))
+    );
+    assert!(!What::RestoreWaits("daily_limit".into()).needs_control());
+    assert_eq!(
+        classify("auto_restore_deferred", Some("cpu_saturated")),
+        None
+    );
+    assert_eq!(
+        classify(
+            "auto_restore_deferred",
+            Some("move:calm: Jev: better on calm")
+        ),
+        None
+    );
     assert_eq!(
         classify("pr_ci_failed", Some("https://x/pr/1")),
         Some(What::CiFailing)
@@ -81,6 +109,10 @@ fn each_reported_kind_is_classified_and_the_rest_are_not() {
     assert_eq!(classify("prompt_sent", None), None);
     assert_eq!(classify("mcp_call", None), None);
     for k in KINDS {
+        // A deferral is reported by its reason, not by its kind.
+        if k == crate::service::auto_restore::EVENT_DEFERRED {
+            continue;
+        }
         assert!(
             classify(k, Some("permission_prompt")).is_some(),
             "{k} is read but never reported"

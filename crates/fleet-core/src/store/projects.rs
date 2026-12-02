@@ -659,6 +659,20 @@ impl Store {
         rows.collect()
     }
 
+    /// How many sessions hold `worktree_id` for a delete: the running ones,
+    /// and the lost ones a Restore would start in it again (review w11-6).
+    /// A row fleet or a person killed is not waiting for its tree.
+    pub fn sessions_holding_worktree(&self, worktree_id: i64) -> Result<i64, rusqlite::Error> {
+        self.conn
+            .prepare_cached(
+                "SELECT COUNT(*) FROM sessions
+                  WHERE worktree_id=?1
+                    AND (status='running'
+                         OR (lost_at IS NOT NULL AND COALESCE(lost_reason, '') != 'killed'))",
+            )?
+            .query_row(rusqlite::params![worktree_id], |row| row.get(0))
+    }
+
     pub fn alive_sessions_for_worktree(
         &self,
         worktree_id: i64,
@@ -1571,6 +1585,36 @@ fn rename_config_inputs(config: &str, from: &str, into: &str) -> Option<String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review w11-6: a worktree is held by its running sessions and by the
+    /// lost ones a Restore would start in it; a killed row holds nothing.
+    #[test]
+    fn a_lost_session_still_holds_its_worktree_and_a_killed_one_does_not() {
+        let s = Store::open_in_memory().unwrap();
+        s.upsert_host("local").unwrap();
+        let pid = s.upsert_project("o", "r", "/p/o/r").unwrap();
+        let wid = s
+            .upsert_worktree(pid, "a", "/p/o/r/.worktrees/a", Some("a"))
+            .unwrap();
+        let id = s
+            .upsert_session("a", "local", Some(pid), Some(wid), 1, 1, "running", None)
+            .unwrap();
+        assert_eq!(s.sessions_holding_worktree(wid).unwrap(), 1);
+        let lose = |reason: &str| {
+            s.conn
+                .execute(
+                    "UPDATE sessions SET status = 'ghost', lost_at = 5, lost_reason = ?2 \
+                     WHERE id = ?1",
+                    rusqlite::params![id, reason],
+                )
+                .unwrap();
+        };
+        lose("host_reboot");
+        assert!(s.alive_sessions_for_worktree(wid).unwrap().is_empty());
+        assert_eq!(s.sessions_holding_worktree(wid).unwrap(), 1);
+        lose("killed");
+        assert_eq!(s.sessions_holding_worktree(wid).unwrap(), 0);
+    }
 
     /// The merge's column list against the schema itself: every column that
     /// is named as a project id or is a foreign key to `projects` must be

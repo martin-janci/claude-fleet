@@ -9477,6 +9477,40 @@ mod env_launch {
         assert!(body.contains("export A='2'"), "{body}");
     }
 
+    /// Review w10-1: a restart of a row lost to a reboot brings the row
+    /// back itself. The reconcile pass will not: the tmux session a restart
+    /// starts is never the one the row tracked.
+    #[tokio::test]
+    async fn a_restart_revives_a_row_lost_to_a_reboot() {
+        for reason in ["host_reboot", "tmux_server_gone"] {
+            let h = Harness::new();
+            let name = "dev-env-reboot";
+            let row = new_session(h.args(name, None), &h.store, &h.ssh, &h.reg)
+                .await
+                .expect("create");
+            h.store
+                .lock()
+                .unwrap()
+                .conn_ref()
+                .execute(
+                    "UPDATE sessions SET status = 'ghost', lost_at = ?2, lost_reason = ?3, \
+                     created_at = 777 WHERE id = ?1",
+                    rusqlite::params![row.id, crate::store::now_unix() - 600, reason],
+                )
+                .unwrap();
+            let restart = serde_json::from_value(serde_json::json!({
+                "host_alias": "h", "name": name
+            }))
+            .unwrap();
+            let back = restart_session(restart, &h.store, &h.ssh)
+                .await
+                .expect("restart");
+            assert_eq!(back.status, "running", "{reason}");
+            assert_eq!(back.lost_at, None, "{reason}");
+            assert_eq!(back.lost_reason, None, "{reason}");
+        }
+    }
+
     #[tokio::test]
     async fn an_unresolved_reference_refuses_the_create_and_starts_no_tmux_session() {
         let h = Harness::new();
