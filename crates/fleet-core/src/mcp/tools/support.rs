@@ -1106,29 +1106,94 @@ pub(super) fn normalize_tags(tags: Vec<String>) -> Result<Vec<String>, McpError>
 /// own addressing arguments; falls back to the registered controller (the
 /// desktop / orchestrating agent). `None` when nothing resolves — the row
 /// is then skipped rather than attached to the wrong session.
-pub(super) fn find_audit_session(store: &Store, args: Option<&JsonObject>) -> Option<i64> {
+///
+/// Two fences, both because this runs BEFORE every gate in `call_tool`:
+///
+/// * a session the arguments name takes the row only when the caller's
+///   [`ViewScope`](crate::service::view_scope::ViewScope) sees it (review
+///   w44-2). A refused call otherwise wrote into the timeline of a session
+///   the caller was told does not exist, and 500 of them pushed every real
+///   event out of it;
+/// * the controller fallback is the fleet's own timeline, so only the
+///   master, a fleet admin's device, Control and a per-host token (the
+///   host's own agents) write there (review w44-1). Another person's
+///   session-less calls are in the log line `audit()` writes, not on a
+///   timeline somebody else reads.
+pub(super) fn find_audit_session(
+    store: &Store,
+    args: Option<&JsonObject>,
+    caller: &Caller,
+) -> Option<i64> {
     let by_id = |key: &str| args.and_then(|a| a.get(key)).and_then(|v| v.as_i64());
-    if let Some(id) = by_id("session_id").or_else(|| by_id("from_session_id")) {
-        return Some(id);
-    }
-    if let Some(id) = by_id("source_session_id") {
-        return Some(id);
-    }
     let by_str = |key: &str| {
         args.and_then(|a| a.get(key))
             .and_then(|v| v.as_str())
             .map(str::to_string)
     };
-    if let (Some(host), Some(name)) = (
-        by_str("host_alias"),
-        by_str("tmux_name").or_else(|| by_str("name")),
-    ) {
-        if let Ok(Some(row)) = store.get_session(&name, &host) {
+    let named = match by_id("session_id")
+        .or_else(|| by_id("from_session_id"))
+        .or_else(|| by_id("source_session_id"))
+    {
+        Some(id) => store.get_session_by_id(id).ok().flatten(),
+        None => match (
+            by_str("host_alias"),
+            by_str("tmux_name").or_else(|| by_str("name")),
+        ) {
+            (Some(host), Some(name)) => store.get_session(&name, &host).ok().flatten(),
+            _ => None,
+        },
+    };
+    if let Some(row) = named {
+        // Fail closed: a scope that cannot be built sees nothing.
+        let sees = caller
+            .view_scope(store)
+            .is_ok_and(|v| v.sees_session_row(&row).is_visible());
+        if sees {
             return Some(row.id);
         }
     }
+    let fleet_voice = caller.host_alias.is_some()
+        || caller.is_operator()
+        || caller.is_master_or_fleet_admin_device();
+    if !fleet_voice {
+        return None;
+    }
     let (host, name) = store.get_controller().ok().flatten()?;
     store.get_session(&name, &host).ok().flatten().map(|r| r.id)
+}
+
+/// May this caller make `row` the fleet's controller (review w44-1)?
+///
+/// The controller is one fleet-wide record: the session-less audit rows land
+/// on its timeline, and kill / GC / auto-restore / account switch all step
+/// around it. So reaching the row (`drive`) is not enough:
+///
+/// * the master and a fleet admin's own device may, for any row they reach;
+/// * a per-host token (the agent inside the session) may when the row is the
+///   hub owner's, or the hub has one person;
+/// * any other person may only for a row they OWN (no grant confers it), and
+///   only when they are the hub's owner or its one person.
+pub(super) fn may_register_controller(
+    store: &Store,
+    caller: &Caller,
+    row: &crate::store::SessionRow,
+) -> Result<bool, IpcError> {
+    if caller.is_master_or_fleet_admin_device() {
+        return Ok(true);
+    }
+    let sole = store.sole_enabled_person()?;
+    let owner = store.personal_owner_id()?;
+    let rows_person_is_the_hubs =
+        sole.is_some() || (owner.is_some() && row.owner_person_id == owner);
+    if caller.host_alias.is_some() {
+        return Ok(rows_person_is_the_hubs);
+    }
+    let Some(me) = caller.person() else {
+        return Ok(false);
+    };
+    let mine =
+        row.owner_person_id == Some(me) || (row.owner_person_id.is_none() && sole == Some(me));
+    Ok(mine && (sole == Some(me) || owner == Some(me)))
 }
 
 /// Persist an audit row for a tool call into `session_events` (kind
@@ -1188,7 +1253,7 @@ pub(super) fn persist_audit(
         return;
     }
     let Ok(s) = store.lock() else { return };
-    let Some(session_id) = find_audit_session(&s, args) else {
+    let Some(session_id) = find_audit_session(&s, args, caller) else {
         return;
     };
     let summary = guard::redact_args(args);
@@ -2185,6 +2250,23 @@ impl FleetTools {
                 }
             }
         }
+    }
+
+    /// The host fence of a HOST-addressed tool, both halves: a per-host
+    /// token reaches its own host ([`require_host`]), and a device bound to
+    /// an org reaches that org's hosts
+    /// ([`require_bound_client_sees_host`]). Review w44-4: the lost-and-found
+    /// tools and `list_host_worktrees` had only the first, so a bound device
+    /// made the hub scan, probe and write on another org's host.
+    pub(super) fn require_host_reach(
+        &self,
+        caller: &Caller,
+        host: &str,
+        what: &str,
+    ) -> Result<(), McpError> {
+        require_host(caller, host, what)?;
+        let s = lock(&self.store).map_err(to_mcp_err)?;
+        require_bound_client_sees_host(&s, caller, host)
     }
 
     /// Resolve a session-addressed tool's target (MCP-6) to the stored

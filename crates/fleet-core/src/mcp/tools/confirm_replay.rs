@@ -71,6 +71,17 @@ pub fn expired_note(tool: &str, summary: &str) -> String {
     )
 }
 
+/// PURE: the note Control is queued when the hub stops with its card still
+/// unanswered (review w49-3): the request is in memory only, so the card is
+/// gone after the start. A crash writes none; nothing covers that.
+pub fn stopped_note(tool: &str, summary: &str) -> String {
+    let call = one_line(&format!("{tool} {summary}"), 200);
+    format!(
+        "[fleet] the hub restarted: {call} — its card is gone and nothing ran. \
+         Ask again if it still matters."
+    )
+}
+
 /// The nonce an `E_CONFIRM_REQUIRED` result carries, if this is one.
 pub(super) fn confirm_nonce_of(result: &CallToolResult) -> Option<String> {
     if !result.is_error.unwrap_or(false) {
@@ -117,6 +128,11 @@ impl FleetTools {
                     this.note_operator(expired_note(&tool, &summary)).await;
                     return;
                 }
+                if answer == guard::ConfirmAnswer::HubStopping {
+                    audit("confirm_replay", &format!("tool={tool} hub_stopping=true"));
+                    this.note_operator_at_stop(&stopped_note(&tool, &summary));
+                    return;
+                }
                 let approved = answer == guard::ConfirmAnswer::Approved;
                 let outcome = if approved {
                     let args = request.arguments.get_or_insert_with(Default::default);
@@ -155,6 +171,25 @@ impl FleetTools {
         })
     }
 
+    /// [`Self::note_operator`] for a hub that is stopping: the note goes
+    /// straight into the deferred queue's table, with no attempt to type it
+    /// now (no ssh while the hub winds down, and nothing left half sent).
+    /// It is typed at Control's next idle moment after the start.
+    fn note_operator_at_stop(&self, note: &str) {
+        let Ok(s) = lock(&self.store) else { return };
+        let Some(session_id) = crate::service::operator::operator_ref(&s).and_then(|o| {
+            s.get_session(&o.tmux_name, &o.host_alias)
+                .ok()
+                .flatten()
+                .map(|r| r.id)
+        }) else {
+            return;
+        };
+        if let Err(e) = s.insert_deferred_prompt(session_id, note, crate::store::now_unix()) {
+            tracing::warn!(session_id, "the hub-stopping note was not queued: {e}");
+        }
+    }
+
     /// Queue `note` for Control's next idle moment (the deferred queue, as
     /// the auto-restore note is). Best-effort: no operator, no note.
     async fn note_operator(&self, note: String) {
@@ -190,6 +225,17 @@ impl FleetTools {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_stopped_note_is_fleets_and_names_the_call() {
+        let n = stopped_note("new_session", "host=h name=x");
+        assert!(
+            n.starts_with("[fleet] the hub restarted: new_session host=h name=x"),
+            "{n}"
+        );
+        assert!(n.contains("nothing ran"), "{n}");
+        assert!(crate::service::prompt_origin::is_fleet_prompt(&n));
+    }
 
     #[test]
     fn the_notes_say_what_was_answered_and_what_came_of_it() {

@@ -1607,6 +1607,11 @@ impl ReviewRunner {
 #[async_trait::async_trait]
 impl AgentRunner for ReviewRunner {
     async fn run(&self, job: &AgentJobRow, rule: Option<&AgentRuleRow>) -> RunOutcome {
+        if rule.is_some() {
+            if let Some(done) = super::already_acted(&self.store, job) {
+                return done;
+            }
+        }
         match rule {
             None => skipped("the rule was revoked"),
             Some(rule) if job.trigger == debate::TRIGGER => self.debate(job, rule).await,

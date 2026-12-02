@@ -72,6 +72,49 @@ pub(crate) fn safe_rel_for(rel: &str, windows: bool) -> bool {
             .all(|c| !c.is_empty() && c != "." && c != ".." && (!windows || windows_name_ok(c)))
 }
 
+/// Whether this machine's usual filesystem holds `Makefile` and `makefile`
+/// as ONE file: macOS (APFS by default) and Windows.
+pub(crate) const CASE_INSENSITIVE: bool = cfg!(any(windows, target_os = "macos"));
+
+/// The paths that cannot live side by side on a case-insensitive local
+/// filesystem (review w48-3): every path with a component (a folder on the
+/// way, or the file itself) that another path spells differently in case
+/// only. `Makefile` and `makefile` on the remote, or a remote `README.md`
+/// beside a local `Readme.md`, are one file locally: writing the second one
+/// answered with the first one's stat, so it was downloaded and parked on
+/// every pass, and deleting the local one to "make room" read as a deletion
+/// to carry to the host. Such paths stay where they are and are counted as
+/// skipped, like a name Windows cannot hold.
+///
+/// PURE, with nothing of the platform in it, so it is tested everywhere;
+/// the pass asks only where [`CASE_INSENSITIVE`] holds.
+pub(crate) fn case_clashes<'a>(paths: impl Iterator<Item = &'a String>) -> HashSet<String> {
+    let paths: Vec<&String> = paths.collect();
+    // Every prefix that ends at a component boundary, the whole path too.
+    let prefixes = |p: &'a str| {
+        p.match_indices('/')
+            .map(move |(i, _)| &p[..i])
+            .chain(std::iter::once(p))
+    };
+    let mut spellings: HashMap<String, HashSet<&str>> = HashMap::new();
+    for p in &paths {
+        for pre in prefixes(p.as_str()) {
+            spellings.entry(pre.to_lowercase()).or_default().insert(pre);
+        }
+    }
+    paths
+        .into_iter()
+        .filter(|p| {
+            prefixes(p.as_str()).any(|pre| {
+                spellings
+                    .get(&pre.to_lowercase())
+                    .is_some_and(|s| s.len() > 1)
+            })
+        })
+        .cloned()
+        .collect()
+}
+
 /// Whether Windows can create a file or folder named `c`: none of
 /// `<>:"|?*` or a control character, no trailing dot or space, and not a
 /// reserved device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`,
@@ -549,6 +592,32 @@ mod tests {
         ] {
             assert!(safe_rel_for(ok, true), "{ok}");
         }
+    }
+
+    /// Review w48-3: names that differ only in case, at any depth.
+    #[test]
+    fn case_clashes_are_paths_one_case_insensitive_folder_cannot_hold() {
+        let set = |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
+        let clash = |v: &[&str]| {
+            let owned = set(v);
+            let mut out: Vec<String> = case_clashes(owned.iter()).into_iter().collect();
+            out.sort();
+            out
+        };
+        assert_eq!(
+            clash(&["Makefile", "makefile", "src/a.c"]),
+            set(&["Makefile", "makefile"])
+        );
+        // A folder spelled two ways takes everything below both spellings.
+        assert_eq!(
+            clash(&["Src/a.c", "src/b.c", "docs/x.md"]),
+            set(&["Src/a.c", "src/b.c"])
+        );
+        // The same path seen on both sides is one spelling, not a clash;
+        // a file and a folder of one name are another matter and not this.
+        assert!(clash(&["README.md", "README.md", "a/b", "a/c"]).is_empty());
+        // Non-ASCII case pairs fold too.
+        assert_eq!(clash(&["Ärger.txt", "ärger.txt"]).len(), 2);
     }
 
     #[test]

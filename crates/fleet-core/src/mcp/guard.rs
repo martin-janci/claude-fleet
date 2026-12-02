@@ -2265,6 +2265,10 @@ pub const NOT_FOR_HOST_TOKENS: &[&str] = &[
     // host's Claude proves no person.
     "control_auto_continue",
     "diagnose",
+    // Starting Control, and where it runs and under which account: the
+    // fleet admin's (review w44-3).
+    "ensure_operator",
+    "operator_status",
 ];
 
 // --- legacy name lists -------------------------------------------------------
@@ -2553,6 +2557,11 @@ pub enum ConfirmAnswer {
     /// Nobody answered within [`CONFIRM_TTL`] (review w04-3): the card is
     /// gone and nothing ran, so Control must hear it rather than wait on.
     Expired,
+    /// The hub is stopping with the card unanswered (review w49-3): the
+    /// request lives in memory only, so after the start there is no card
+    /// and nothing will run. Control was told not to retry, and hears this
+    /// instead of waiting for good.
+    HubStopping,
 }
 
 /// What fleet does with an answered confirmation of the operator's (F1):
@@ -2912,6 +2921,38 @@ impl PendingConfirms {
     }
 }
 
+impl PendingConfirms {
+    /// The hub is stopping: end every unanswered request that carries a
+    /// replay with [`ConfirmAnswer::HubStopping`], and wait for the notes
+    /// that writes (the caller bounds the wait). The requests are gone
+    /// afterwards, as they would be after the restart anyway. A crash stays
+    /// uncovered: nothing runs then.
+    pub async fn end_for_stop(&self) {
+        let runs: Vec<ConfirmReplay> = {
+            let mut entries = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut runs = Vec::new();
+            entries.retain(|_, p| {
+                if !p.waiting() {
+                    return true;
+                }
+                match p.replay.take() {
+                    Some(run) => {
+                        runs.push(run);
+                        false
+                    }
+                    None => true,
+                }
+            });
+            runs
+        };
+        futures_util::future::join_all(runs.into_iter().map(|run| run(ConfirmAnswer::HubStopping)))
+            .await;
+    }
+}
+
 /// Drop the requests past [`CONFIRM_TTL`]. An unanswered one that carries
 /// a replay is told [`ConfirmAnswer::Expired`] (review w04-3), so Control —
 /// told "do not retry, fleet runs it and tells you" — hears that nobody
@@ -3187,6 +3228,10 @@ pub fn strip_marker(text: &str) -> &str {
 /// never persisted, only their length.
 /// `initial_prompt` and `brief` (work graph) may carry third-party ticket text.
 /// `note` is a person's words (`review_request`'s ask, a decline's reason).
+/// `draft`, `ask`, `line`, `question`, `text` and `why` are a person's words
+/// too: an unsent prompt and what they asked about it (`session_prompt_tune`,
+/// `session_context_help`, `ask`), and what they typed to Control
+/// (`control_route`, `control_journal`) — review w45-1.
 const REDACT_KEYS: &[&str] = &[
     "prompt",
     "body",
@@ -3195,6 +3240,12 @@ const REDACT_KEYS: &[&str] = &[
     "initial_prompt",
     "brief",
     "note",
+    "draft",
+    "ask",
+    "line",
+    "question",
+    "text",
+    "why",
 ];
 /// Argument keys dropped from the summary entirely: a confirmation nonce is
 /// a one-time credential and must not land in the timeline, and `value` is
@@ -3223,8 +3274,11 @@ pub(crate) const SKIP_KEYS: &[&str] = &[
 /// which the top-level keys above cannot see into. `env` is `new_session`'s
 /// session-scope variables: their names and values are the session's own.
 /// `notes` is `review_notes`' array of a person's notes (bodies and quoted
-/// source lines): only `<N items>` is kept.
-const COUNT_KEYS: &[&str] = &["values", "args", "env", "notes"];
+/// source lines): only `<N items>` is kept. `history` is the person's recent
+/// prompts and `commands` the session's slash commands, sent beside a draft
+/// (`session_prompt_tune`, `session_context_help`): the first is their text,
+/// the second would fill the summary and push the identifiers out of it.
+const COUNT_KEYS: &[&str] = &["values", "args", "env", "notes", "history", "commands"];
 const SUMMARY_MAX_CHARS: usize = 240;
 
 /// Replace every character that could end a line downstream — see
@@ -3641,6 +3695,35 @@ mod tests {
                 log.lock().unwrap().push(answer);
             })
         })
+    }
+
+    /// Review w49-3: a hub that stops tells each unanswered card's replay,
+    /// once, and the cards are gone; an answered one is left to its answer.
+    #[tokio::test]
+    async fn a_stopping_hub_ends_its_unanswered_cards() {
+        let pc = PendingConfirms::new();
+        let waiting = pc.request_from("new_session", "host=h", "client:ux-agent", true);
+        let answered = pc.request_from("send_prompt", "s=1", "client:ux-agent", true);
+        let plain = pc.request("kill_session", "s=2", "client:phone");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let other = Arc::new(Mutex::new(Vec::new()));
+        assert!(pc.attach_replay(&waiting.nonce, recording(&log)));
+        assert!(pc.attach_replay(&answered.nonce, recording(&other)));
+        assert!(pc.answer(&answered.nonce, false));
+        pc.end_for_stop().await;
+        assert_eq!(*log.lock().unwrap(), vec![ConfirmAnswer::HubStopping]);
+        pc.end_for_stop().await;
+        assert_eq!(log.lock().unwrap().len(), 1, "told once");
+        // A card with no replay (a person's own call) is not this path's.
+        let left: Vec<String> = pc.pending_tools().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(left, vec![plain.nonce.clone()]);
+        for _ in 0..50 {
+            if !other.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(*other.lock().unwrap(), vec![ConfirmAnswer::Denied]);
     }
 
     /// Review w04-3: a card nobody answered in time tells its replay it
@@ -4222,6 +4305,52 @@ mod tests {
         assert!(out.contains("notes=<2 items>"), "{out}");
         assert!(out.contains("note=<30 chars>"), "{out}");
         assert!(out.contains("action=send"), "{out}");
+    }
+
+    /// Review w45-1: an unsent draft, what the person asked about it and what
+    /// they typed to Control reached the audit row word for word, under keys
+    /// the redaction list did not name.
+    #[test]
+    fn redact_args_never_keeps_a_draft_or_control_text() {
+        let tune = serde_json::json!({
+            "session_id": 12,
+            "draft": "rotate the prod-db password",
+            "ask": "make it shorter please",
+            "history": ["earlier prompt one", "earlier prompt two"],
+            "commands": ["/compact", "/review", "/deploy-prod"],
+        });
+        let out = redact_args(tune.as_object());
+        for leaked in ["prod-db", "shorter", "earlier prompt", "/deploy-prod"] {
+            assert!(!out.contains(leaked), "{leaked}: {out}");
+        }
+        assert!(out.contains("draft=<27 chars>"), "{out}");
+        assert!(out.contains("history=<2 items>"), "{out}");
+        assert!(out.contains("commands=<3 items>"), "{out}");
+        assert!(out.contains("session_id=12"), "{out}");
+
+        let help = serde_json::json!({
+            "session_id": 12,
+            "line": "error: token abc rejected",
+            "question": "what does this mean",
+        });
+        let out = redact_args(help.as_object());
+        assert!(
+            !out.contains("rejected") && !out.contains("what does"),
+            "{out}"
+        );
+
+        let control = serde_json::json!({
+            "action": "propose",
+            "text": "move billing to the new host",
+            "why": "because the old one is full",
+        });
+        let out = redact_args(control.as_object());
+        assert!(
+            !out.contains("billing") && !out.contains("old one"),
+            "{out}"
+        );
+        assert!(out.contains("action=propose"), "{out}");
+        assert!(out.contains("text=<28 chars>"), "{out}");
     }
 
     #[test]

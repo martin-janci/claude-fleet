@@ -595,3 +595,58 @@ fn a_feed_write_tells_the_persons_devices() {
         .count();
     assert_eq!(n, 2);
 }
+
+/// A device of `person` bound to an org that reads its own org only
+/// (`bound_sees_unassigned` off), and one that proves no person (w44-5).
+fn bound_device(store: &Mutex<Store>, person: Option<i64>) -> ViewScope {
+    let s = lock(store).unwrap();
+    let org = person.map(|_| {
+        let org = s.add_org("Bound Co", None, false).unwrap().id;
+        s.set_org_bound_sees_unassigned(org, false).unwrap();
+        org
+    });
+    Caller {
+        api: None,
+        host_alias: None,
+        client: Some(ClientRef {
+            id: 99,
+            name: "bound".into(),
+            trusted: true,
+            org_id: org,
+            person_id: person,
+        }),
+        mode: TokenMode::Full,
+        pane: None,
+        is_personal_owner: false,
+        is_fleet_admin: false,
+    }
+    .view_scope(&s)
+    .unwrap()
+}
+
+#[test]
+fn a_bound_device_lists_its_own_pin_and_nobody_pins_none() {
+    let st = store();
+    let (ada, _) = people(&st);
+    let phone = bound_device(&st, Some(ada));
+    let row = pin(
+        &st,
+        &phone,
+        &pin_args(block("dash.r42", "Release 4.2")),
+        None,
+    )
+    .unwrap();
+    assert_eq!(row.person_id, Some(ada));
+    assert_eq!(list(&st, &phone).unwrap().len(), 1);
+    assert!(get(&st, &phone, "dash.r42").unwrap().is_some());
+    feed(&st, &phone, &feed_args("build", "green"), true).unwrap();
+    assert_eq!(feeds(&st, &phone).unwrap().len(), 1);
+    assert!(unpin(&st, &phone, "dash.r42").unwrap());
+
+    let nobody = bound_device(&st, None);
+    let err = pin(&st, &nobody, &pin_args(block("dash.x", "X")), None).unwrap_err();
+    assert_eq!(err.code, codes::E_FORBIDDEN);
+    let err = feed(&st, &nobody, &feed_args("k", "v"), true).unwrap_err();
+    assert_eq!(err.code, codes::E_FORBIDDEN);
+    assert!(lock(&st).unwrap().pinned_dashboards().unwrap().is_empty());
+}

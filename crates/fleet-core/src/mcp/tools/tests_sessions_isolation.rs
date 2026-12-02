@@ -1355,7 +1355,14 @@ async fn run_matrix() {
     m.gated("dismiss_ghost_session", Reach::Drive, row).await;
     m.gated("adopt_session", Reach::Own, row).await;
     m.gated("lost_target", Reach::Own, row).await;
-    m.gated("register_self", Reach::Drive, row).await;
+    // `drive` to reach the row, and then the fleet-wide rule (review w44-1):
+    // on this shared hub the row is not the hub owner's, so its owner, a
+    // driver and its own agent are all refused past the gate.
+    m.at("register_self", Reach::Drive, row, |who| match who {
+        Who::Owner | Who::Driver | Who::HostPane => Out::Code(codes::E_FORBIDDEN),
+        other => tier(Reach::Drive, other),
+    })
+    .await;
     m.gated("new_bg_session", Reach::Drive, |fx, _| {
         json!({
             "host_alias": HOST,

@@ -247,6 +247,7 @@ struct Relays {
 /// excluded on top of what the host's adb server lists.
 async fn prepare_remote(
     host: &str,
+    serial: &str,
     tools: &Tools,
     remote: &Remote,
     taken: &[u16],
@@ -278,7 +279,30 @@ async fn prepare_remote(
     };
     adb::check_versions(adb::local_version(&tools.adb).await?, version)?;
     let mut s = remote.dialer.dial(host, ADB_SERVER_PORT).await?;
-    let mut used = adb::forwarded_ports(&mut s).await?;
+    let list = adb::list_forward(&mut s).await?;
+    // Leftovers of this device's earlier mirrors (review w46-1): the caller
+    // holds its claim and mirrors it nowhere, so a scrcpy forward under its
+    // serial belongs to a mirror that ended without its watcher. Best
+    // effort and bounded; a port that could not be freed stays "used".
+    let mut freed = Vec::new();
+    for port in adb::stale_scrcpy_forwards(&list, serial) {
+        if taken.contains(&port) {
+            continue;
+        }
+        let killed = tokio::time::timeout(CLEANUP_TIMEOUT, async {
+            let mut k = remote.dialer.dial(host, ADB_SERVER_PORT).await?;
+            adb::kill_forward(&mut k, serial, port).await
+        })
+        .await;
+        if matches!(killed, Ok(Ok(()))) {
+            tracing::info!(%host, port, "[mirror] removed a forward an earlier mirror left behind");
+            freed.push(port);
+        }
+    }
+    let mut used: Vec<u16> = adb::ports_of(&list)
+        .into_iter()
+        .filter(|p| !freed.contains(p))
+        .collect();
     used.extend_from_slice(taken);
     let forward = adb::free_forward_port(&used).ok_or_else(|| {
         IpcError::new(
@@ -420,7 +444,7 @@ impl Mirrors {
             Route::Local => None,
             Route::Ssh => {
                 let taken = self.forwards_on(&d.host);
-                Some(prepare_remote(&d.host, &tools, &remote, &taken).await?)
+                Some(prepare_remote(&d.host, &serial, &tools, &remote, &taken).await?)
             }
         };
         let ports = relays.as_ref().map(|r| SpawnPorts {

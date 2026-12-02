@@ -219,6 +219,40 @@ struct AuthState {
     rate: Arc<RateLimiter>,
 }
 
+/// How often one expired device's refusal is logged at info.
+const EXPIRED_LOG_EVERY_SECS: i64 = 600;
+
+/// Whether the "device token expired" line is due for `client` at `now`:
+/// the first time, and then once per [`EXPIRED_LOG_EVERY_SECS`]. Keyed by
+/// the client row, so the map holds at most one entry per paired device
+/// (and is emptied past 1024, which only costs one extra line each).
+fn expired_log_due(client: i64, now: i64) -> bool {
+    static LAST: std::sync::LazyLock<Mutex<std::collections::HashMap<i64, i64>>> =
+        std::sync::LazyLock::new(Default::default);
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    expired_log_due_in(&mut last, client, now)
+}
+
+fn expired_log_due_in(
+    last: &mut std::collections::HashMap<i64, i64>,
+    client: i64,
+    now: i64,
+) -> bool {
+    if last
+        .get(&client)
+        .is_some_and(|at| (0..EXPIRED_LOG_EVERY_SECS).contains(&(now - at)))
+    {
+        return false;
+    }
+    if last.len() >= 1024 {
+        last.clear();
+    }
+    last.insert(client, now);
+    true
+}
+
 /// Pull `token=<v>` out of a raw query string. Tokens are hex, so no
 /// percent-decoding is needed; anything else simply fails to match.
 fn query_token(query: Option<&str>) -> Option<&str> {
@@ -426,7 +460,14 @@ async fn authorize(
                 auth::device_token_expired(row, &rows.device_policy, now)
             };
             if expired {
-                tracing::info!(device = %client.name, "[mcp] device token expired; pair again");
+                // Once per device per `EXPIRED_LOG_EVERY_SECS`: a desktop
+                // left open past the limit keeps polling, and each request
+                // wrote this line (review w45-5).
+                if expired_log_due(client.id, now) {
+                    tracing::info!(device = %client.name, "[mcp] device token expired; pair again");
+                } else {
+                    tracing::debug!(device = %client.name, "[mcp] device token expired (repeat)");
+                }
                 return Err(StatusCode::UNAUTHORIZED);
             }
         }

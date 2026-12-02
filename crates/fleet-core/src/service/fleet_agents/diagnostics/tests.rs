@@ -690,3 +690,38 @@ fn a_simplify_finding_stands_in_for_severity_component_and_cause() {
     );
     assert!(own.get("effort").is_none());
 }
+
+/// Review w45-2: an upload cut at the client's cap covers less than the
+/// window asked for, and the answer says so instead of `more: false`.
+#[test]
+fn client_log_says_when_an_upload_covers_less_than_the_window() {
+    let logs = Mutex::new(ClientLogs::default());
+    let asked = client_log(&logs, &json!({ "minutes": 1440 }), NOW).unwrap();
+    let id = asked["request"].as_str().unwrap().to_string();
+    // A busy desktop: the cap's worth of lines, all from the last 5 minutes.
+    let lines: Vec<String> = (0..client_logs::UPLOAD_MAX_LINES)
+        .map(|i| format!("{}  INFO fleet::app: line {i}", stamp(NOW - 300)))
+        .collect();
+    assert!(client_logs::at_upload_cap(&lines));
+    let sent = LogPost {
+        id: Some(id),
+        lines: Some(lines),
+        app: None,
+    };
+    logs.lock().unwrap().post("master", sent, NOW + 20);
+    let got = client_log(
+        &logs,
+        &json!({ "minutes": 1440, "contains": "E_SSH" }),
+        NOW + 30,
+    )
+    .unwrap();
+    let c = &got["clients"][0];
+    assert_eq!(c["lines"].as_array().unwrap().len(), 0);
+    assert_eq!(c["covers_since"], json!(NOW - 300));
+    assert_eq!(
+        c["more"], true,
+        "no match in 5 minutes is not no match in 24 h"
+    );
+    // A short log is the whole log: nothing more to have.
+    assert!(!client_logs::at_upload_cap(&["one line".to_string()]));
+}

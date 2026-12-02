@@ -929,7 +929,8 @@ the Mac open the hub's URL.
   whenever it exits. `AbandonProcessGroup` keeps a reload or an upgrade from
   taking the tmux servers it started (systemd's `KillMode=process`), its
   `PATH` adds `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`, and
-  it logs to `~/Library/Logs/fleet-agent.log`. There is no system scope and
+  it logs to `~/Library/Logs/fleet-agent.log` (the agent cuts that file when
+  it passes 10 MiB and keeps its last 1 MiB in `fleet-agent.log.1`). There is no system scope and
   no update timer: the agent updates itself in-process. `fleet-agent status`
   reads launchd's state of the job and the agent's own last status line
   (`~/.local/state/fleet-agent/status`).
