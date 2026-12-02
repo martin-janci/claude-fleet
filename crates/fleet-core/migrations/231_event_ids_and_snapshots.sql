@@ -25,7 +25,18 @@
 -- sessions_release_refs_bd (w13-3, w34-2): see the trigger.
 --
 -- The rebuild and the ALTER are not idempotent, so the entry is guarded.
-CREATE TABLE session_events_231 (
+--
+-- The rebuild copies out and back rather than `ALTER TABLE … RENAME`: a
+-- rename re-parses every trigger in the schema and fails on any that names
+-- a column not there yet, which is the state of a branch-numbered database
+-- whose skipped main migrations (065's `stale_working_at`, 036's
+-- `lost_reason`) `repair_skipped_main_migrations` adds only after the
+-- pending ones ran, while a later rebuild of `sessions_row_version_bump`
+-- already names them.
+CREATE TEMP TABLE session_events_231 AS
+SELECT id, session_id, at, kind, detail, claude_session_id FROM session_events;
+DROP TABLE session_events;
+CREATE TABLE session_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   session_id INTEGER NOT NULL,
   at INTEGER NOT NULL,
@@ -33,10 +44,9 @@ CREATE TABLE session_events_231 (
   detail TEXT,
   claude_session_id TEXT
 );
-INSERT INTO session_events_231 (id, session_id, at, kind, detail, claude_session_id)
-SELECT id, session_id, at, kind, detail, claude_session_id FROM session_events;
-DROP TABLE session_events;
-ALTER TABLE session_events_231 RENAME TO session_events;
+INSERT INTO session_events (id, session_id, at, kind, detail, claude_session_id)
+SELECT id, session_id, at, kind, detail, claude_session_id FROM temp.session_events_231;
+DROP TABLE temp.session_events_231;
 CREATE INDEX idx_session_events_session ON session_events(session_id, at DESC);
 
 -- An empty table has no sequence row yet.
