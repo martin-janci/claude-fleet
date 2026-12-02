@@ -16,6 +16,7 @@ import { session } from './hosts_fixture';
 import type { ReviewItem, SessionTaskLink } from './work_view';
 import { hubStatus, STANDALONE, type HubStatus } from './hub';
 import { hubConnection } from './hub_connection';
+import { bumpWorkChanged } from './work';
 import { applyGrantChanges, resetAccessForTests, setMyGrants } from './access';
 
 const item = (over: Partial<ReviewItem> = {}): ReviewItem => ({
@@ -545,6 +546,40 @@ describe('WorkReview', () => {
     await fireEvent.keyDown(list, { key: 'y' });
     await flush();
     expect(calls('confirm_session_work')[0]).toMatchObject({ link_id: 50 });
+  });
+
+  // Review w26-7.
+  it('a refresh re-reads as many as were shown, keeps their ticks, and keeps the focus on its suggestion', async () => {
+    const many = Array.from({ length: 70 }, (_, i) =>
+      item({ review_id: `link:${100 + i}`, link_id: 100 + i, session_id: 8, session_name: 'web', task: { task_id: `item:${100 + i}`, key: `K-${i}`, title: `T${i}` } }),
+    );
+    pending = many;
+    handlers.work_review = (a) => {
+      const from = a.cursor ? Number(a.cursor) : 0;
+      const slice = pending.slice(from, from + 50);
+      return { items: slice, total: pending.length, next_cursor: from + 50 < pending.length ? String(from + 50) : null };
+    };
+    render(WorkReview, { props: { debounceMs: 0 } });
+    await flush();
+    expect(screen.getAllByTestId('work-review-item')).toHaveLength(50);
+    await fireEvent.click(screen.getByTestId('work-review-more'));
+    await flush();
+    expect(screen.getAllByTestId('work-review-item')).toHaveLength(70);
+    // Tick a row past the first page, and put the focus on the third row.
+    await fireEvent.click(screen.getAllByTestId('work-review-pick')[60]);
+    const list = screen.getAllByTestId('work-review-item')[0].parentElement!;
+    await fireEvent.keyDown(list, { key: 'j' });
+    await fireEvent.keyDown(list, { key: 'j' });
+    // Another device decides the first row; the list re-reads.
+    pending = many.slice(1);
+    bumpWorkChanged();
+    await new Promise((r) => setTimeout(r, 20));
+    await flush();
+    const rows = screen.getAllByTestId('work-review-item');
+    expect(rows).toHaveLength(69);
+    expect((screen.getAllByTestId('work-review-pick')[59] as HTMLInputElement).checked).toBe(true);
+    expect(rows.findIndex((r) => r.classList.contains('focused'))).toBe(1);
+    expect(rows[1].getAttribute('data-link-id')).toBe('102');
   });
 
   it('empty, and an older hub', async () => {

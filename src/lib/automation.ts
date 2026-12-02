@@ -68,11 +68,13 @@ export async function runsToday(nowMs: number = Date.now(), cap = 1000): Promise
   return { ok: true, value: out };
 }
 
-function inWords(secs: number): string {
-  if (secs < 60) return `${Math.max(0, Math.round(secs))}s`;
-  if (secs < 3600) return `${Math.round(secs / 60)}m`;
-  if (secs < 86400) return `${Math.round(secs / 3600)}h`;
-  return `${Math.round(secs / 86400)}d`;
+/** Floored, so a number never reaches the next unit's size ("60m", "24h";
+ *  review w30-5) and an age is never rounded up. */
+export function inWords(secs: number): string {
+  if (secs < 60) return `${Math.max(0, Math.floor(secs))}s`;
+  if (secs < 3600) return `${Math.floor(secs / 60)}m`;
+  if (secs < 86400) return `${Math.floor(secs / 3600)}h`;
+  return `${Math.floor(secs / 86400)}d`;
 }
 
 /** A built-in routine's line: "last run 3m ago · next in 5m", "paused",

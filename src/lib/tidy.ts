@@ -300,7 +300,7 @@ export function tidyDetail(
   if (c.reason === 'pr_merged_idle') facts.push('PR merged');
   if (c.key && c.item_status) facts.push(`${c.key} is ${c.item_status}`);
   if (c.branch) facts.push(`branch ${c.branch}`);
-  if (c.expires_at) facts.push(`stopped, expires in ${formatIdle(c.expires_at - nowSecs)}`);
+  if (c.expires_at) facts.push(`stopped, ${expiresWords(c.expires_at, nowSecs)}`);
   else facts.push(tidyEvidence(c, nowSecs));
   const why = `${tidyReasonLabel(c.reason)}: ${facts.join(', ')}.`;
   let what: string;
@@ -388,6 +388,14 @@ export function groupByReason(cands: TidyCandidate[]): { reason: string; items: 
   return [...groups.entries()]
     .sort((a, b) => (order.get(a[0]) ?? 99) - (order.get(b[0]) ?? 99))
     .map(([reason, items]) => ({ reason, items }));
+}
+
+/** When a stopped session's row goes: "expires in 2 d", and "expiring
+ *  now" once the time has passed (`formatIdle` clamps at "1 min", which
+ *  read as "expires 1 min" for good; review w30-6). */
+export function expiresWords(expiresAt: number, nowSecs: number = Math.floor(Date.now() / 1000)): string {
+  const left = expiresAt - nowSecs;
+  return left <= 0 ? 'expiring now' : `expires in ${formatIdle(left)}`;
 }
 
 /** "4 h", "2 d". */

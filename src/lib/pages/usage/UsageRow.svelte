@@ -75,7 +75,7 @@
   });
   const resetText = $derived.by(() => {
     if (!win || level === 'limit') return null;
-    if (win.resets_at !== null && win.resets_at <= now) return null;
+    if (win.resets_at != null && win.resets_at <= now) return null;
     const reset = formatReset(window, win.resets_at, now, locale, timeZone);
     const pace = showPace && left !== null
       ? paceLabel((100 - left) / 100, paceFraction(win.resets_at, now))

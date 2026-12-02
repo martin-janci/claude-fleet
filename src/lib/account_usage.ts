@@ -275,7 +275,9 @@ export function formatResetShort(
 
 /** Fraction (0..1) of the 7-day window elapsed, for the weekly pace tick. */
 export function paceFraction(resetsAt: number | null, now: number): number | null {
-  if (resetsAt === null) return null;
+  // `== null`: a hub strips null keys, so a missing reset is `undefined`
+  // here, and NaN would read as "on pace" (review w30-1).
+  if (resetsAt == null || !Number.isFinite(resetsAt)) return null;
   const f = (now - (resetsAt - WEEK_SECS)) / WEEK_SECS;
   return Math.min(1, Math.max(0, f));
 }
@@ -325,7 +327,7 @@ export function chipLabel(
   const left = leftPct(w);
   const level = severity(kind, severityLeft(w), w.resets_at, now, hasExtraUsage);
   const name = kind === 'weekly' ? 'weekly ' : '';
-  const reset = w.resets_at === null ? '' : ` · ${formatResetShort(kind, w.resets_at, now, locale, timeZone)}`;
+  const reset = w.resets_at == null ? '' : ` · ${formatResetShort(kind, w.resets_at, now, locale, timeZone)}`;
   if (fr === 'stale') {
     const glyph = level === 'low' || level === 'limit' ? '▲ ' : '';
     return `${glyph}${name}~${left}% left ◷${reset}`;
@@ -621,7 +623,7 @@ export function statusMessage(
     // Past-reset lines, one per window whose reset came after the last check.
     for (const kind of ['5h', 'weekly'] as const) {
       const w = windowOf(usage, kind);
-      if (!w || w.resets_at === null || now <= w.resets_at) continue;
+      if (!w || w.resets_at == null || !Number.isFinite(w.resets_at) || now <= w.resets_at) continue;
       const at = kind === '5h' ? clock(w.resets_at, locale, timeZone) : weekdayClock(w.resets_at, locale, timeZone);
       lines.push({
         kind: 'past_reset',

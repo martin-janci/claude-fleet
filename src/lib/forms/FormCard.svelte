@@ -5,7 +5,8 @@
   // ended, a one-line summary of the answers, the answers behind "Show
   // answers". `closed` shows only the receipt, for a form that left the row
   // (answered on the phone, withdrawn, expired).
-  import { onDestroy } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
+  import { hubConnection } from '../hub_connection';
   import FormWizard from './FormWizard.svelte';
   import SavedLaterLine from './SavedLaterLine.svelte';
   import { answerForm, declineForm, getForm, type FieldProblem, type FormView, type Values } from './forms';
@@ -45,12 +46,34 @@
     note = '';
     busy = false;
     later = false;
-    void getForm(id).then((r) => {
-      if (id !== formId) return;
-      if (r.ok) form = r.value;
-      else error = errorText(r.error);
-    });
+    void load(id);
   });
+
+  async function load(id: string) {
+    const r = await getForm(id);
+    if (id !== formId) return;
+    if (r.ok) {
+      form = r.value;
+      error = null;
+    } else if (!form) error = errorText(r.error);
+  }
+
+  // A read that failed while the hub link was away is tried again when the
+  // link returns (review w29-7): the card must not stay on its error with
+  // only Dismiss while the form still waits.
+  let linkState = $state(untrack(() => $hubConnection.state));
+  $effect(() => {
+    const now = $hubConnection.state;
+    const was = untrack(() => linkState);
+    linkState = now;
+    if (now === 'connected' && was !== 'connected' && untrack(() => form === null && error !== null)) {
+      void load(untrack(() => formId));
+    }
+  });
+  function retry() {
+    error = null;
+    void load(formId);
+  }
 
   // The clock the expiry line and the receipt's age read; a minute is the
   // finest either says.
@@ -65,10 +88,15 @@
 
   async function submit(values: Values) {
     if (blocked !== null) return;
+    // The card is one instance across sessions: an answer that returns
+    // after the person moved to another session's form belongs to the form
+    // it was sent for, not the one now shown (review w29-1).
+    const id = formId;
     busy = true;
     error = null;
     problems = [];
     const r = await answerForm(formId, values);
+    if (id !== formId) return;
     busy = false;
     wizard?.clearSecrets();
     if (r.ok) {
@@ -95,9 +123,11 @@
 
   async function decline() {
     if (blocked !== null) return;
+    const id = formId;
     busy = true;
     error = null;
     const r = await declineForm(formId, note);
+    if (id !== formId) return;
     busy = false;
     if (r.ok) {
       wizard?.forgetSaved();
@@ -184,6 +214,9 @@
       </div>
     {/if}
     {#if error}<p class="err" data-testid="form-error">{error}</p>{/if}
+    {#if !form && error}
+      <button type="button" class="link" data-testid="form-retry" onclick={retry}>Retry</button>
+    {/if}
     {#if !form && error && ondismiss}
       <!-- The form could not be read (expired, withdrawn, the hub away): a
            card with nothing to answer must still be closable. -->

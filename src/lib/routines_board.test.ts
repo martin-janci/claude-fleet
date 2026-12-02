@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   averageRun,
+  runClock,
   cronParts,
   lastRunByRoutine,
   nextRunWords,
@@ -66,11 +67,23 @@ describe('the Automation list (board Automation)', () => {
     expect(runDot(rr({ outcome: 'failed' }))).toBe('failed');
   });
 
+  // Review w30-4: the list holds three weeks of a daily routine's runs.
+  it('a run older than six days is named by its date, not only its weekday', () => {
+    const at = (d: number, h: number, mi: number) => new Date(2026, 10, d, h, mi).getTime();
+    const nowMs = at(25, 12, 0);
+    expect(runClock(at(25, 8, 30) / 1000, nowMs, 'en-GB')).toBe('Today 08:30');
+    expect(runClock(at(23, 8, 30) / 1000, nowMs, 'en-GB')).toBe('Mon 08:30');
+    expect(runClock(at(9, 8, 30) / 1000, nowMs, 'en-GB')).toBe('Mon 9 Nov 08:30');
+    expect(runClock(Number.NaN, nowMs, 'en-GB')).toBe('—');
+  });
+
   it('averages the finished runs and says when it runs next', () => {
     expect(averageRun([rr({ cost_micros: 400_000, finished_at: 300 }), rr({ cost_micros: 440_000, finished_at: 420 }), rr({ state: 'running' })])).toBe(
       '$0.42 · 6 min',
     );
     expect(averageRun([])).toBeNull();
+    // Review w30-5: a mean under a minute never reads "60s".
+    expect(averageRun([rr({ cost_micros: 0, started_at: 0, finished_at: 59 }), rr({ cost_micros: 0, started_at: 0, finished_at: 60 })])).toMatch(/· 59s$/);
     expect(nextRunWords(r, now)).toBe('in 18h');
     expect(nextRunWords({ ...r, enabled: false }, now)).toBe('Paused');
     expect(nextRunWords({ ...r, skip_next: true }, now)).toBe('Next one skipped');

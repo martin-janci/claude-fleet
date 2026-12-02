@@ -266,6 +266,19 @@ describe('formatReset', () => {
     }
   });
 
+  // Review w30-1: the same missing key at the sites that tested `=== null`.
+  it('a reset that is not a number is no pace, no chip tail and no past-reset line', () => {
+    const missing = undefined as unknown as number | null;
+    for (const bad of [missing, Number.NaN]) {
+      expect(paceFraction(bad, NOW)).toBeNull();
+      expect(paceLabel(0.4, paceFraction(bad, NOW))).toBeNull();
+    }
+    const u = usage({ five_hour: null, seven_day: { utilization: 40, resets_at: missing } });
+    const s = snap({ usage: u });
+    expect(chipLabel(s, NOW, false, L, TZ)).not.toContain('reset time unknown');
+    expect(statusMessage(s, account, [], NOW, L, TZ).lines.filter((l) => l.kind === 'past_reset')).toEqual([]);
+  });
+
   it('formats durations and ages', () => {
     expect(formatDuration(-5)).toBe('<1 min');
     expect(formatDuration(59)).toBe('<1 min');

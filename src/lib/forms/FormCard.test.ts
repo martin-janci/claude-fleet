@@ -131,6 +131,42 @@ describe('FormCard', () => {
     expect(screen.queryByTestId('form-decline-note')).toBeNull();
   });
 
+  // Review w29-1: the card is one instance across sessions.
+  it('an answer that returns after the card moved to another form does not land on it', async () => {
+    let finish: (v: FormView) => void = () => {};
+    inv.mockImplementation(async (cmd: string, args?: { formId?: string }) => {
+      if (cmd === 'get_form') return view({ form_id: args?.formId ?? 'f_a', title: args?.formId === 'f_b' ? 'Second' : 'Deploy' });
+      return new Promise<FormView>((res) => (finish = res));
+    });
+    const { rerender } = render(FormCard, { props: { formId: 'f_a', sessionName: 'dev', blocked: null } });
+    await fireEvent.click(await screen.findByTestId('form-field-env-stg'));
+    await fireEvent.click(screen.getByTestId('form-submit'));
+    await waitFor(() => expect(inv).toHaveBeenCalledWith('answer_form', expect.objectContaining({ formId: 'f_a' })));
+    await rerender({ formId: 'f_b', sessionName: 'other', blocked: null });
+    await screen.findByTestId('form-field-env-stg');
+    finish(view({ form_id: 'f_a', state: 'answered' }));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(screen.queryByTestId('form-outcome')).toBeNull();
+    expect(screen.getByTestId('form-card')).toHaveTextContent('Second');
+    expect(screen.getByTestId('form-submit')).toBeInTheDocument();
+  });
+
+  // Review w29-7: a failed read offers Retry, not only Dismiss.
+  it('a form that could not be read can be retried', async () => {
+    let fail = true;
+    inv.mockImplementation(async () => {
+      if (fail) throw { code: 'E_HUB_UNREACHABLE', message: 'hub away' };
+      return view();
+    });
+    render(FormCard, { props: { formId: 'f_a', sessionName: 'dev', blocked: null, ondismiss: vi.fn() } });
+    await screen.findByTestId('form-error');
+    fail = false;
+    await fireEvent.click(screen.getByTestId('form-retry'));
+    expect(await screen.findByTestId('form-why')).toBeInTheDocument();
+    expect(screen.queryByTestId('form-error')).toBeNull();
+    expect(screen.queryByTestId('form-retry')).toBeNull();
+  });
+
   it('gives each card its own input ids', async () => {
     inv.mockImplementation(async () => view());
     render(FormCard, { props: { formId: 'f_a', sessionName: 'dev', blocked: null } });

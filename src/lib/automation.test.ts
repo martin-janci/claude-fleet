@@ -3,7 +3,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 
 import { invoke as mockedInvoke } from '@tauri-apps/api/core';
-import { builtInAgents, jevFeaturesOn, loopEvery, loopLine, loopStalled, money, runsToday, spendMicros, startOfToday } from './automation';
+import { builtInAgents, inWords, jevFeaturesOn, loopEvery, loopLine, loopStalled, money, runsToday, spendMicros, startOfToday } from './automation';
 import { SETTING_DEFAULTS } from './fleet_settings';
 import type { LoopHealth } from './ipc';
 import type { RunRow } from './runs';
@@ -27,6 +27,15 @@ describe('automation (redesign step 8.4)', () => {
     expect(startOfToday(noon)).toBe(new Date(2026, 9, 9).getTime() / 1000);
     expect(spendMicros([{ cost_micros: 380_000 }, {}, { cost_micros: 30_000 }])).toBe(410_000);
     expect(money(4_100_000)).toBe('$4.10');
+  });
+
+  // Review w30-5.
+  it('floors a span at each unit boundary', () => {
+    expect(inWords(59.9)).toBe('59s');
+    expect(inWords(90)).toBe('1m');
+    expect(inWords(3599)).toBe('59m');
+    expect(inWords(86_399)).toBe('23h');
+    expect(inWords(86_400)).toBe('1d');
   });
 
   it('says when a loop ran, runs next, failed or is paused', () => {

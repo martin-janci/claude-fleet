@@ -19,6 +19,7 @@ import {
   autoTidyPreview,
   choicesFor,
   defaultChoice,
+  expiresWords,
   formatIdle,
   groupByReason,
   newlyReopened,
@@ -160,6 +161,12 @@ describe('tidy choices', () => {
     expect(formatIdle(5 * 3600)).toBe('5 h');
     expect(formatIdle(3 * 86_400)).toBe('3 d');
     expect(formatIdle(30)).toBe('1 min');
+    // Review w30-6.
+    expect(expiresWords(1000, 1000 + 90)).toBe('expiring now');
+    expect(expiresWords(1000, 1000)).toBe('expiring now');
+    expect(expiresWords(1000 + 30, 1000)).toBe('expires in 1 min');
+    expect(expiresWords(1000 + 5 * 3600, 1000)).toBe('expires in 5 h');
+    expect(expiresWords(1000 + 3 * 86_400, 1000)).toBe('expires in 3 d');
   });
 });
 

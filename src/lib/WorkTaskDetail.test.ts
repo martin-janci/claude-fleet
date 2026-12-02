@@ -1346,6 +1346,23 @@ describe('WorkTaskDetail', () => {
       expect(screen.getByTestId('work-task-events').textContent).toContain('api on h-a started on it');
     });
 
+    // Review w26-5: the page is one instance for every selected task.
+    it('Comments: a draft stays with its task when the selection moves, and is there on the way back', async () => {
+      const view = render(WorkTaskDetail, { taskId: 'item:77' });
+      await flush();
+      const composer = async () => {
+        await fireEvent.click(screen.getByTestId('work-task-tab-comments'));
+        return screen.getByTestId('work-task-comment-input') as HTMLTextAreaElement;
+      };
+      await fireEvent.input(await composer(), { target: { value: 'for the cache task' } });
+      await view.rerender({ taskId: 'item:12' });
+      await flush();
+      expect((await composer()).value).toBe('');
+      await view.rerender({ taskId: 'item:77' });
+      await flush();
+      expect((await composer()).value).toBe('for the cache task');
+    });
+
     it('Comments: lists them, posts one, and deletes only the reader’s own', async () => {
       const comments = [
         { id: 1, item_id: 77, author: 'client:phone', body: 'Cache is 4 GB', created_at: 1_790_000_000 },

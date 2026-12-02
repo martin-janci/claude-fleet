@@ -59,15 +59,33 @@
   let busy = $state(false);
   let failure = $state<string | ConflictNotice | null>(null);
   let placed = $state<string | null>(null);
+  // What `placed` was sent as: the group's id for a derived group.
+  let placedAs = $state('');
 
-  // Each group once, its count summed over the orgs it appears in.
+  // Each group once, its count summed over the orgs it appears in. Only
+  // sections a task can be placed into (review w26-1): when Work is grouped
+  // by sprint, person, mission, epic… those sections are in the meta too,
+  // and placing "into" one would only make a label group with its name.
+  // A derived group (repo, tracker project, key prefix) is sent by its id:
+  // the hub refuses its NAME as free text (`group_value`).
+  const PLACEABLE = new Set(['manual', 'rule', 'tracker', 'repo', 'key']);
+  const DERIVED = new Set(['tracker', 'repo', 'key']);
+  type Option = { label: string; count: number; send: string };
   const groups = $derived.by(() => {
-    const m = new Map<string, number>();
+    const m = new Map<string, Option>();
     for (const g of $workTreeMeta.groups) {
-      if (g.group.source === 'none') continue;
-      m.set(g.group.label, (m.get(g.group.label) ?? 0) + (g.count ?? 0));
+      const src = String(g.group.source);
+      if (!PLACEABLE.has(src) || !g.group.label) continue;
+      const derived = DERIVED.has(src);
+      const o = m.get(g.group.label);
+      if (o) {
+        o.count += g.count ?? 0;
+        if (derived) o.send = g.group.id;
+      } else {
+        m.set(g.group.label, { label: g.group.label, count: g.count ?? 0, send: derived ? g.group.id : g.group.label });
+      }
     }
-    return [...m].map(([l, count]) => ({ label: l, count })).sort((a, b) => a.label.localeCompare(b.label));
+    return [...m.values()].sort((a, b) => a.label.localeCompare(b.label));
   });
   const typed = $derived(label.trim());
   const existing = $derived(groups.find((g) => g.label.toLowerCase() === typed.toLowerCase()) ?? null);
@@ -101,11 +119,16 @@
   }
   const isManual = $derived(task.group?.source === 'manual' || (task.placement_version ?? 0) > 0);
 
-  async function place(group: string) {
+  async function place(typedGroup: string) {
     if (busy || blocked !== null) return;
     busy = true;
     failure = null;
-    const r = await placeWork(task.task_id, group, task.placement_version ?? 0, note);
+    // What is shown is the group's name; what is sent is its id when the
+    // name is a derived group's.
+    const hit = groups.find((g) => g.label.toLowerCase() === typedGroup.trim().toLowerCase());
+    const group = hit ? hit.label : typedGroup;
+    const send = hit ? hit.send : typedGroup;
+    const r = await placeWork(task.task_id, send, task.placement_version ?? 0, note);
     busy = false;
     if (!r.ok) {
       const c = conflictNotice(r.error, 'Its placement');
@@ -127,6 +150,7 @@
       return;
     }
     placed = group.trim();
+    placedAs = send.trim();
   }
 
   // "Saved": Undo puts the task back where it was (its old group and note,
@@ -160,7 +184,7 @@
             class="btn"
             data-testid="work-place-make-rule"
             onclick={() => {
-              const d = ruleDraftFor(before, placed ?? '', placed ?? '');
+              const d = ruleDraftFor(before, placedAs || (placed ?? ''), placed ?? '');
               onclose();
               onmakerule?.(d);
             }}>Make a rule for similar tasks…</button

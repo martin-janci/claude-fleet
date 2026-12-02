@@ -1401,12 +1401,20 @@ export function missionsToExplain(missions: readonly Mission[], cap = 12): Missi
     .slice(0, cap);
 }
 
-/** A span in words: "45 min", "2 h", "1 h 30 min". */
+/** A span in words: "45 min", "2 h", "1 h 30 min". It words LIMITS (a
+ *  routine's time cap, a mission's no-progress brake), so it never rounds
+ *  one up: "30 s", "1 min 30 s", and whole minutes floored above an hour
+ *  (review w30-8). */
 export function durationWords(secs: number): string {
-  const mins = Math.max(1, Math.round(secs / 60));
-  if (mins < 60) return `${mins} min`;
-  const h = Math.floor(mins / 60);
-  const m = mins % 60;
+  if (!Number.isFinite(secs)) return '—';
+  const s = Math.max(0, Math.round(secs));
+  if (s < 60) return `${s} s`;
+  if (s < 3600) {
+    const rest = s % 60;
+    return rest ? `${Math.floor(s / 60)} min ${rest} s` : `${Math.floor(s / 60)} min`;
+  }
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
   return m ? `${h} h ${m} min` : `${h} h`;
 }
 

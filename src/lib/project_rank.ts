@@ -146,10 +146,12 @@ export function entriesOf(
 export function ago(lastSessionAt: number | null, now: number): string {
   if (lastSessionAt == null) return 'no sessions yet';
   const s = Math.max(0, now - lastSessionAt);
-  if (s < 3600) return `${Math.max(1, Math.round(s / 60))}m`;
-  if (s < DAY) return `${Math.round(s / 3600)}h`;
-  if (s < 60 * DAY) return `${Math.round(s / DAY)}d`;
-  return `${Math.round(s / (30 * DAY))}mo`;
+  // Floored, as every other age in the app: rounding inside a branch
+  // picked on the unrounded value reads "60m" and "24h" (review w30-5).
+  if (s < 3600) return `${Math.max(1, Math.floor(s / 60))}m`;
+  if (s < DAY) return `${Math.floor(s / 3600)}h`;
+  if (s < 60 * DAY) return `${Math.floor(s / DAY)}d`;
+  return `${Math.floor(s / (30 * DAY))}mo`;
 }
 
 export interface Ctx {

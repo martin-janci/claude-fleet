@@ -16,6 +16,7 @@ import { activeHintId, hintDef, markSeen, resetHints } from './hints';
 import { onboardingWelcomed } from './onboarding';
 import { boardScope } from './work_buckets';
 import { bumpWorkChanged } from './work';
+import { clearToasts, toasts } from './toasts';
 
 const NOW = Math.floor(Date.now() / 1000);
 const page = (): WorkTreePage => ({
@@ -219,6 +220,24 @@ describe('WorkBoard', () => {
     selectedTaskId.set(null);
     await fireEvent.click(c);
     expect(get(selectedTaskId)).toBeNull();
+  });
+
+  // Review w26-3: a drag that ends over another column produces no click
+  // on the card, so the swallow must not wait for one.
+  it('after a drag to another column, the next click opens the task', async () => {
+    const elementFromPoint = vi.fn();
+    Object.defineProperty(document, 'elementFromPoint', { value: elementFromPoint, configurable: true });
+    render(WorkBoard);
+    await flush();
+    elementFromPoint.mockReturnValue(column('doing'));
+    await fireEvent.pointerDown(card('Write notes'), { button: 0, clientX: 10, clientY: 10 });
+    await fireEvent.pointerMove(window, { clientX: 300, clientY: 20 });
+    await fireEvent.pointerUp(window, { clientX: 300, clientY: 20 });
+    await new Promise((r) => setTimeout(r, 0));
+    await flush();
+    selectedTaskId.set(null);
+    await fireEvent.click(card('Login fails'));
+    expect(get(selectedTaskId)).toBe('item:12');
   });
 
   it('a tracker card is refused on the card, and nothing is sent', async () => {
@@ -453,6 +472,31 @@ describe('WorkBoard with filters that match nothing (review r13)', () => {
       expect(calls('work_bucket_admin').map((c) => c[1])).toEqual([
         { args: { action: 'bucket_update', bucket_id: 5, expected_version: 1, state: 'active' } },
       ]);
+    });
+
+    // Review w26-8: a task added on a sprint's board goes into the sprint;
+    // one the board then does not show is said, not dropped silently.
+    it('+ on a sprint board adds the task to that sprint and says when it is hidden', async () => {
+      clearToasts();
+      boardScope.set(4);
+      const base = (invoke as ReturnType<typeof vi.fn>).getMockImplementation() as (cmd: string, payload?: unknown) => Promise<unknown>;
+      (invoke as ReturnType<typeof vi.fn>).mockImplementation(async (cmd: string, payload?: unknown) => {
+        if (cmd === 'create_work_task') return { id: 99, source: 'local', title: 'New one', status_category: 'todo' };
+        if (cmd === 'add_work_to_bucket') return sprintRow();
+        return base(cmd, payload);
+      });
+      render(WorkBoard);
+      await flush();
+      await fireEvent.click(screen.getByTestId('work-board-add-todo'));
+      const input = screen.getByTestId('work-board-add-input') as HTMLInputElement;
+      await fireEvent.input(input, { target: { value: 'New one' } });
+      await fireEvent.keyDown(input, { key: 'Enter' });
+      await flush();
+      await flush();
+      expect(calls('add_work_to_bucket')[0][1]).toEqual({ args: { bucket_id: 4, item_id: 99 } });
+      // The read after it does not hold item:99 (the fixture's page).
+      expect(get(toasts).map((t) => t.message)).toEqual(['Task created; hidden by the current filters.']);
+      clearToasts();
     });
 
     it('falls back to every task when the chosen sprint closed', async () => {

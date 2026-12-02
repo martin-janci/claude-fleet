@@ -574,8 +574,8 @@ export function idOf(r: ResourceType, record: ResourceRecord): string {
 /**
  * The arguments `action` sends, from the record it runs on, the sub-item
  * (for a list's remove) and the form's values. An empty optional param is
- * sent as null; an options param holding a number-like id is sent as a
- * number, as the commands take it.
+ * sent as null; a tracker picked from an options param is sent as its
+ * numeric id, as the commands take it (every other source is a name).
  */
 export function buildArgs(
   action: ActionSpec,
@@ -600,7 +600,10 @@ export function buildArgs(
         const v = (params[bind.name] ?? (spec?.type === 'toggle' ? String(spec.default) : '')).trim();
         if (spec?.type === 'toggle') out[arg] = v === 'true';
         else if (v === '') out[arg] = null;
-        else if (spec?.type === 'options' && /^\d+$/.test(v)) out[arg] = Number(v);
+        // Only a tracker is picked by its id; every other source's value
+        // is a name, and a name of digits ("42", an org "2026") stays the
+        // string its command takes (review w29-8).
+        else if (spec?.type === 'options' && spec.source === 'trackers' && /^\d+$/.test(v)) out[arg] = Number(v);
         else out[arg] = v;
         break;
       }

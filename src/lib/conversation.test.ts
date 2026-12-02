@@ -45,6 +45,7 @@ import {
   contextMeter,
   switcherEntries,
   conversationTitle,
+  startedWhen,
   switcherLabel,
   statusChip,
   inlineEventFor,
@@ -661,6 +662,18 @@ describe('switcherEntries / conversationTitle', () => {
   });
   it('titles', () => {
     expect(conversationTitle(c({ current: true, turns: 1 }))).toBe('Current · /clear · 1 turn');
+  });
+  // Review w30-3: an earlier conversation's row says which day.
+  it('an earlier conversation is named by its day once it is not today’s', () => {
+    const at = (y: number, mo: number, d: number, h: number, mi: number) => new Date(y, mo, d, h, mi).getTime();
+    const started = at(2026, 10, 4, 9, 12) / 1000;
+    expect(startedWhen(started, at(2026, 10, 4, 18, 0), 'en-GB')).toBe('09:12');
+    expect(startedWhen(started, at(2026, 10, 5, 8, 0), 'en-GB')).toBe('Wed 09:12');
+    expect(startedWhen(started, at(2026, 10, 20, 8, 0), 'en-GB')).toBe('4 Nov 09:12');
+    expect(startedWhen(Number.NaN, at(2026, 10, 20, 8, 0), 'en-GB')).toBe('—');
+    expect(conversationTitle(c({ started_at: started, turns: 14 }), 'claude', at(2026, 10, 5, 8, 0), 'en-GB')).toBe(
+      'Wed 09:12 · /clear · 14 turns',
+    );
   });
   it('labels the switcher button without a turn count', () => {
     expect(switcherLabel(c({ current: true, turns: 1 }))).toEqual({ when: 'Current', source: '/clear' });

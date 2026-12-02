@@ -28,14 +28,31 @@
       .map((s) => s.trim())
       .filter(Boolean);
 
-  async function toggle(d: Descriptor, option: string, on: boolean) {
+  /** The settings (columns) with a write out. A column's list is written
+   *  whole, so a second tick in it waits for the first: built from the list
+   *  as it was, it would overwrite it (review w29-5). */
+  let writing = $state<Record<string, boolean>>({});
+
+  async function toggle(d: Descriptor, option: string, el: HTMLInputElement) {
+    const on = el.checked;
+    if (writing[d.key]) {
+      el.checked = !on;
+      return;
+    }
     const now = new Set(chosen(d));
     if (on) now.add(option);
     else now.delete(option);
     const next = options.filter((o) => now.has(o)).join(',');
     error = null;
+    writing = { ...writing, [d.key]: true };
     const r = await setFleetSetting(d.key as SettingKey, next);
-    if (!r.ok) error = errorText(r.error);
+    writing = { ...writing, [d.key]: false };
+    if (!r.ok) {
+      error = errorText(r.error);
+      // The box is not controlled: a refused tick goes back to what the
+      // hub has, or the grid shows a state that was never saved.
+      el.checked = !on;
+    }
   }
 </script>
 
@@ -58,10 +75,10 @@
             <input
               type="checkbox"
               checked={on}
-              disabled={readonly || d.owned_by !== undefined}
+              disabled={readonly || d.owned_by !== undefined || writing[d.key] === true}
               aria-label={`${optionLabel(descs[0], o)}: ${d.label}`}
               data-testid={`matrix-${d.key}-${o}`}
-              onchange={(e) => toggle(d, o, (e.currentTarget as HTMLInputElement).checked)} />
+              onchange={(e) => toggle(d, o, e.currentTarget as HTMLInputElement)} />
           </td>
         {/each}
       </tr>

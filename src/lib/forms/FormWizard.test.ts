@@ -56,6 +56,33 @@ describe('FormWizard, the newer keys', () => {
     expect(screen.getByTestId('form-field-host-venus')).toHaveAttribute('aria-checked', 'false');
   });
 
+  // Review w29-9: each proposed choice is pre-selected once.
+  it('Change on one proposed choice does not put back another the person cleared', async () => {
+    const two: FormSpec = {
+      spec: 'fleet.form/1',
+      title: 'Run',
+      steps: [
+        {
+          title: 'Where',
+          fields: [
+            { name: 'host', type: 'select', label: 'Host', options: [['mercury', 'mercury'], { value: 'venus', label: 'venus', proposed: { by: 'jev', reason: 'r' } }] },
+            { name: 'region', type: 'select', label: 'Region', options: [['east', 'East'], { value: 'west', label: 'West', proposed: { by: 'jev', reason: 'r' } }] },
+          ],
+        },
+      ] as FormSpec['steps'],
+    };
+    render(FormWizard, { props: { spec: two, onsubmit: vi.fn() } });
+    const venus = screen.getByTestId('form-field-host-venus');
+    expect(venus).toHaveAttribute('aria-checked', 'true');
+    // The person clears the first by clicking the chosen option again…
+    await fireEvent.click(venus);
+    expect(screen.getByTestId('form-field-host-venus')).toHaveAttribute('aria-checked', 'false');
+    // …then presses Change on the second.
+    await fireEvent.click(screen.getByTestId('form-proposed-region-change'));
+    expect(screen.getByTestId('form-field-region-west')).toHaveAttribute('aria-checked', 'false');
+    expect(screen.getByTestId('form-field-host-venus')).toHaveAttribute('aria-checked', 'false');
+  });
+
   it('takes free text through Another…', async () => {
     const onsubmit = vi.fn();
     render(FormWizard, { props: { spec: { ...spec, steps: [spec.steps[0]] }, onsubmit } });
