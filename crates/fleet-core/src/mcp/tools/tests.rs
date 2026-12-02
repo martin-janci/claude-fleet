@@ -1231,7 +1231,7 @@ fn audit_row_lands_on_target_session_with_redacted_args() {
             .expect("mcp_call event");
         let detail = row.detail.as_deref().unwrap();
         assert!(
-            detail.starts_with("send_prompt by host:turanga:"),
+            detail.starts_with("send_prompt by host:mefistos:"),
             "{detail}"
         );
         assert!(!detail.contains("secret prompt body"), "{detail}");

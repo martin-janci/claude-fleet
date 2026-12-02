@@ -863,6 +863,15 @@ mod tests {
         // The migration got to 7 and failed; every restart writes a little.
         for turn in 0..5 {
             set_schema(7);
+            // The write itself: `set_schema(7)` writes nothing after the
+            // first turn.
+            rusqlite::Connection::open(&db)
+                .unwrap()
+                .execute_batch(
+                    "CREATE TABLE IF NOT EXISTS restarts (n INTEGER);
+                     INSERT INTO restarts (n) VALUES (1);",
+                )
+                .unwrap();
             let PreMigrate::Taken(_) = backup_before_migrate(&data, now + 10 + turn).unwrap()
             else {
                 panic!("a database written since is copied");

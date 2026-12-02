@@ -2683,9 +2683,20 @@ fn a_run_off_a_forbidden_login_takes_an_allowed_one_with_room() {
         }
         other => panic!("{other:?}"),
     }
+    // With `ok` forbidden too, the fallback's `work` login (no reading:
+    // never polled) is still allowed, and is taken after every measured
+    // one (w08-4).
+    s.set_account_blocks("acct-ok", Some(&[f.project]), None)
+        .unwrap();
+    match plan(OCT8 + 1) {
+        tick::Plan::Start { host, login, .. } => {
+            assert_eq!((host.as_str(), login.as_deref()), ("nas", Some("work")))
+        }
+        other => panic!("{other:?}"),
+    }
     // No allowed login there: the fallback does not take it, and the run is
     // tried on its own host, whose probe may be stale.
-    s.set_account_blocks("acct-ok", Some(&[f.project]), None)
+    s.set_account_blocks("work", Some(&[f.project]), None)
         .unwrap();
     match plan(OCT8 + 1) {
         tick::Plan::Start { host, login, .. } => {

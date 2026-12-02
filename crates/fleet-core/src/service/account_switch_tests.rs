@@ -513,21 +513,23 @@ fn the_backoff_is_read_back_from_the_timeline_once() {
 #[tokio::test]
 async fn the_failure_count_outlives_the_daily_cap() {
     let (s, id, _) = fleet();
-    // A restart: the newest failure says it was the seventh in a row.
+    // A restart: the newest failure says it was the seventh in a row (one
+    // row in the window; counting rows would say the first).
     s.insert_session_event(id, EVENT_SWITCH_FAILED, Some(r#"{"failures":7}"#))
         .unwrap();
     s.conn_for_test()
         .execute(
             "UPDATE session_events SET at = ?2 WHERE id = (SELECT MAX(id) FROM session_events WHERE session_id = ?1)",
-            rusqlite::params![id, NOW - MAX_RETRY_AFTER_SECS - 100],
+            rusqlite::params![id, NOW - 100],
         )
         .unwrap();
     let mut r = Recent::default();
     r.seed(&s, NOW).unwrap();
     assert_eq!(r.failures.get(&id), Some(&7));
     assert_eq!(r.retry_after(id), MAX_RETRY_AFTER_SECS);
-    // A run past the wait, on day-old readings (no target): nothing is
-    // tried, and the count is still there for the next failure.
+    // A run just past the 24 h wait, on day-old readings (no target):
+    // nothing is tried, and the count is still there for the next failure.
+    // (The try is remembered `FAILED_KEPT_SECS`, two days.)
     let store = Arc::new(Mutex::new(s));
     let recent = Mutex::new(r);
     let at = NOW + MAX_RETRY_AFTER_SECS;

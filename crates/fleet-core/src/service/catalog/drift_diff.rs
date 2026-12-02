@@ -601,8 +601,10 @@ mod tests_host {
 
     /// A `.toml` file is substituted after TOML decoding, so an escaped
     /// placeholder (`${W\u005fTOKEN}`) that `find_placeholders` does not see
-    /// in the raw text still becomes the secret's value on the host. Any
-    /// `${` in the rendered bytes keeps the file unread.
+    /// in the raw text could become the secret's value on the host. Any
+    /// `${` in the rendered bytes keeps the file unread. (A skill's resource
+    /// file, as here, is written as is since w13-1: the host copy keeps the
+    /// placeholder, and drift still does not read it.)
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn a_toml_file_with_an_escaped_placeholder_is_not_read() {
@@ -622,7 +624,10 @@ mod tests_host {
         let ssh = ssh_with_home(bin.path(), home.path());
         person_syncs_oci(&f, &ssh).await;
         let on_host = std::fs::read_to_string(home.path().join(".claude/skills/w/x.toml")).unwrap();
-        assert!(on_host.contains("hunter2-the-secret"), "the host has it");
+        assert_eq!(
+            on_host, "k = \"${W\\u005fTOKEN}\"\n",
+            "a skill resource reaches the host as written (w13-1)"
+        );
         let d = drift_diff(CatalogTarget::Personal, args("w"), &f.store, &ssh)
             .await
             .unwrap();

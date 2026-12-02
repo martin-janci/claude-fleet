@@ -1760,9 +1760,11 @@ pub(crate) mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
         std::fs::create_dir_all(home.join(".config/git")).unwrap();
-        std::fs::write(home.join(".config/git/ignore"), ".env\n").unwrap();
+        // `.local.env`, not `.env`: the fixture repo's own `.gitignore` lists
+        // `.env`, and only the host's ignore may hide this one.
+        std::fs::write(home.join(".config/git/ignore"), ".local.env\n").unwrap();
         let (src, _) = dirty_source(tmp.path());
-        std::fs::write(src.join(".env"), "TOKEN=1\n").unwrap();
+        std::fs::write(src.join(".local.env"), "TOKEN=1\n").unwrap();
         let status = |git_args: &str| {
             let out = bash(
                 &format!(
@@ -1775,14 +1777,14 @@ pub(crate) mod tests {
             String::from_utf8_lossy(&out.stdout).into_owned()
         };
         assert!(
-            !status("status --porcelain=v1").contains(".env"),
+            !status("status --porcelain=v1").contains(".local.env"),
             "fixture premise: the host's ignore file hides it"
         );
-        assert!(status(STATUS_PORCELAIN).contains("?? .env"));
+        assert!(status(STATUS_PORCELAIN).contains("?? .local.env"));
         assert!(!status(&format!(
             "{NO_GLOBAL_IGNORE} ls-files -o -i --exclude-standard"
         ))
-        .contains(".env"));
+        .contains(".local.env"));
     }
 
     #[cfg(unix)]

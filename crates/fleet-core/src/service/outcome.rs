@@ -637,7 +637,9 @@ mod tests {
             !script.contains("gh auth status"),
             "no host-wide auth gate: one bad token must not blank the host (w17-1)"
         );
-        assert!(script.contains("__FLEET_NO_AUTH__"));
+        // NoAuth is read from every target's own answer now, not printed by
+        // the script (w17-1).
+        assert!(!script.contains("__FLEET_NO_AUTH__"));
         assert!(script.contains("'dev-x'"));
         // The single quote in the path is escaped by `quote`.
         assert!(script.contains("it'\\''s"));

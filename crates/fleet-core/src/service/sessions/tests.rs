@@ -9293,12 +9293,15 @@ mod env_launch {
                 std::fs::create_dir_all(d).unwrap();
             }
             let d = dir.path().display().to_string();
+            // Every remote tmux call is `tmux -u …` (`tmux::TMUX_UTF8`): the
+            // fake drops the flag before it reads the subcommand.
             write_exec(
                 &bin,
                 "tmux",
                 &format!(
                     "#!/bin/sh\n{PROBE_GUARD}\
                      d='{d}'\n\
+                     if [ \"$1\" = -u ]; then shift; fi\n\
                      printf '%s\\n' \"$*\" >> \"$d/tmux-calls.log\"\n\
                      last=''; name=''; prev=''\n\
                      for a in \"$@\"; do if [ \"$prev\" = -s ]; then name=\"$a\"; fi; prev=\"$a\"; last=\"$a\"; done\n\

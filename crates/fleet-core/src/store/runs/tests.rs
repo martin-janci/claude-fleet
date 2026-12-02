@@ -535,7 +535,11 @@ fn a_scoped_reach_shows_only_what_it_names() {
     let (rows, _) = list(&fx, scoped(vec![fx.w, fx.r], vec![], false));
     assert_eq!(ids(&rows), ["aux:2", "task:2"]);
     let (rows, _) = list(&fx, scoped(vec![fx.w, fx.r], vec![], true));
-    assert_eq!(ids(&rows), ["aux:2", "aux:1", "jev:1", "task:2"]);
+    assert_eq!(ids(&rows), ["aux:2", "jev:1", "task:2"]);
+    // ...but a mission's own planner run (aux:1) stays behind
+    // `sees_mission` even then (w22-10).
+    let (rows, _) = list(&fx, scoped(vec![fx.w, fx.r], vec![fx.mission], true));
+    assert!(ids(&rows).contains(&"aux:1"), "{rows:#?}");
 }
 
 /// The plan of the page query: each branch walks an index on its own time
