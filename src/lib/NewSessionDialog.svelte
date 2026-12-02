@@ -19,10 +19,11 @@
   import HostChips from './HostChips.svelte';
   import { leftOfUsed } from './account_usage';
   import { refreshAccountUsage } from './account_usage_store';
-  import { accountByUuid, accountLabel, accounts, accountsForbiddenFor } from './accounts';
-  import { orgs, projectOrgId } from './orgs';
+  import { accountByUuid, accountLabel, accounts } from './accounts';
+  import { orgs } from './orgs';
   import {
     checkAccountHeadroom,
+    forbiddenAccountsOn,
     freestLogin,
     loginLabel,
     usedText,
@@ -386,15 +387,11 @@
   });
   // Accounts this project may not run on (docs/accounts.md, *Keep an
   // account off a project*): never the default pick, and shown disabled.
-  // The org the chosen host is filed under counts as well, as the hub's
-  // refusal counts it (`project_forbidden_accounts_on`; `forbiddenOf` in
-  // account_limits.ts does the same for Switch account, review r4 w06-5).
-  const forbiddenHere = $derived.by(() => {
-    const own = accountsForbiddenFor(project.project.id, $accounts, projectOrgId(project.project, $orgs));
-    const hostOrg = $hosts.find((h) => h.alias === chosenHost)?.org_id ?? null;
-    if (hostOrg == null) return own;
-    return [...new Set([...own, ...accountsForbiddenFor(project.project.id, $accounts, hostOrg)])];
-  });
+  // The org a session started on the chosen host would be filed under
+  // counts as well, as the hub's refusal counts it (`forbidden_accounts_on`:
+  // its best rule, host-bound ones included, else the host's org; review
+  // w43-4). `forbiddenOf` does the same for Switch account (r4 w06-5).
+  const forbiddenHere = $derived(forbiddenAccountsOn(project.project, chosenHost, $accounts, $hosts, $orgs));
   function allowedLogins(logins: readonly HostLogin[]): HostLogin[] {
     const forbidden = untrack(() => forbiddenHere);
     return logins.filter((l) => !forbidden.includes(l.account_uuid));
