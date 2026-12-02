@@ -96,6 +96,11 @@ pub const RETRY_AFTER_SECS: i64 = 30 * 60;
 /// session stayed paused, each try a restart attempt on the host and a
 /// timeline event (2026-11-15: four sessions, 21 tries each in ten hours).
 pub const MAX_RETRY_AFTER_SECS: i64 = 24 * 3600;
+/// How long a failed try is remembered (in memory and when the backoff is
+/// read back from the timeline): longer than the longest wait, so a session
+/// at the daily cap with no target in the very run its wait ends keeps its
+/// count instead of starting over at 30 minutes (review w07-3).
+pub const FAILED_KEPT_SECS: i64 = 2 * MAX_RETRY_AFTER_SECS;
 /// A login whose newest reading is older than this is no target: its poll
 /// has been failing (signed out, rate-limited, host gone) and the number
 /// it still shows may be hours behind.
@@ -674,7 +679,7 @@ impl Recent {
         self.seeded = true;
         let events = s.session_events_of_kinds_since(
             &[EVENT_SWITCHED, EVENT_SWITCH_FAILED],
-            now - MAX_RETRY_AFTER_SECS,
+            now - FAILED_KEPT_SECS,
         )?;
         let mut i = 0;
         while i < events.len() {
@@ -688,10 +693,21 @@ impl Recent {
                 continue;
             }
             self.sessions.insert(id, mine[0].at);
-            let failed = mine
+            let in_window = mine
                 .iter()
                 .take_while(|e| e.kind == EVENT_SWITCH_FAILED)
                 .count() as u32;
+            // The newest failure says which try in a row it was (written
+            // since w06-5): at the daily cap the window holds only one or
+            // two of them, and counting rows would start the backoff over
+            // (review w07-3).
+            let said = (mine[0].kind == EVENT_SWITCH_FAILED)
+                .then(|| mine[0].detail.as_deref())
+                .flatten()
+                .and_then(|d| serde_json::from_str::<serde_json::Value>(d).ok())
+                .and_then(|d| d.get("failures").and_then(serde_json::Value::as_u64))
+                .map_or(0, |n| n.min(u64::from(u32::MAX)) as u32);
+            let failed = in_window.max(said);
             if failed > 0 {
                 self.failures.insert(id, failed);
             }
@@ -724,7 +740,7 @@ impl Recent {
 
 /// Timeline events that say a person (or the auto-restore) dealt with what
 /// kept a session's switch failing ([`Recent::forget_fixed`]).
-const FIXED_KINDS: &[&str] = &[
+pub(crate) const FIXED_KINDS: &[&str] = &[
     crate::service::repair::EVENT_REPAIRED,
     "recreated",
     crate::service::auto_restore::EVENT_RESTORED,
@@ -850,7 +866,7 @@ pub async fn run_with(
         } = &mut *r;
         sessions.retain(|id, at| {
             let keep = if failures.contains_key(id) {
-                MAX_RETRY_AFTER_SECS
+                FAILED_KEPT_SECS
             } else {
                 RETRY_AFTER_SECS
             };
@@ -926,6 +942,20 @@ fn queue_continue(store: &Mutex<Store>, session_id: i64, now: i64) {
         skip_if_archived: true,
     };
     let queued = lock(store).and_then(|s| {
+        // One already waiting (a second switch with no turn between: the
+        // first was held because the new login filled up too) is the one
+        // that gets typed; a second would start another turn after it
+        // (review w07-4).
+        let waiting = s.list_deferred_prompts(Some(session_id))?.iter().any(|p| {
+            p.body == CONTINUE_PROMPT
+                && p.delivered_at.is_none()
+                && p.failed_at.is_none()
+                && p.cancelled_at.is_none()
+                && p.skipped_at.is_none()
+        });
+        if waiting {
+            return Ok(0);
+        }
         s.insert_deferred_prompt_timed(session_id, CONTINUE_PROMPT, timing, now)
             .map_err(IpcError::from)
     });

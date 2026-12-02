@@ -4,7 +4,15 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { accounts } from './accounts';
 import { hosts } from './hosts';
-import { forbiddenAccountsOn, forbiddenOf, freestLogin, headroomForAccount, type HostLogin } from './account_limits';
+import {
+  forbiddenAccountsOn,
+  forbiddenOf,
+  freestLogin,
+  headroomForAccount,
+  STALE_ROOM_SECS,
+  usedText,
+  type HostLogin,
+} from './account_limits';
 import { get } from 'svelte/store';
 import { orgs, projectOrgId, sessionOrgOn } from './orgs';
 import { projects } from './projects';
@@ -87,5 +95,28 @@ describe('conflicted logins rank last', () => {
       'own',
     );
     expect(h.suggestion?.profile).toBe('b');
+  });
+});
+
+// Review w07-6: a reading older than three hours says its age, as the phone
+// does; a fresh one, or one from an older hub (no `read_at`), reads plain.
+describe('usedText and the age of a reading', () => {
+  const now = 1_800_000_000;
+  const l = (read_at?: number | null) => ({ profile: null, account_uuid: 'a', used_pct: 40, read_at });
+
+  it('says the age of an old reading and nothing for a fresh one', () => {
+    expect(usedText(l(now - 60), now)).toBe('60% left');
+    expect(usedText(l(now - STALE_ROOM_SECS), now)).toBe('60% left');
+    expect(usedText(l(now - 5 * 3_600), now)).toBe('~60% left · read 5 h ago');
+    expect(usedText(l(now - 4 * 86_400 - 100), now)).toBe('~60% left · read 4 d ago');
+    expect(usedText(l(undefined), now)).toBe('60% left');
+    expect(usedText(l(null), now)).toBe('60% left');
+  });
+
+  it('keeps "signed out" and "no reading" as they were', () => {
+    expect(usedText({ profile: null, account_uuid: 'a', used_pct: 5, signed_out: true, read_at: 1 }, now)).toBe(
+      'signed out',
+    );
+    expect(usedText({ profile: null, account_uuid: 'a', used_pct: null }, now)).toBe('no reading');
   });
 });

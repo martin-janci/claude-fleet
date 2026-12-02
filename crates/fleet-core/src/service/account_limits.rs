@@ -49,6 +49,11 @@ pub struct HostLogin {
     /// Percent used of the account's tighter window that has not reset yet;
     /// `None` without a reading.
     pub used_pct: Option<f64>,
+    /// When `used_pct` was read (unix seconds), so a client can say "read
+    /// 4 d ago" instead of showing an old reading as today's (review
+    /// w07-6). `None` without a reading, and from an older hub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_at: Option<i64>,
     /// Fleet knows this login is signed out (`hosts.signed_out_logins`):
     /// a start or switch onto it opens `/login`, whatever its last reading
     /// says (review w02-4).
@@ -72,19 +77,45 @@ fn flag(mut logins: Vec<HostLogin>, host: &str, flagged: &Flagged) -> Vec<HostLo
     logins
 }
 
-/// The key a pick orders logins by (review w09-9): a flagged login after
-/// every other, then the least used.
-fn pick_key(l: &HostLogin, used: f64) -> (bool, f64) {
-    (l.conflicted, used)
+/// The key a pick orders logins by: a login whose reading is older than
+/// `account_switch::IDLE_TARGET_SECS` after every fresh one (a days-old
+/// number is taken only when nothing fresh is left, review w07-6), then a
+/// flagged login after every other (review w09-9), then the least used.
+fn pick_key(l: &HostLogin, used: f64, now: i64) -> (bool, bool, f64) {
+    let stale = l
+        .read_at
+        .is_some_and(|at| now - at > crate::service::account_switch::IDLE_TARGET_SECS);
+    (stale, l.conflicted, used)
 }
 
-fn min_pick<'a>(it: impl Iterator<Item = (f64, &'a HostLogin)>) -> Option<&'a HostLogin> {
+fn min_pick<'a>(it: impl Iterator<Item = (f64, &'a HostLogin)>, now: i64) -> Option<&'a HostLogin> {
     it.min_by(|(a, la), (b, lb)| {
-        let (ca, ua) = pick_key(la, *a);
-        let (cb, ub) = pick_key(lb, *b);
-        ca.cmp(&cb).then(ua.total_cmp(&ub))
+        let (sa, ca, ua) = pick_key(la, *a, now);
+        let (sb, cb, ub) = pick_key(lb, *b, now);
+        sa.cmp(&sb).then(ca.cmp(&cb)).then(ua.total_cmp(&ub))
     })
     .map(|(_, l)| l)
+}
+
+/// The login a pick falls back to when no login has a reading under the
+/// line: one with no reading at all (an API-key or setup-token account,
+/// never polled), a flagged one last, the listed order kept. Placement
+/// ranks such a login at [`crate::service::placement::UNKNOWN_HEADROOM`];
+/// the same-host pickers used to never take it, and refused a start that
+/// placement would have put there (review w08-4). Still after every login
+/// measured under the line.
+fn unmeasured_pick<'a>(mut it: impl Iterator<Item = &'a HostLogin>) -> Option<&'a HostLogin> {
+    let mut flagged = None;
+    for l in it.by_ref() {
+        if l.used_pct.is_some() {
+            continue;
+        }
+        if !l.conflicted {
+            return Some(l);
+        }
+        flagged.get_or_insert(l);
+    }
+    flagged
 }
 
 /// The answer for one start or switch.
@@ -101,6 +132,20 @@ pub struct Headroom {
     pub suggestion: Option<HostLogin>,
     /// Every login on the host, the host's own first, for a picker.
     pub logins: Vec<HostLogin>,
+    /// Why the login asked about may not take Claude work in the project
+    /// at all (`run_login::stop`: an account the project forbids, a spent
+    /// daily limit, a known sign-out), as the hub knows it. A paired
+    /// desktop asks before a run of its own (the shell strip's Context
+    /// help, review w19-4). Absent when it may, and from an older hub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<HeadroomRefusal>,
+}
+
+/// [`Headroom::refusal`]: the `E_*` code and words of the refusal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeadroomRefusal {
+    pub code: String,
+    pub message: String,
 }
 
 /// Percent used of the account's tighter window at `now`: the larger of the
@@ -176,28 +221,35 @@ pub fn host_logins_on(
 ) -> Vec<HostLogin> {
     logins_with(host, |uuid| {
         let snap = usage.iter().find(|s| s.account_uuid == uuid)?;
-        used_pct_on(snap.usage.as_ref()?, snap.fetched_at, now, launch_model)
+        let used = used_pct_on(snap.usage.as_ref()?, snap.fetched_at, now, launch_model)?;
+        Some((used, snap.fetched_at))
     })
 }
 
-fn logins_with(host: &HostRow, used: impl Fn(&str) -> Option<f64>) -> Vec<HostLogin> {
+/// The logins `host` lists. `used` answers an account's reading: the
+/// percent used and when it was read.
+fn logins_with(
+    host: &HostRow,
+    used: impl Fn(&str) -> Option<(f64, Option<i64>)>,
+) -> Vec<HostLogin> {
     let signed_out =
         |profile: Option<&str>| crate::service::login_health::is_signed_out(host, profile);
-    let own = host.account_uuid.as_deref().map(|uuid| HostLogin {
-        profile: None,
-        account_uuid: uuid.to_string(),
-        used_pct: used(uuid),
-        signed_out: signed_out(None),
-        conflicted: false,
-    });
-    let profiles = host.claude_profiles.iter().flatten().filter_map(|p| {
-        p.account_uuid.as_deref().map(|uuid| HostLogin {
-            profile: Some(p.name.clone()),
+    let login = |profile: Option<&str>, uuid: &str| {
+        let reading = used(uuid);
+        HostLogin {
+            profile: profile.map(str::to_string),
             account_uuid: uuid.to_string(),
-            used_pct: used(uuid),
-            signed_out: signed_out(Some(&p.name)),
+            used_pct: reading.map(|r| r.0),
+            read_at: reading.and_then(|r| r.1),
+            signed_out: signed_out(profile),
             conflicted: false,
-        })
+        }
+    };
+    let own = host.account_uuid.as_deref().map(|uuid| login(None, uuid));
+    let profiles = host.claude_profiles.iter().flatten().filter_map(|p| {
+        p.account_uuid
+            .as_deref()
+            .map(|uuid| login(Some(&p.name), uuid))
     });
     own.into_iter().chain(profiles).collect()
 }
@@ -262,7 +314,14 @@ pub fn headroom_on(
                     !crate::service::login_health::is_signed_out(host, l.profile.as_deref())
                 })
                 .filter_map(|l| l.used_pct.filter(|u| *u < pause_at_pct).map(|u| (u, l))),
+            now,
         )
+        .or_else(|| {
+            unmeasured_pick(logins.iter().filter(|l| {
+                Some(l.account_uuid.as_str()) != current
+                    && !crate::service::login_health::is_signed_out(host, l.profile.as_deref())
+            }))
+        })
         .cloned()
     } else {
         None
@@ -273,6 +332,7 @@ pub fn headroom_on(
         over,
         suggestion,
         logins,
+        refusal: None,
     }
 }
 
@@ -524,10 +584,10 @@ pub fn login_accounts_on(
     let snaps = s.latest_usage_snapshots()?;
     let pause_at = pause_at_pct(s);
     let logins = logins_with(&host, |uuid| {
-        snaps
-            .iter()
-            .find(|r| r.account_uuid == uuid)
-            .and_then(|r| used_pct_on(&r.usage, Some(r.fetched_at), now, launch_model))
+        snaps.iter().find(|r| r.account_uuid == uuid).and_then(|r| {
+            used_pct_on(&r.usage, Some(r.fetched_at), now, launch_model)
+                .map(|u| (u, Some(r.fetched_at)))
+        })
     });
     if logins.is_empty() {
         return Ok(Vec::new());
@@ -626,9 +686,9 @@ pub fn freer_login_on(
 }
 
 /// The signed-in login on `host_alias` that `keep` keeps with the most
-/// headroom: under `accounts.pause_at` first; with `any_reading`, failing
-/// that, the least used of the rest (a login without a reading counts as
-/// full). Within each, a login a conflict names
+/// headroom: under `accounts.pause_at` first; then one with no reading
+/// whose account's daily limit is not spent ([`unmeasured_pick`]); with
+/// `any_reading`, failing that, the least used of the rest. Within each, a login a conflict names
 /// ([`HostLogin::conflicted`]) only when no other is kept (review w09-9).
 /// Use is read for a start on `launch_model` ([`used_pct_on`]). `None`
 /// when none is kept or the host is unknown.
@@ -647,10 +707,10 @@ fn best_login(
     let pause_at = pause_at_pct(s);
     let flagged = Flagged::in_store(s);
     let all = logins_with(&host, |uuid| {
-        snaps
-            .iter()
-            .find(|r| r.account_uuid == uuid)
-            .and_then(|r| used_pct_on(&r.usage, Some(r.fetched_at), now, launch_model))
+        snaps.iter().find(|r| r.account_uuid == uuid).and_then(|r| {
+            used_pct_on(&r.usage, Some(r.fetched_at), now, launch_model)
+                .map(|u| (u, Some(r.fetched_at)))
+        })
     });
     let kept: Vec<HostLogin> = flag(all, host_alias, &flagged)
         .into_iter()
@@ -659,19 +719,33 @@ fn best_login(
         })
         .collect();
     let least = |under: bool| {
-        min_pick(kept.iter().filter_map(|l| {
-            let u = l.used_pct.unwrap_or(100.0);
-            (!under || l.used_pct.is_some_and(|u| u < pause_at)).then_some((u, l))
-        }))
+        min_pick(
+            kept.iter().filter_map(|l| {
+                let u = l.used_pct.unwrap_or(100.0);
+                (!under || l.used_pct.is_some_and(|u| u < pause_at)).then_some((u, l))
+            }),
+            now,
+        )
         .cloned()
     };
-    Ok(least(true).or_else(|| if any_reading { least(false) } else { None }))
+    // Then a login with no reading whose account has not spent its daily
+    // limit, before one measured past the line (review w08-4).
+    let unmeasured = || {
+        unmeasured_pick(
+            kept.iter()
+                .filter(|l| l.used_pct.is_none() && !daily_spent(s, &l.account_uuid, now)),
+        )
+        .cloned()
+    };
+    Ok(least(true)
+        .or_else(unmeasured)
+        .or_else(|| if any_reading { least(false) } else { None }))
 }
 
 /// Whether `account_uuid` has spent its daily limit today: a login on it is
 /// refused at the start whatever anyone says, so stepping off a forbidden or
 /// signed-out login never lands on it. A failed read counts as spent.
-fn daily_spent(s: &Store, account_uuid: &str, now: i64) -> bool {
+pub(crate) fn daily_spent(s: &Store, account_uuid: &str, now: i64) -> bool {
     !daily_limit_hit(s, account_uuid, now).is_ok_and(|h| h.is_none())
 }
 
@@ -1010,7 +1084,7 @@ pub struct CheckAccountHeadroomArgs {
 
 /// [`Headroom::suggestion`] again without the accounts `forbidden` names:
 /// a suggestion on one gives way to the next allowed login with room.
-fn without_forbidden(mut h: Headroom, host: &HostRow, forbidden: &[String]) -> Headroom {
+fn without_forbidden(mut h: Headroom, host: &HostRow, forbidden: &[String], now: i64) -> Headroom {
     if forbidden.is_empty()
         || h.suggestion
             .as_ref()
@@ -1027,7 +1101,15 @@ fn without_forbidden(mut h: Headroom, host: &HostRow, forbidden: &[String]) -> H
             .filter(|l| !forbidden.contains(&l.account_uuid))
             .filter(|l| !crate::service::login_health::is_signed_out(host, l.profile.as_deref()))
             .filter_map(|l| l.used_pct.filter(|u| *u < pause_at).map(|u| (u, l))),
+        now,
     )
+    .or_else(|| {
+        unmeasured_pick(h.logins.iter().filter(|l| {
+            Some(&l.account_uuid) != current.as_ref()
+                && !forbidden.contains(&l.account_uuid)
+                && !crate::service::login_health::is_signed_out(host, l.profile.as_deref())
+        }))
+    })
     .cloned();
     h
 }
@@ -1068,7 +1150,7 @@ pub fn check_account_headroom(
         args.model.as_deref(),
         &flagged,
     );
-    Ok(without_forbidden(h, &host, &forbidden))
+    Ok(without_forbidden(h, &host, &forbidden, now))
 }
 
 /// The hub's `check_account_headroom` (contract 14): [`headroom`] from what
@@ -1100,7 +1182,22 @@ pub fn served_check_account_headroom(
         args.model.as_deref(),
         &Flagged::in_store(&s),
     );
-    Ok(without_forbidden(h, &host, &forbidden))
+    let mut h = without_forbidden(h, &host, &forbidden, now);
+    h.refusal = crate::service::run_login::stop(
+        &s,
+        args.project_id,
+        &args.host_alias,
+        args.profile.as_deref(),
+        now,
+    )?
+    .map(|st| {
+        let e = st.into_error();
+        HeadroomRefusal {
+            code: e.code,
+            message: e.message,
+        }
+    });
+    Ok(h)
 }
 
 fn host_and_line(
@@ -1209,6 +1306,47 @@ mod tests {
     use crate::store::HostProfileRow;
 
     const NOW: i64 = 1_000;
+
+    /// Review w08-4: mac's own login is at 95%, its `api` profile is on an
+    /// API-key account, which is never polled and so has no reading. A
+    /// start that names mac takes `api` (placement would), unless that
+    /// account's daily limit is spent; a login measured under the line
+    /// still comes first.
+    #[test]
+    fn a_login_with_no_reading_is_taken_before_giving_up() {
+        let s = Store::open_in_memory().unwrap();
+        seed_usage(&s, "mac", None, "acct-full", 95.0, NOW);
+        let mut list = s
+            .get_host_row("mac")
+            .unwrap()
+            .and_then(|h| h.claude_profiles)
+            .unwrap_or_default();
+        list.push(HostProfileRow {
+            name: "api".into(),
+            account_uuid: Some("apikey-0123456789abcdef".into()),
+            email: None,
+            credential: None,
+        });
+        s.set_host_profiles("mac", &list).unwrap();
+        assert_eq!(
+            login_with_headroom_for(&s, None, "mac", None, NOW).unwrap(),
+            Some("api".into())
+        );
+        let freer = freer_login_for(&s, None, "mac", "acct-full", NOW).unwrap();
+        assert_eq!(freer.and_then(|l| l.profile).as_deref(), Some("api"));
+        // A spent daily limit takes it out.
+        seed_daily_spend(&s, "apikey-0123456789abcdef", 1.0, 2.0, NOW);
+        assert_eq!(
+            login_with_headroom_for(&s, None, "mac", None, NOW).unwrap(),
+            None
+        );
+        // A measured login under the line beats it.
+        seed_usage(&s, "mac", Some("work"), "acct-free", 20.0, NOW);
+        assert_eq!(
+            login_with_headroom_for(&s, None, "mac", None, NOW).unwrap(),
+            Some("work".into())
+        );
+    }
 
     /// Step 4.4 server-side: a login past the line is refused with the
     /// account named and the login with headroom offered; under the line,
@@ -1445,6 +1583,41 @@ mod tests {
         );
     }
 
+    /// Review w07-6: a login carries when its reading was taken, and a
+    /// days-old reading is suggested only when no fresh one is left.
+    #[test]
+    fn host_logins_carry_the_readings_age() {
+        let usage = [snap("own", 20.0, 30.0)];
+        let logins = host_logins(&mac(), &usage, NOW);
+        assert_eq!(logins[0].read_at, Some(NOW - 60));
+        assert_eq!(logins[1].read_at, None, "no reading, no age");
+        let wire = serde_json::to_value(&logins).unwrap();
+        assert_eq!(wire[0]["read_at"], NOW - 60);
+        assert!(wire[1].get("read_at").is_none(), "{wire}");
+    }
+
+    #[test]
+    fn a_days_old_reading_ranks_after_a_fresh_one() {
+        let mut old = snap("work", 5.0, 5.0);
+        old.fetched_at = Some(NOW - 4 * 86_400);
+        // Its windows have not reset, so the old number still counts.
+        let usage = [
+            snap("own", 20.0, 95.0),
+            old.clone(),
+            snap("spare", 10.0, 30.0),
+        ];
+        let h = headroom(&mac(), None, &usage, 90.0, NOW);
+        assert_eq!(
+            h.suggestion.unwrap().profile.as_deref(),
+            Some("spare"),
+            "30% read a minute ago beats 5% read four days ago"
+        );
+        // With nothing fresh left, the old reading is still better than none.
+        let usage = [snap("own", 20.0, 95.0), old];
+        let h = headroom(&mac(), None, &usage, 90.0, NOW);
+        assert_eq!(h.suggestion.unwrap().profile.as_deref(), Some("work"));
+    }
+
     /// A project's forbidden account is never the suggestion: the next
     /// allowed login with room is, or none.
     #[test]
@@ -1455,14 +1628,14 @@ mod tests {
             snap("spare", 10.0, 30.0),
         ];
         let h = headroom(&mac(), None, &usage, 90.0, NOW);
-        let h = without_forbidden(h, &mac(), &["spare".to_string()]);
+        let h = without_forbidden(h, &mac(), &["spare".to_string()], NOW);
         assert_eq!(h.suggestion.unwrap().profile.as_deref(), Some("work"));
         let h = headroom(&mac(), None, &usage, 90.0, NOW);
-        let h = without_forbidden(h, &mac(), &["spare".to_string(), "work".to_string()]);
+        let h = without_forbidden(h, &mac(), &["spare".to_string(), "work".to_string()], NOW);
         assert_eq!(h.suggestion, None);
         // Nothing forbidden: the answer as it was.
         let h = headroom(&mac(), None, &usage, 90.0, NOW);
-        assert_eq!(without_forbidden(h.clone(), &mac(), &[]), h);
+        assert_eq!(without_forbidden(h.clone(), &mac(), &[], NOW), h);
     }
 
     #[test]
@@ -1481,7 +1654,17 @@ mod tests {
         let usage = [snap("own", 100.0, 50.0), snap("work", 95.0, 10.0)];
         let h = headroom(&mac(), Some("twin"), &usage, 90.0, NOW);
         assert!(h.over);
-        assert_eq!(h.suggestion, None, "work is over too; spare has no reading");
+        // Review w08-4: `spare` has no reading (an API-key account is never
+        // polled), so it is the suggestion rather than none, as placement
+        // would rank it; a login measured under the line still comes first.
+        assert_eq!(
+            h.suggestion.unwrap().profile.as_deref(),
+            Some("spare"),
+            "work is over too; spare has no reading"
+        );
+        let usage = [snap("own", 100.0, 50.0), snap("work", 50.0, 10.0)];
+        let h = headroom(&mac(), Some("twin"), &usage, 90.0, NOW);
+        assert_eq!(h.suggestion.unwrap().profile.as_deref(), Some("work"));
     }
 
     /// Review r05 F7: a window with no reset time is live only while the
@@ -1617,6 +1800,7 @@ mod tests {
         let now = crate::store::now_unix();
         let unknown = served_check_account_headroom(&args, &store, now).unwrap();
         assert!(!unknown.over, "no answer is not over the line");
+        assert_eq!(unknown.refusal, None);
 
         let mut over = snap("acct-own", 97.0, 40.0);
         let mut under = snap("acct-work", 10.0, 20.0);
@@ -1657,6 +1841,43 @@ mod tests {
             };
             let h = served_check_account_headroom(&in_project, &store, now).unwrap();
             assert!(h.suggestion.is_none(), "{:?}", h.suggestion);
+            assert_eq!(h.refusal, None, "the host's own login is allowed");
+            // Review w19-4: asked about the forbidden login itself, the hub
+            // says a run under it is refused, and why, so a paired desktop
+            // can hold its own `claude -p` to the account rules.
+            let work = CheckAccountHeadroomArgs {
+                profile: Some("work".into()),
+                ..in_project.clone()
+            };
+            let r = served_check_account_headroom(&work, &store, now)
+                .unwrap()
+                .refusal
+                .expect("forbidden");
+            assert_eq!(r.code, codes::E_ACCOUNT_FORBIDDEN);
+            assert!(!r.message.is_empty());
+            // A spent daily limit refuses too, with no project.
+            {
+                let s = store.lock().unwrap();
+                s.set_account_blocks("acct-work", None, Some(&[])).unwrap();
+                crate::service::add_account::set_daily_limit(&s, "acct-work", Some(0.000001))
+                    .unwrap();
+                s.conn_for_test()
+                    .execute(
+                        "INSERT INTO usage_daily_account (day, account_uuid, model, backfill, cost_micros) \
+                         VALUES (?1, 'acct-work', '', 0, 5000000)",
+                        [now.div_euclid(86_400)],
+                    )
+                    .unwrap();
+            }
+            let spent = CheckAccountHeadroomArgs {
+                project_id: None,
+                ..work.clone()
+            };
+            let r = served_check_account_headroom(&spent, &store, now)
+                .unwrap()
+                .refusal
+                .expect("spent");
+            assert_eq!(r.code, codes::E_ACCOUNT_LIMIT);
         }
 
         let missing = CheckAccountHeadroomArgs {
@@ -1681,6 +1902,7 @@ mod tests {
                 profile: Some("work".into()),
                 account_uuid: "u1".into(),
                 used_pct: Some(12.0),
+                read_at: None,
                 signed_out: false,
                 conflicted: false,
             },

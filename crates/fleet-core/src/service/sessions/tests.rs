@@ -2337,6 +2337,43 @@ async fn the_exited_agent_guard_refuses_only_a_bare_shell() {
     );
 }
 
+/// Review w01-4: the guard's reading of the pane's first process, over
+/// stubbed `tmux` and `ps` (pane pid 42): a shell with only flags and no
+/// `-c` is bare; `-c` alone, or with a first word that starts with a dash,
+/// is a launcher.
+#[cfg(unix)]
+#[test]
+fn the_guard_reads_a_bare_dash_c_as_a_launcher() {
+    let verdict = |ps_line: &str| {
+        let script = format!(
+            "tmux() {{ echo 42; }}; ps() {{ echo {}; }}; t=x; {}exit 0",
+            crate::shell::quote(ps_line),
+            prompt::agent_exited_guard()
+        );
+        std::process::Command::new("bash")
+            .args(["-c", &script])
+            .output()
+            .expect("spawn bash")
+            .status
+            .code()
+    };
+    for (line, want) in [
+        ("42 bash -l", 97),
+        ("42 -zsh", 97),
+        ("42 /bin/zsh -l -i", 97),
+        ("42 bash -c", 0),
+        ("42 zsh -c -flagfirst --more", 0),
+        ("42 bash -c -- cl --resume", 0),
+        ("42 sh -lc cl", 0),
+        ("42 bash run-agent.sh", 0),
+        ("43 bash -l", 0),
+        ("42 node agent.js", 0),
+    ] {
+        assert_eq!(verdict(line), Some(want), "{line}");
+    }
+    assert!(prompt::agent_exited_guard().contains("ps -ww -o tpgid= -o args="));
+}
+
 /// Review w09-4: a typing script run twice types once. The paste leaves the
 /// buffer's name on the session, and a second run stops on it before loading
 /// anything; a failed marker write never stops the Enter.

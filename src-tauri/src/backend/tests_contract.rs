@@ -1120,6 +1120,7 @@ fn the_whole_contract() -> BTreeMap<String, Vec<String>> {
         profile: Some("work".into()),
         account_uuid: "u".into(),
         used_pct: Some(40.0),
+        read_at: None,
         signed_out: false,
         // True, so the golden pins the name a login conflict ranks by
         // (review w09-9).
@@ -1134,6 +1135,7 @@ fn the_whole_contract() -> BTreeMap<String, Vec<String>> {
             over: false,
             suggestion: Some(login.clone()),
             logins: vec![login],
+            refusal: None,
         }),
     );
     put(

@@ -297,6 +297,59 @@ async fn adding_a_key_again_without_a_limit_keeps_its_accounts_limit() {
     assert_eq!(daily_limit_usd(&store.lock().unwrap(), &uuid), None);
 }
 
+/// Review w07-2: a key's account is its hash, so a new key under the same
+/// profile (a rotation) is a new account. The daily limit and nickname the
+/// person set follow the profile; the old key's account goes.
+#[tokio::test]
+async fn rotating_a_key_keeps_the_profiles_daily_limit() {
+    const KEY2: &str = "sk-ant-api03-zyxwvutsrqponmlkjihgfedcba9876543210";
+    let store = store_with_host();
+    let ssh = Arc::new(FakeSsh::new());
+    ssh.on(
+        Match::script_contains(".fleet-api-key"),
+        Reply::ok("__fleet_ok__\n"),
+    );
+    let mut a = args("api_key");
+    a.api_key = Some(KEY.into());
+    a.nickname = Some("Team API".into());
+    a.daily_limit_usd = Some(20.0);
+    run(&a, &store, ssh.as_ref(), &tmux(&ssh), &anthropic_ok(), NOW)
+        .await
+        .unwrap();
+    a.api_key = Some(KEY2.into());
+    a.nickname = None;
+    a.daily_limit_usd = None;
+    let out = run(&a, &store, ssh.as_ref(), &tmux(&ssh), &anthropic_ok(), NOW)
+        .await
+        .unwrap();
+    let (old, new) = (api_key_account_uuid(KEY), api_key_account_uuid(KEY2));
+    assert_ne!(old, new);
+    assert_eq!(out["account_uuid"], new.as_str());
+    assert_eq!(out["daily_limit_usd"], 20.0, "{out}");
+    {
+        let s = store.lock().unwrap();
+        assert_eq!(daily_limit_usd(&s, &new), Some(20.0));
+        let accounts = s.list_accounts().unwrap();
+        assert_eq!(
+            accounts
+                .iter()
+                .find(|x| x.uuid == new)
+                .and_then(|x| x.nickname.as_deref()),
+            Some("Team API")
+        );
+        // No login lists the old key's account: it and its limit are gone.
+        assert!(accounts.iter().all(|x| x.uuid != old));
+        assert_eq!(daily_limit_usd(&s, &old), None);
+    }
+    // An explicit limit on the rotation wins (0 = none).
+    a.api_key = Some(KEY.into());
+    a.daily_limit_usd = Some(0.0);
+    run(&a, &store, ssh.as_ref(), &tmux(&ssh), &anthropic_ok(), NOW)
+        .await
+        .unwrap();
+    assert_eq!(daily_limit_usd(&store.lock().unwrap(), &old), None);
+}
+
 #[tokio::test]
 async fn a_key_never_lands_on_a_login_profile() {
     let store = store_with_host();

@@ -2346,3 +2346,26 @@ async fn a_relaunch_racing_a_kill_leaves_the_session_killed() {
         .unwrap();
     assert_eq!(tmux.calls().len(), 1);
 }
+
+/// Review w07-6: one relaunch of a pane at a time. A second restart of the
+/// same pane while the first runs is refused (`E_CONFLICT`) instead of
+/// racing it to record its login; another pane, or the same name in another
+/// store, is not held up, and the claim goes with the guard.
+#[test]
+fn a_pane_is_relaunched_by_one_caller_at_a_time() {
+    let store = Mutex::new(Store::open_in_memory().unwrap());
+    let other = Mutex::new(Store::open_in_memory().unwrap());
+    let first = Relaunching::take(&store, "mac", "s1").expect("free");
+    let e = Relaunching::take(&store, "mac", "s1").err().expect("held");
+    assert_eq!(e.code, crate::ipc_error::codes::E_CONFLICT);
+    assert!(
+        e.message.contains("already being restarted"),
+        "{}",
+        e.message
+    );
+    assert!(Relaunching::take(&store, "mac", "s2").is_ok());
+    assert!(Relaunching::take(&store, "htz", "s1").is_ok());
+    assert!(Relaunching::take(&other, "mac", "s1").is_ok());
+    drop(first);
+    assert!(Relaunching::take(&store, "mac", "s1").is_ok());
+}

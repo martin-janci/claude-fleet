@@ -1043,6 +1043,65 @@ fn the_hold_checks_the_host_a_start_rule_picks() {
     assert!(why.contains("mac's own login"), "{why}");
 }
 
+/// Review w01-3: the hold judges the login a start rule names (the start
+/// bills `rule.profile` on the rule's host), not the host's own.
+#[test]
+fn the_hold_judges_the_login_a_start_rule_names() {
+    let fx = fixture();
+    let item = member(&fx, "a");
+    let s = lock(&fx.deps.store).unwrap();
+    let key = s.get_work_item(item).unwrap().unwrap().key.unwrap();
+    let pid = s.upsert_project("o", "r", "/repo").unwrap();
+    let now = 5_000;
+    let rule = s
+        .insert_start_rule(None, None, &key, pid, Some("mac"), "active", 0, now)
+        .unwrap();
+    s.update_start_rule(
+        rule.id,
+        &key,
+        pid,
+        Some("mac"),
+        &crate::store::StartRuleLaunch {
+            profile: Some("work".into()),
+            ..Default::default()
+        },
+        now,
+    )
+    .unwrap();
+    let run = Step {
+        kind: "run".into(),
+        item_id: Some(item),
+        role: Some("implement".into()),
+        reason: String::new(),
+        context: None,
+        auto: true,
+    };
+    // (a) mac's own login is past the line, the rule's `work` is not: the
+    // start runs under `work`, so nothing is held.
+    crate::service::account_limits::seed_usage(&s, "mac", None, "acc-mac", 95.0, now);
+    crate::service::account_limits::seed_usage(&s, "mac", Some("work"), "acc-work", 20.0, now);
+    let mut steps = vec![run.clone()];
+    hold_runs_over_limit(&s, &fx.m, None, &mut steps, now).unwrap();
+    assert_eq!(steps, vec![run.clone()], "the rule's login has headroom");
+    // (b) The reverse: `work` is past the line, mac's own is fine: held,
+    // naming the rule's login.
+    crate::service::account_limits::seed_usage(&s, "mac", None, "acc-mac", 10.0, now);
+    crate::service::account_limits::seed_usage(&s, "mac", Some("work"), "acc-work", 97.0, now);
+    let mut steps = vec![run.clone()];
+    hold_runs_over_limit(&s, &fx.m, None, &mut steps, now).unwrap();
+    assert!(steps.is_empty(), "held: {steps:?}");
+    let e = &s.mission_events(fx.m.id, None, 1).unwrap()[0];
+    let why = e.payload.as_ref().unwrap()["why"].as_str().unwrap();
+    assert!(why.contains("work"), "{why}");
+    // ... and a rule's login the project forbids is held with that reason.
+    crate::service::account_limits::seed_usage(&s, "mac", Some("work"), "acc-work", 20.0, now);
+    s.set_account_forbidden_projects("acc-work", &[pid])
+        .unwrap();
+    let mut steps = vec![run.clone()];
+    hold_runs_over_limit(&s, &fx.m, None, &mut steps, now).unwrap();
+    assert!(steps.is_empty(), "held: {steps:?}");
+}
+
 /// Review w09-5: a run whose login the project forbids waits with the
 /// reason (the start would refuse it on every pass), unless the start
 /// would step off it onto an allowed login on the host.

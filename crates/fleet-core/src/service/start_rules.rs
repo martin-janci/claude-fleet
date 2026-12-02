@@ -602,6 +602,14 @@ pub fn save(
                 &launch,
                 now,
             )?;
+            // Saving is "the whole rule, active": an offer (or a dismissed
+            // one) a person rewrote is theirs and decides from now on, as
+            // a new save over that row does. Left `offered`, it decided
+            // nothing and the next start elsewhere withdrew it, edits and
+            // all (review w08-5).
+            if r.state == "offered" || r.state == "dismissed" {
+                s.set_start_rule_state(id, "active", scope.person, now)?;
+            }
             id
         }
         None => {

@@ -34,6 +34,9 @@ export interface HelpTarget {
   session_name: string;
   /** Its credential profile, when it runs under one. */
   profile?: string | null;
+  /** Its project: the account rules a paired desktop asks the hub about
+   *  are per project. */
+  project_id?: number | null;
 }
 
 /** What the caller holds as context (`context_help::HelpRequest`). */
@@ -95,6 +98,7 @@ export function askContextHelp(
       session_name: target.session_name,
       terminal: ctx.terminal ?? null,
       profile: target.profile || null,
+      project_id: target.project_id ?? null,
       model,
       question: question.trim(),
       line: ctx.line,

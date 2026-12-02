@@ -9223,3 +9223,42 @@ fn a_hub_without_dashboards_keeps_them_on_this_desktop() {
     .unwrap();
     assert_eq!(listed.as_array().map(Vec::len), Some(1));
 }
+
+/// Review w19-4: paired, the shell strip's Context help asks the hub's
+/// account rules before its own `claude -p`: a `refusal` in the hub's
+/// headroom answer refuses with the hub's code and words; none (or an
+/// older hub's answer) lets the run go. The project and the login cross.
+#[test]
+fn a_paired_context_help_is_held_to_the_hubs_account_rules() {
+    let args: commands::context_help::ContextHelpArgs = serde_json::from_value(json!({
+        "surface": "shell",
+        "host_alias": "mac",
+        "session_name": "dev-1",
+        "profile": "work",
+        "project_id": 7,
+        "question": "why?",
+    }))
+    .unwrap();
+    let refused = Fake::answering(
+        r#"{"pause_at_pct":90.0,"over":false,"logins":[],"refusal":{"code":"E_ACCOUNT_FORBIDDEN","message":"acme/api may not use that account"}}"#,
+    );
+    let e = block_on(commands::context_help::hub_refusal(
+        &remote_backend(&refused),
+        &args,
+    ))
+    .unwrap_err();
+    assert_eq!(e.code, "E_ACCOUNT_FORBIDDEN");
+    assert!(e.message.contains("acme/api"), "{}", e.message);
+    let (tool, sent) = refused.only_call();
+    assert_eq!(tool, "check_account_headroom");
+    assert_eq!(sent["project_id"], 7);
+    assert_eq!(sent["profile"], "work");
+    assert_eq!(sent["host_alias"], "mac");
+
+    let allowed = Fake::answering(r#"{"pause_at_pct":90.0,"over":false,"logins":[]}"#);
+    assert!(block_on(commands::context_help::hub_refusal(
+        &remote_backend(&allowed),
+        &args,
+    ))
+    .is_ok());
+}

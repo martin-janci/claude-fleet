@@ -250,6 +250,73 @@ async fn with_no_login_left_on_its_host_control_moves_and_a_failure_is_recorded(
     assert!(ev.is_some());
 }
 
+/// Review w07-5: Control's own switch backs off like any session's, and
+/// reads the count from the timeline (a restart has no memory of a try).
+#[tokio::test]
+async fn a_switch_of_control_that_keeps_failing_is_tried_less_often() {
+    use crate::service::account_switch::{EVENT_SWITCH_FAILED, MAX_RETRY_AFTER_SECS};
+    let (s, id) = fleet();
+    seed_usage(&s, "mac", Some("work"), "acct-work", 100.0, NOW);
+    seed_usage(&s, "htz", None, "acct-htz", 5.0, NOW);
+    ready_host(&s, "htz");
+    // The store stamps events with the real clock: put the newest at `at`.
+    let stamp = |s: &Store, at: i64| {
+        s.conn_for_test()
+            .execute(
+                "UPDATE session_events SET at = ?2 WHERE id = \
+                 (SELECT MAX(id) FROM session_events WHERE session_id = ?1)",
+                rusqlite::params![id, at],
+            )
+            .unwrap();
+    };
+    let store = Mutex::new(s);
+    let exec = FakeExec::default();
+    assert!(!run_with(&store, &exec, &Mutex::new(None), NOW)
+        .await
+        .unwrap());
+    stamp(&store.lock().unwrap(), NOW);
+    assert_eq!(exec.calls.lock().unwrap().len(), 1);
+    {
+        let s = store.lock().unwrap();
+        let ev = s
+            .newest_session_event_of(id, &[EVENT_SWITCH_FAILED])
+            .unwrap()
+            .unwrap();
+        let d: serde_json::Value = serde_json::from_str(&ev.detail.unwrap()).unwrap();
+        assert_eq!(d["failures"], 1);
+        assert_eq!(d["next_try_at"], NOW + RETRY_AFTER_SECS);
+        assert_eq!(
+            backoff(&s, id, NOW + 60).unwrap(),
+            (1, Some(NOW + RETRY_AFTER_SECS))
+        );
+    }
+    // "Restarted" (no in-memory last try): still not tried at once.
+    assert!(!run_with(&store, &exec, &Mutex::new(None), NOW + 60)
+        .await
+        .unwrap());
+    assert_eq!(exec.calls.lock().unwrap().len(), 1);
+    // Seven in a row: a day.
+    {
+        let s = store.lock().unwrap();
+        s.insert_session_event(
+            id,
+            EVENT_SWITCH_FAILED,
+            Some(r#"{"operator":true,"failures":7}"#),
+        )
+        .unwrap();
+        stamp(&s, NOW + 100);
+        assert_eq!(
+            backoff(&s, id, NOW + 200).unwrap(),
+            (7, Some(NOW + 100 + MAX_RETRY_AFTER_SECS))
+        );
+        // A repair since then starts over.
+        s.insert_session_event(id, crate::service::repair::EVENT_REPAIRED, None)
+            .unwrap();
+        stamp(&s, NOW + 150);
+        assert_eq!(backoff(&s, id, NOW + 200).unwrap(), (0, None));
+    }
+}
+
 #[tokio::test]
 async fn off_or_paused_nothing_moves() {
     let (s, _) = fleet();

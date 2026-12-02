@@ -9,8 +9,16 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import DialogSheet from './DialogSheet.svelte';
-  import { cancelQueuedPrompt, queuePrompt } from './sessions';
-  import { SEND_LATER_CHOICES, sendLaterPlan, toLocalDateTime, tomorrowAtNine, type SendLaterChoice } from './send_later';
+  import { cancelQueuedPrompt, newClientMsgId, queuePrompt } from './sessions';
+  import {
+    SEND_LATER_CHOICES,
+    sendLaterAttempt,
+    sendLaterPlan,
+    toLocalDateTime,
+    tomorrowAtNine,
+    type SendLaterAttempt,
+    type SendLaterChoice,
+  } from './send_later';
   import { savedWithUndo } from './forms/form_frame';
   import { push, pushError } from './toasts';
   import type { IpcError } from './result';
@@ -47,6 +55,8 @@
   let skipIfArchived = $state(true);
   let busy = $state(false);
   let error = $state<string | IpcError | null>(null);
+  // The last press that failed, for the retry (not shown, so not state).
+  let failed: SendLaterAttempt | null = null;
 
   // The write's own gate (multi-user M1): asked again here, where the
   // queue call is, not only on the composer's clock button.
@@ -65,13 +75,18 @@
     busy = true;
     error = null;
     const text = message.trim();
-    const p = sendLaterPlan(choice, now(), at, skipIfArchived);
-    const r = await queuePrompt(sessionId, text, p.timing);
+    // A press after a failed one repeats that call exactly (same id, same
+    // timing) while nothing on the sheet changed: see `sendLaterAttempt`.
+    const attempt = sendLaterAttempt(failed, { message: text, choice, at, skipIfArchived }, now(), newClientMsgId);
+    const p = attempt.plan;
+    const r = await queuePrompt(sessionId, text, p.timing, { clientMsgId: attempt.id });
     busy = false;
     if (!r.ok) {
+      failed = attempt;
       error = r.error;
       return;
     }
+    failed = null;
     onscheduled(text);
     onclose();
     const queued = r.value.queued_id;

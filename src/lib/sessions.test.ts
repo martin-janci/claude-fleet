@@ -615,4 +615,17 @@ describe('queuePrompt (Send later, M15 G1.8)', () => {
     expect(idOf(base)).toBe(idOf(base + 1));
     expect(idOf(base + 2)).not.toBe(idOf(base));
   });
+
+  // Review w01-1: a caller that holds the id (Send later) repeats its own.
+  it('carries the id its caller holds, whatever the timing', async () => {
+    const mock = mockedInvoke as ReturnType<typeof vi.fn>;
+    const argsOf = (n: number) => (mock.mock.calls[n][1] as { args: Record<string, unknown> }).args;
+    mock.mockRejectedValueOnce({ code: 'E_HUB_UNREACHABLE', message: 'cut' });
+    mock.mockResolvedValueOnce({ session_id: 4, delivered: false, queued_id: 9 });
+    const base = mock.mock.calls.length;
+    expect((await queuePrompt(4, 'later', { notBefore: 1_800_003_600 }, { clientMsgId: 'held-1' })).ok).toBe(false);
+    expect((await queuePrompt(4, 'later', { notBefore: 1_800_003_600 }, { clientMsgId: 'held-1' })).ok).toBe(true);
+    expect(argsOf(base)).toEqual({ session_id: 4, prompt: 'later', not_before: 1_800_003_600, client_msg_id: 'held-1' });
+    expect(argsOf(base + 1)).toEqual(argsOf(base));
+  });
 });

@@ -2622,6 +2622,7 @@ pub async fn restart_session(
     let model_switch = launch_switch(args.model.as_deref(), crate::validate::claude_model)?;
     let effort_switch = launch_switch(args.effort.as_deref(), crate::validate::effort_level)?;
     let launch_switched = model_switch.is_some() || effort_switch.is_some();
+    let _relaunching = Relaunching::take(store, &args.host_alias, &args.name)?;
     // EXEMPT from `service::operator::refuse_if_operator`, deliberately, and
     // alone among the session-addressed operations. This IS the agent
     // panel's `lost` recovery — `restartOperator()` in `src/lib/operator.ts`
@@ -2965,6 +2966,51 @@ pub async fn restart_session(
     })
 }
 
+/// The panes being relaunched right now, by store (one per test) and
+/// `(host, tmux name)`.
+type RelaunchSet = Mutex<std::collections::HashSet<(usize, String, String)>>;
+static RELAUNCHING: std::sync::LazyLock<RelaunchSet> = std::sync::LazyLock::new(Default::default);
+
+/// One relaunch of a pane at a time ([`restart_session`],
+/// [`recreate_session`]): a second caller is refused with `E_CONFLICT`
+/// while the first runs, and the claim goes when the guard drops. Two
+/// restarts of one pane (a person's Switch account and the automatic
+/// switch, Control's own switch and the panel's Restart) each respawned it
+/// and each recorded its login when its own SSH call came back, so the row
+/// could name a login the pane does not run under (review w07-6).
+pub(super) struct Relaunching((usize, String, String));
+
+impl Relaunching {
+    pub(super) fn take(
+        store: &Mutex<Store>,
+        host_alias: &str,
+        name: &str,
+    ) -> Result<Self, IpcError> {
+        let key = (
+            store as *const Mutex<Store> as usize,
+            host_alias.to_string(),
+            name.to_string(),
+        );
+        let mut set = RELAUNCHING.lock().unwrap_or_else(|e| e.into_inner());
+        if !set.insert(key.clone()) {
+            return Err(IpcError::new(
+                codes::E_CONFLICT,
+                format!("{name} on {host_alias} is already being restarted; try again in a moment"),
+            ));
+        }
+        Ok(Self(key))
+    }
+}
+
+impl Drop for Relaunching {
+    fn drop(&mut self) {
+        RELAUNCHING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
 /// [`restart_session`]'s re-check after a login-switch relaunch: whether
 /// the row was killed (ghosted as `killed`) or removed since the guard at
 /// the top let the switch through. That guard refuses a row already killed,
@@ -3040,6 +3086,8 @@ pub(crate) fn record_relaunched_login(
     if let Some(profile) = switch {
         s.set_session_profile(session_id, profile.as_deref())?;
     }
+    // The new process took its login's current token or key (review w07-1).
+    crate::service::login_health::note_relaunched(s, session_id);
     s.clear_host_login_account(session_id)
 }
 
@@ -3319,6 +3367,7 @@ pub async fn recreate_session(
         );
         (sess, cwd_src, pane_cmd, launch.profile)
     };
+    let _relaunching = Relaunching::take(store, &sess.host_alias, &sess.tmux_name)?;
     // Off the lock: `prepare` locks and awaits. Before any workspace or tmux
     // step, so an unresolved variable refuses with the session untouched.
     let pane_cmd = crate::service::env::prepare(

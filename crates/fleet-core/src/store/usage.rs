@@ -327,12 +327,7 @@ impl Store {
         )?;
         // Redesign 4.2: and again keyed by the session's account and the
         // slice's model, for cost per account and per model.
-        let account: Option<String> = self.conn.query_row(
-            "SELECT account_uuid FROM sessions WHERE id = ?1",
-            rusqlite::params![session_id],
-            |r| r.get(0),
-        )?;
-        let account = account.unwrap_or_default();
+        let account = self.booking_account(session_id)?;
         let book = |day: i64,
                     backfill: bool,
                     slice_model: Option<&str>,
@@ -400,6 +395,31 @@ impl Store {
             ],
         )?;
         Ok(())
+    }
+
+    /// The account a session's spend is booked to (`''`: none known): its
+    /// own link, else, for a Claude session whose link is not filled yet
+    /// (`set_session_profile` and a relaunch drop it until a later
+    /// reconcile), the account of the login it runs under as the host row
+    /// lists it. Booked to `''`, that spend never counted toward the
+    /// account's daily limit and nothing moved it later (review w08-6).
+    pub(crate) fn booking_account(&self, session_id: i64) -> Result<String, rusqlite::Error> {
+        let account: Option<String> = self.conn.query_row(
+            "SELECT COALESCE(s.account_uuid, CASE \
+               WHEN s.agent != 'claude' OR s.kind = 'shell' THEN NULL \
+               WHEN s.claude_profile IS NULL \
+                 THEN (SELECT h.account_uuid FROM hosts h WHERE h.alias = s.host_alias) \
+               ELSE (SELECT json_extract(p.value, '$.account_uuid') FROM hosts h, \
+                       json_each(CASE WHEN json_valid(h.claude_profiles) \
+                                 THEN h.claude_profiles ELSE '[]' END) p \
+                     WHERE h.alias = s.host_alias \
+                       AND json_extract(p.value, '$.name') = s.claude_profile LIMIT 1) \
+               END) \
+             FROM sessions s WHERE s.id = ?1",
+            rusqlite::params![session_id],
+            |r| r.get(0),
+        )?;
+        Ok(account.unwrap_or_default())
     }
 
     /// Add `t` to one `usage_daily_account` row (migration 130), keyed
@@ -1212,6 +1232,55 @@ mod tests {
             Some(&(3, false, Some("opus"), t(2))),
             "a remainder past every slice books live today, under the last model"
         );
+    }
+
+    /// Review w08-6: a profile-started session whose account link is not
+    /// filled yet books to its login's account, not to `''`.
+    #[test]
+    fn spend_of_a_session_with_no_link_yet_books_to_its_logins_account() {
+        let s = Store::open_in_memory().unwrap();
+        s.upsert_host("h1").unwrap();
+        s.set_host_profiles(
+            "h1",
+            &[crate::store::HostProfileRow {
+                name: "api".into(),
+                account_uuid: Some("apikey-0123456789abcdef".into()),
+                email: None,
+                credential: None,
+            }],
+        )
+        .unwrap();
+        let id = s
+            .upsert_session("a", "h1", None, None, 1, 1, "running", None)
+            .unwrap();
+        // The host lists no account of its own: nothing to book to.
+        assert_eq!(s.booking_account(id).unwrap(), "");
+        // Started under `api`; the account has no row yet, so the link is
+        // NULL until a reconcile fills it.
+        s.set_session_profile(id, Some("api")).unwrap();
+        assert_eq!(s.get_session_by_id(id).unwrap().unwrap().account_uuid, None);
+        assert_eq!(s.booking_account(id).unwrap(), "apikey-0123456789abcdef");
+        // A profile the host does not list, a shell, another agent: `''`.
+        s.set_session_profile(id, Some("gone")).unwrap();
+        assert_eq!(s.booking_account(id).unwrap(), "");
+        s.set_session_profile(id, Some("api")).unwrap();
+        s.conn
+            .execute("UPDATE sessions SET agent = 'codex' WHERE id = ?1", [id])
+            .unwrap();
+        assert_eq!(s.booking_account(id).unwrap(), "");
+        // The row's own link wins.
+        s.upsert_account(&AccountRow {
+            uuid: "acc-x".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        s.conn
+            .execute(
+                "UPDATE sessions SET agent = 'claude', account_uuid = 'acc-x' WHERE id = ?1",
+                [id],
+            )
+            .unwrap();
+        assert_eq!(s.booking_account(id).unwrap(), "acc-x");
     }
 
     /// Redesign 4.2: every pass books `usage_daily_account` beside

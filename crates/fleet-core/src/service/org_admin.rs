@@ -48,7 +48,7 @@ use std::sync::Mutex;
 #[derive(Clone, Debug, Default, Serialize, Deserialize, rmcp::schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars", rename = "OrgAdminParams")]
 pub struct OrgAdminArgs {
-    /// list_orgs|add_org|update_org|remove_org|add_rule|remove_rule|assign_host|unassign_host|assign_tracker|set_org_setting|list_devices|pair_device|revoke_device|set_device_trust|rename_device|set_device_mode|bind_device|set_device_person|grant_catalog|list_people|add_person|rename_person|disable_person|enable_person|list_members|set_member|remove_member|member_grants|revoke_member_grants|narrow_member_grants|set_hub_org|set_admins_see_unclaimed|rule_preview|add_project|remove_project|revoke_share|narrow_share
+    /// list_orgs|add_org|update_org|remove_org|add_rule|remove_rule|assign_host|unassign_host|assign_tracker|set_org_setting|org_setting_history|list_devices|pair_device|revoke_device|set_device_trust|rename_device|set_device_mode|bind_device|set_device_person|grant_catalog|list_people|add_person|rename_person|disable_person|enable_person|list_members|set_member|remove_member|member_grants|revoke_member_grants|narrow_member_grants|set_hub_org|set_admins_see_unclaimed|rule_preview|add_project|remove_project|revoke_share|narrow_share
     pub action: String,
     /// Org name (add/update_org), or a person's or device's new name
     /// (rename_person, rename_device).
@@ -123,7 +123,8 @@ pub struct OrgAdminArgs {
     /// Pairing code lifetime, seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl_s: Option<u64>,
-    /// set_org_setting: a setting an org may set for itself.
+    /// set_org_setting / org_setting_history: a setting an org may set
+    /// for itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     /// set_org_setting: the org's own value; absent inherits the fleet's.
@@ -228,6 +229,9 @@ pub enum Action {
     Org(OrgAction),
     /// An org's own value of a per-org setting (phase C).
     SetOrgSetting,
+    /// The org's own writes of a per-org setting, newest first (review
+    /// w13-6: audited under `<key>@org:<id>`, which nothing read).
+    OrgSettingHistory,
     ListDevices,
     /// Minted by the hub's pairing registry, so only the MCP tool runs it.
     PairDevice,
@@ -275,6 +279,7 @@ impl Action {
     pub fn parse(s: &str) -> Result<Self, IpcError> {
         Ok(match s {
             "set_org_setting" => Action::SetOrgSetting,
+            "org_setting_history" => Action::OrgSettingHistory,
             "list_devices" => Action::ListDevices,
             "pair_device" => Action::PairDevice,
             "revoke_device" => Action::RevokeDevice,
@@ -322,6 +327,7 @@ impl Action {
         matches!(
             self,
             Action::Org(OrgAction::ListOrgs)
+                | Action::OrgSettingHistory
                 | Action::ListDevices
                 | Action::ListPeople
                 | Action::ListMembers
@@ -768,6 +774,7 @@ fn check(s: &Store, action: Action, args: &OrgAdminArgs, me: Me<'_>) -> Result<(
             Err(forbidden("which org a tracker or a device belongs to"))
         }
         Action::SetOrgSetting
+        | Action::OrgSettingHistory
         | Action::ListMembers
         | Action::SetMember
         | Action::RemoveMember
@@ -1307,7 +1314,8 @@ fn audited_resource(action: Action, args: &OrgAdminArgs) -> Option<(&'static str
         | Action::ListPeople
         | Action::ListMembers
         | Action::MemberGrants
-        | Action::RulePreview => return None,
+        | Action::RulePreview
+        | Action::OrgSettingHistory => return None,
     })
 }
 
@@ -1477,6 +1485,21 @@ fn run_action(
             };
             crate::service::settings::set_for_org(s, org, key, args.value.as_deref(), actor)?;
             to_json(&crate::service::settings::org_settings(s, org))
+        }
+        // Where the authority is: an org admin reads only their own org's
+        // writes (`own_org`), never another's or the fleet's own history.
+        Action::OrgSettingHistory => {
+            let org = org_of(s, args)?.ok_or_else(|| {
+                IpcError::new(codes::E_INVALID, "org_setting_history needs org_id or org")
+            })?;
+            let key = need(&args.key, name, "key")?;
+            if crate::service::settings::spec(key).is_none_or(|sp| !sp.per_org) {
+                return Err(IpcError::new(
+                    codes::E_INVALID,
+                    format!("{key} is not a setting an org can set for itself"),
+                ));
+            }
+            to_json(&s.setting_audit(&format!("{key}@org:{org}"), 20)?)
         }
         Action::ListDevices => to_json(&list_devices(s, me)?),
         Action::ListPeople => match me.authority {
