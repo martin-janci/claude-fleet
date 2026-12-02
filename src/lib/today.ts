@@ -214,14 +214,29 @@ export function groupStatusLabel(g: Pick<TodayGroup, 'status_name' | 'status_cat
   }
 }
 
-function groupLine(g: TodayGroup, bucket: TodayBucket): string[] {
+/** What the view knows beside the digest, so the copy says what the screen
+ *  says (review w27-9). */
+export interface StandupOpts {
+  /** Sessions whose Jev reading the person set aside with "Not waiting". */
+  setAside?: ReadonlySet<number>;
+  /** Sessions whose waits are their owner's (`TodayExtras.notMine`). */
+  notMine?: ReadonlySet<number>;
+}
+
+function standupPhrase(s: TodaySession, bucket: TodayBucket, o: StandupOpts): string {
+  // Under "Waiting on me", one that waits on somebody else says so.
+  if (bucket === 'waiting' && s.attention && o.notMine?.has(s.id)) return `${s.name} (waits on its owner)`;
+  return sessionPhrase(s, bucket, o.setAside?.has(s.id) ?? false);
+}
+
+function groupLine(g: TodayGroup, bucket: TodayBucket, o: StandupOpts = {}): string[] {
   const extras: string[] = [];
   const status = groupStatusLabel(g);
   if (status) extras.push(status);
   const pr = g.sessions.find((s) => s.pr_url);
   if (pr?.pr_url) extras.push(pr.ci_status ? `PR ${pr.pr_url} (CI ${pr.ci_status})` : `PR ${pr.pr_url}`);
-  const names = g.sessions.map((s) => sessionPhrase(s, bucket)).join(', ');
-  if (!g.key) return g.sessions.map((s) => `- ${sessionPhrase(s, bucket)}`);
+  const names = g.sessions.map((s) => standupPhrase(s, bucket, o)).join(', ');
+  if (!g.key) return g.sessions.map((s) => `- ${standupPhrase(s, bucket, o)}`);
   const tail = [...extras, names].filter(Boolean).join(' · ');
   return [`- ${groupLabel(g)}${tail ? ` — ${tail}` : ''}`];
 }
@@ -248,18 +263,18 @@ function shippedLine(x: TodayShipped): string {
  * each only when it has something. Tracker titles are copied as they are (the
  * clipboard is the person's own, not an agent's).
  */
-export function standupText(v: TodayView): string {
+export function standupText(v: TodayView, o: StandupOpts = {}): string {
   const parts: string[] = [];
   const section = (title: string, lines: string[]) => {
     if (lines.length > 0) parts.push([title, ...lines].join('\n'));
   };
   section('Shipped', v.shipped.map(shippedLine));
-  section('In progress', v.inProgress.flatMap((g) => groupLine(g, 'in_progress')));
+  section('In progress', v.inProgress.flatMap((g) => groupLine(g, 'in_progress', o)));
   section('Waiting on me', [
-    ...v.waiting.flatMap((g) => groupLine(g, 'waiting')),
+    ...v.waiting.flatMap((g) => groupLine(g, 'waiting', o)),
     ...(v.missions ?? []).map(missionLine),
   ]);
-  section('Stale', v.stale.flatMap((g) => groupLine(g, 'stale')));
+  section('Stale', v.stale.flatMap((g) => groupLine(g, 'stale', o)));
   return parts.length > 0 ? parts.join('\n\n') + '\n' : 'Nothing to report.\n';
 }
 

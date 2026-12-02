@@ -81,6 +81,29 @@ describe('hosts table: Accounts signed in', () => {
     expect(accountsSignedIn(host('nas', { account_uuid: null }), byUuid)).toEqual([]);
   });
 
+  // Review w25-3.
+  it('keeps two accounts with the same name before the @ apart', () => {
+    const m = new Map(byUuid);
+    m.set('acc-w', { ...WORK, uuid: 'acc-w', email: 'martin@work.example', nickname: null });
+    m.set('acc-g', { ...GMAIL, uuid: 'acc-g', email: 'martin@gmail.com', nickname: null });
+    const h = host('mac', { account_uuid: 'acc-w', claude_profiles: [{ name: 'personal', account_uuid: 'acc-g' }] });
+    const cell = accountsSignedIn(h, m);
+    expect(cell).toHaveLength(2);
+    expect(new Set(cell).size).toBe(2);
+  });
+
+  it('leaves out a login that is signed out', () => {
+    const h = host('mac', {
+      account_uuid: WORK.uuid,
+      claude_profiles: [{ name: 'admin', account_uuid: ADMIN.uuid }],
+      signed_out_logins: [{ profile: 'admin', since: NOW - 60 }] as never,
+    });
+    expect(accountsSignedIn(h, byUuid)).toEqual(['m-janci']);
+    expect(accountsSignedIn({ ...h, signed_out_logins: [{ profile: null, since: NOW - 60 }] as never }, byUuid)).toEqual([
+      'admin-janci',
+    ]);
+  });
+
   it('uses the nickname when the account has one', () => {
     const m = new Map(byUuid);
     m.set(GMAIL.uuid, { ...GMAIL, nickname: 'personal' });

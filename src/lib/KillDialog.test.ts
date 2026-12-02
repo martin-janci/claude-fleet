@@ -88,6 +88,48 @@ describe('KillDialog', () => {
     expect(asked.map((r: { id: number }) => r.id)).toEqual([1]);
   });
 
+  // Review w31-6: a Clean up that failed for every session used to close
+  // the dialog (and the bulk caller cleared the selection with it).
+  it('stays open when Clean up failed for every session, and names what failed otherwise', async () => {
+    inspections['api--done'] = clean;
+    inspections['api--also'] = clean;
+    const oncleaned = vi.fn();
+    const a = session('mac', 'api--done', { id: 2 });
+    const b = session('mac', 'api--also', { id: 3 });
+    let fail: (name: string) => boolean = () => true;
+    const base = vi.mocked(invoke).getMockImplementation() as unknown as (cmd: string, raw?: unknown) => Promise<unknown>;
+    vi.mocked(invoke).mockImplementation(async (cmd: string, raw?: unknown): Promise<unknown> => {
+      const name = (raw as { args?: { tmux_name?: string } } | undefined)?.args?.tmux_name ?? '';
+      if (cmd === 'discard_kill_session' && fail(name)) throw { code: 'E_SSH', message: 'host is offline' };
+      return base(cmd, raw);
+    });
+    render(KillDialog, { targets: [a, b], mode: 'cleanup', onkill: vi.fn(), oncleaned, oncancel: vi.fn() });
+    await flush();
+    await fireEvent.click(screen.getByTestId('kill-cleanup'));
+    await flush();
+    expect(oncleaned).not.toHaveBeenCalled();
+    expect((screen.getByTestId('kill-cleanup') as HTMLButtonElement).disabled).toBe(false);
+    fail = (name) => name === 'api--also';
+    await fireEvent.click(screen.getByTestId('kill-cleanup'));
+    await flush();
+    const [removed, , failed] = oncleaned.mock.calls[0];
+    expect(removed.map((r: { id: number }) => r.id)).toEqual([2]);
+    expect(failed.map((r: { id: number }) => r.id)).toEqual([3]);
+  });
+
+  // Review w31-1: a target that joins an open dialog is checked too.
+  it('checks a target that replaces the one the dialog opened for', async () => {
+    inspections['api--fix'] = dirty;
+    inspections['api--done'] = clean;
+    const props = { onkill: vi.fn(), oncleaned: vi.fn(), oncancel: vi.fn() };
+    const r = render(KillDialog, { targets: [session('mac', 'api--fix', { id: 1 })], ...props });
+    await flush();
+    await r.rerender({ targets: [session('mac', 'api--done', { id: 2 })], ...props });
+    await flush();
+    expect(calls('inspect_safe_kill')).toHaveLength(2);
+    expect(screen.queryAllByTestId('kill-dirty-row')).toHaveLength(0);
+  });
+
   it('says so when the tree is clean', async () => {
     inspections['api--done'] = clean;
     render(KillDialog, {

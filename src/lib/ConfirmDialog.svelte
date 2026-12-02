@@ -34,7 +34,10 @@
   } = $props();
 </script>
 
-<Modal {title} onclose={oncancel} width="380px" testid="confirm-dialog">
+<!-- Not while the action is in flight (review w31-4): the buttons are off,
+     and Escape or the backdrop would close a dialog whose caller may only
+     report a failure inside it. Modal reopens after a stray native close. -->
+<Modal {title} onclose={busy ? undefined : oncancel} width="380px" testid="confirm-dialog">
   {#if message}
     <p class="message">{message}</p>
   {/if}

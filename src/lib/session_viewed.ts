@@ -28,6 +28,16 @@ const SHOWS_SESSION: ReadonlySet<Destination> = new Set<Destination>(['session',
 /** Whether the selected session is what the main window shows. */
 export const sessionOnScreen: Readable<boolean> = derived(destination, (d) => SHOWS_SESSION.has(d));
 
+/** What the selected session's `last_viewed_at` was when this visit began,
+ *  before the visit's own stamp moved it (review w14-1). */
+let visit: { id: number; seenAt: number | null } | null = null;
+
+/** When the person had last looked at session `id` before the visit under
+ *  way; `undefined` when `id` is not the session being visited. */
+export function seenBeforeVisit(id: number): number | null | undefined {
+  return visit?.id === id ? visit.seenAt : undefined;
+}
+
 /** Watch `selected` and stamp it viewed as above. Returns the stop. */
 export function trackViewedSession(
   selected: Readable<SessionRow | null>,
@@ -55,6 +65,9 @@ export function trackViewedSession(
     check();
   });
   const unsubscribe = selected.subscribe((s) => {
+    // Before `check`: its stamp comes back as a row event for the same id.
+    if (!s) visit = null;
+    else if (visit?.id !== s.id) visit = { id: s.id, seenAt: s.last_viewed_at ?? null };
     current = s;
     check();
   });

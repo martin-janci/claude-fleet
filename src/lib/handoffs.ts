@@ -83,9 +83,13 @@ export function listHandoffs(limit = HANDOFFS_SHOWN): Promise<Result<ControlHand
 
 /** Re-read the receipts; a failed read keeps what is shown. */
 export async function refreshHandoffs(): Promise<void> {
+  // Only the newest read lands (review w27-10).
+  const mine = ++handoffsGen;
   const r = await listHandoffs();
+  if (mine !== handoffsGen) return;
   if (r.ok && Array.isArray(r.value)) handoffs.set(r.value);
 }
+let handoffsGen = 0;
 
 let hosts = 0;
 let stop: (() => void) | null = null;

@@ -16,6 +16,8 @@
   import { refreshTrackersHealth, trackersHealth, trackersSummary } from './lib/tracker_health';
   import Sidebar from './lib/Sidebar.svelte';
   import FirstRun from './lib/FirstRun.svelte';
+  import Attention from './lib/Attention.svelte';
+  import { initOsNotifications } from './lib/notify';
   import SettingsDialog from './lib/SettingsDialog.svelte';
   import Lazy from './lib/Lazy.svelte';
   import { lazyViews, preloadLazyViews } from './lib/lazy_views';
@@ -146,6 +148,17 @@
   $effect(() => {
     writePref('layout.sidebar-collapsed', sidebarCollapsed);
   });
+  // The sidebar's TrackerAttention re-reads fleet health every minute; a
+  // collapsed rail unmounts it, and that read is also the only refresh of
+  // the hub's Writing help list for an org-bound device (review w04-1).
+  $effect(() => {
+    if (!sidebarCollapsed) return;
+    const t = setInterval(() => {
+      if (get(hubStatus).unavailable || windowHidden()) return;
+      void refreshTrackersHealth();
+    }, 60_000);
+    return () => clearInterval(t);
+  });
 
   let health = $state<Health | null>(null);
   // Which version belongs to whom. `health` is the FLEET in front of the
@@ -265,6 +278,9 @@
     // Before anything is awaited: whether this launch is warm (no splash)
     // is decided from the stamp the last run left.
     stopActivity = trackActivity();
+    // Before the first notification: the plugin reports a click only for
+    // one shown after its listener exists (review w04-2).
+    initOsNotifications();
     // FIRST, and awaited: the rest of this function branches on it. A hub
     // client must not poll account usage (the backend refuses it, so it would
     // be an error toast on every launch for a panel that does not apply), and
@@ -364,11 +380,9 @@
       // or another desktop is read back here, not only while Settings is
       // open. One call per flush, however many keys the flush carried.
       // A device the hub refuses its settings reads which Writing help
-      // toggles are on from the health answer instead (review w19-2).
-      onSettingsChanged: () =>
-        void loadFleetSettings().then((r) => {
-          if (!r.ok) void refreshTrackersHealth();
-        }),
+      // toggles are on from the health answer instead (review w19-2):
+      // `loadFleetSettings` asks for it, for every caller (w04-4).
+      onSettingsChanged: () => void loadFleetSettings(),
     });
     markStartup('backend');
     const [pr, sr, hr, ar] = await Promise.all([
@@ -1259,6 +1273,9 @@
      layout. Both used to be mounted by the Sidebar,
      which a fleet page hides and a collapsed rail unmounts. -->
 <FirstRun mac={isMac} />
+<!-- The notifier (OS notifications, the chime, the quiet-hours hold) watches
+     the fleet whether or not the sidebar is there (review w04-1). -->
+<Attention />
 <StartupSplash onhubsettings={() => settingsOpen.set(true)} />
 {#if revealVersion}
   <UpdateReveal version={revealVersion} onclose={() => (revealVersion = null)} />

@@ -225,10 +225,17 @@ impl FleetTasks for RealFleetTasks {
             HubBackend::new(cfg.clone())
                 .watching(Arc::clone(&self.hub_link) as Arc<dyn ConnectionView>),
         );
-        let sink = Arc::clone(&self.frontend);
+        // A host the hub removes takes this desktop's own local workspace
+        // links to it out of sync (review w02-7): one sink for the live
+        // frames and for the resync's "gone" aliases.
+        let sink: Arc<dyn crate::backend::events::RemoteEventSink> =
+            Arc::new(crate::backend::events::PausingSink::new(
+                Arc::clone(&self.frontend) as Arc<dyn crate::backend::events::RemoteEventSink>,
+                Arc::clone(&self.store),
+            ));
         let bridge = EventBridge::new(
             Arc::new(HubSse::new(cfg)),
-            Arc::clone(&sink) as Arc<dyn crate::backend::events::RemoteEventSink>,
+            Arc::clone(&sink),
             Arc::new(HubResync::new(hub, sink)),
             Arc::new(RealDelay),
             self.shutdown.clone(),

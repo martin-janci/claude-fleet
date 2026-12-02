@@ -8,6 +8,7 @@
   import { attentionFacts } from './attention_facts';
   import { effectiveScope, scopes, scopeOf, needsYouElsewhere } from './orgs';
   import { pickPrimaryScope } from './fleet_filters';
+  import { waitsOnMeOf } from './access';
 
   let nowSec = $state(Math.floor(Date.now() / 1000));
   $effect(() => {
@@ -15,7 +16,9 @@
     return () => clearInterval(t);
   });
   const elsewhere = $derived(
-    needsYouElsewhere($sessions, $effectiveScope, $scopes, $scopeOf, {
+    // The same rows the Needs you pill counts: a teammate's or a Read
+    // share's wait is its owner's (review w02-5).
+    needsYouElsewhere($sessions.filter((s) => $waitsOnMeOf(s)), $effectiveScope, $scopes, $scopeOf, {
       idleSecs: $attentionIdleMinutes * 60,
       now: nowSec,
       facts: $attentionFacts,

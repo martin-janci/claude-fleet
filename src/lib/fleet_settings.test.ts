@@ -219,6 +219,30 @@ describe('hubGatedOn', () => {
     }
   });
 
+  // w04-4: a read refused AFTER one that answered (a role taken away, a
+  // client bound to an org while the window runs) drops the stale answer and
+  // asks the hub's health for its list, without waiting for a frame.
+  it('a read refused after a good one goes back to the hub\'s list', async () => {
+    const mock = mockedInvoke as ReturnType<typeof vi.fn>;
+    hubWritingHelp.set(null);
+    mock.mockResolvedValueOnce({ 'work.prompt_tune': 'true', 'work.context_help': 'true' });
+    await loadFleetSettings();
+    expect(get(hubGated)('work.prompt_tune')).toBe(true);
+    mock.mockImplementation((cmd: string) =>
+      cmd === 'get_fleet_settings'
+        ? Promise.reject({ code: 'E_FORBIDDEN', message: 'not this device' })
+        : Promise.resolve({ writing_help: ['work.context_help'] }),
+    );
+    await loadFleetSettings();
+    expect(get(hubSettingKeys)).toBeNull();
+    expect(get(fleetSettings)['work.prompt_tune']).toBe(SETTING_DEFAULTS['work.prompt_tune']);
+    await vi.waitFor(() => expect(get(hubWritingHelp)).not.toBeNull());
+    expect(mock.mock.calls.some((c) => c[0] === 'health_check')).toBe(true);
+    expect(get(hubGated)('work.prompt_tune')).toBe(false);
+    expect(get(hubGated)('work.context_help')).toBe(true);
+    hubWritingHelp.set(null);
+  });
+
   // w19-2: the hub says which toggles are on in `fleet_health`, which every
   // device may read; a device refused the settings goes by that.
   it("a refused read goes by the hub's own list of what is on", async () => {

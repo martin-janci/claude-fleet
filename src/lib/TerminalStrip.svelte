@@ -30,6 +30,7 @@
     onclear,
     onpopout = undefined,
     host = null,
+    sessionId = null,
     opensOn = 'worktree',
     onopenson = undefined,
     activity = {},
@@ -54,6 +55,10 @@
     /** The session's host, for the "New terminal opens on" picker; null
      *  hides the picker. */
     host?: string | null;
+    /** The session these shells belong to. The strip is one instance for
+     *  every session, and "Kill Shell 2?" asked on one must not stay up to
+     *  kill the next one's Shell 2 (review w31-1). */
+    sessionId?: number | null;
     /** Where + New starts the next terminal (Terminals board). */
     opensOn?: TerminalStart;
     onopenson?: (at: TerminalStart) => void;
@@ -79,6 +84,11 @@
   let menuFor = $state<number | null>(null);
   let killAsk = $state<number | null>(null);
   let menuEl = $state<HTMLElement | null>(null);
+  $effect.pre(() => {
+    void sessionId;
+    killAsk = null;
+    menuFor = null;
+  });
 
   async function openMenu(n: number) {
     menuFor = n;

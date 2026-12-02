@@ -21,6 +21,7 @@
     formatResetShort,
     freshness,
     leftPct,
+    modelBuckets,
     refreshCountdown,
     severityLeft,
     severity,
@@ -139,11 +140,17 @@
   $effect(() => {
     void loadAutoSwitch(true);
   });
-  async function changeAutoSwitch(patch: AutoSwitchPatch) {
+  async function changeAutoSwitch(patch: AutoSwitchPatch, box: HTMLInputElement) {
     autoSwitchBusy = true;
     const r = await setAutoSwitch(patch);
     autoSwitchBusy = false;
-    if (!r.ok) pushError(r.error, 'Changing automatic switching failed');
+    if (r.ok) return;
+    pushError(r.error, 'Changing automatic switching failed');
+    // Nothing was saved, so the store did not move, and a one-way `checked`
+    // whose value did not change is not written again: put the box back by
+    // hand, or it shows what the person clicked (review w25-1).
+    const kept = $autoSwitchState;
+    if (kept) box.checked = 'enabled' in patch ? kept.enabled : kept.continue_after;
   }
 
   const pausedOf = (a: AccountSummary): SessionRow[] =>
@@ -258,6 +265,19 @@
     picked === null ? (list[0] ?? null) : (list.find((a) => a.uuid === picked) ?? null),
   );
   const pickedMissing = $derived(picked !== null && selected === null);
+  // A pick that WAS in the list and has left it (its last login removed from
+  // its own detail) is no pill naming an unknown account: back to the first
+  // account, not "That account is not in this fleet's list." (review w25-9).
+  let pickedListed: string | null = null;
+  $effect(() => {
+    const uuid = picked;
+    if (uuid === null) return;
+    if (list.some((a) => a.uuid === uuid)) pickedListed = uuid;
+    else if (pickedListed === uuid) {
+      pickedListed = null;
+      picked = null;
+    }
+  });
 
   // History for the selected account, re-read when the selection changes or
   // its usage moves (a new snapshot was just written).
@@ -379,6 +399,24 @@
     };
   }
 
+  /** A model's own weekly window (Opus, Sonnet) that holds the account
+   *  back: it binds the weekly figure, or is used up. The two meters do not
+   *  show it, so an account paused by it read "90% left · 40% left" beside
+   *  its paused sessions, with no reason (review w25-2). */
+  function modelRows(a: AccountSummary): { model: string; left: number; atLimit: boolean; reset: string; resetShort: string }[] {
+    const fetched = a.usage?.fetched_at ?? null;
+    return modelBuckets(a.usage?.usage ?? null)
+      .filter((b) => freshness('weekly', fetched, b.window.resets_at, now, b.window.utilization) !== 'expired')
+      .filter((b) => b.binds || b.left <= 0)
+      .map((b) => ({
+        model: b.model,
+        left: b.left,
+        atLimit: b.left <= 0,
+        reset: formatReset('weekly', b.window.resets_at, now, locale, timeZone),
+        resetShort: formatResetShort('weekly', b.window.resets_at, now, locale, timeZone),
+      }));
+  }
+
   const SPARK_W = 240;
   const SPARK_H = 36;
 
@@ -429,7 +467,7 @@
           data-testid="accounts-auto-switch-toggle"
           checked={autoSwitch.enabled}
           disabled={autoSwitchBusy}
-          onchange={(e) => void changeAutoSwitch({ enabled: e.currentTarget.checked })}
+          onchange={(e) => void changeAutoSwitch({ enabled: e.currentTarget.checked }, e.currentTarget)}
         />
         Switch my sessions automatically when their account runs out
       </label>
@@ -439,7 +477,7 @@
           data-testid="accounts-auto-switch-continue"
           checked={autoSwitch.continue_after}
           disabled={autoSwitchBusy || !autoSwitch.enabled}
-          onchange={(e) => void changeAutoSwitch({ continue_after: e.currentTarget.checked })}
+          onchange={(e) => void changeAutoSwitch({ continue_after: e.currentTarget.checked }, e.currentTarget)}
         />
         then tell it to continue where it stopped
       </label>
@@ -508,6 +546,12 @@
                   <span class="w-val">
                     {#if w.unknown}? left{:else if w.left === null}—{:else}{w.left}% left{#if w.resetShort} · {w.resetShort}{/if}{/if}
                   </span>
+                </span>
+              {/each}
+              {#each modelRows(a).filter((m) => m.atLimit) as m (m.model)}
+                <span class="line" data-level="limit" data-testid="account-card-model-limit">
+                  <span class="w-title">{m.model} week</span>
+                  <span class="w-val">{m.left}% left{#if m.resetShort} · {m.resetShort}{/if}</span>
                 </span>
               {/each}
               <span class="meta" data-testid="account-counts">
@@ -670,6 +714,20 @@
                 {:else}
                   <span class="sub" data-testid="account-history-empty-{kind}">{historyBlocked !== null ? 'History is kept on the hub' : 'No history yet'}</span>
                 {/if}
+              </div>
+            </div>
+          {/each}
+          {#each modelRows(a) as m (m.model)}
+            <div class="window" data-level={m.atLimit ? 'limit' : 'none'} data-testid="account-model-window">
+              <div class="w-head">
+                <span class="w-title">{m.model} week</span>
+                <span class="w-val">
+                  {m.left}% left
+                  {#if m.atLimit}<span class="badge">■ {severityBadge('limit', a.account.has_extra_usage)?.word}</span>{/if}
+                </span>
+              </div>
+              <div class="sub">
+                {m.reset}{#if m.atLimit} · sessions started on {m.model} wait for it{/if}
               </div>
             </div>
           {/each}

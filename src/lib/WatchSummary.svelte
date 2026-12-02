@@ -10,13 +10,17 @@
   import { draftedBy } from './ai_proposal';
   import DraftedLabel from './DraftedLabel.svelte';
   import type { SessionRow } from './sessions';
-  import { fleetSettings, settingBool, SETTING_KEYS } from './fleet_settings';
+  import { untrack } from 'svelte';
+  import { hubGated, SETTING_KEYS } from './fleet_settings';
+  import { seenBeforeVisit } from './session_viewed';
   import { checkLabel, clock, defaultSince, sessionSummarySince, turnsLabel, type WatchSummary } from './watch_summary';
 
   let { session }: { session: Pick<SessionRow, 'id' | 'last_viewed_at'> } = $props();
 
-  /** Writing help's "Catch-up summaries" (G4.6), off by default. */
-  const on = $derived(settingBool($fleetSettings, SETTING_KEYS.workCatchUpSummaries));
+  /** Writing help's "Catch-up summaries" (G4.6), off by default. A watcher's
+   *  device may not read the settings: the hub's own list answers there
+   *  (review w04-3). */
+  const on = $derived($hubGated(SETTING_KEYS.workCatchUpSummaries));
 
   let summary = $state<WatchSummary | null>(null);
   let busy = $state(false);
@@ -25,7 +29,13 @@
    *  the block says so once and offers nothing. */
   let refused = $state<string | null>(null);
 
-  const since = $derived(defaultSince(session.last_viewed_at, Math.floor(Date.now() / 1000)));
+  /** When the person last looked BEFORE this visit, read once per session
+   *  (review w14-1): opening an unread session stamps `last_viewed_at` with
+   *  now, and a window that starts there has nothing in it. */
+  let seenAt = $state<number | null | undefined>(undefined);
+  const since = $derived(defaultSince(seenAt, Math.floor(Date.now() / 1000)));
+  /** The run whose answer is still wanted (review w14-7). */
+  let runSeq = 0;
 
   // A different session starts from nothing. Keyed on the id, not the row:
   // a row event hands the same session back as a new object, and that must
@@ -33,17 +43,25 @@
   const sessionId = $derived(session.id);
   $effect(() => {
     void sessionId;
+    untrack(() => {
+      const before = seenBeforeVisit(session.id);
+      seenAt = before === undefined ? session.last_viewed_at : before;
+    });
     summary = null;
     error = null;
     refused = null;
+    // A run for the session before this one no longer holds the button.
+    runSeq++;
+    busy = false;
   });
 
   async function run() {
     const id = session.id;
+    const mine = ++runSeq;
     busy = true;
     error = null;
     const r = await sessionSummarySince(id, since);
-    if (id !== session.id) return;
+    if (mine !== runSeq) return;
     busy = false;
     if (r.ok) {
       summary = r.value;

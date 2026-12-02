@@ -119,6 +119,25 @@ describe('standupText', () => {
     );
   });
 
+  // Review w27-9: "the copy never says more than the screen".
+  it('says what the screen says about a reading set aside and a wait that is its owner\'s', () => {
+    const t: Today = {
+      since: 0,
+      now: 200,
+      groups: [
+        { bucket: 'in_progress', sessions: [s(5, 'fed-v2', { proposed: 'waiting' })] },
+        { bucket: 'waiting', sessions: [s(1, 'theirs', { attention: 'waiting' })] },
+      ],
+      shipped: [],
+    };
+    const v = scopeToday(t, 'all', [], scopeOf);
+    expect(standupText(v)).toContain('- fed-v2 (probably waiting)');
+    const said = standupText(v, { setAside: new Set([5]), notMine: new Set([1]) });
+    expect(said).toContain('- fed-v2\n');
+    expect(said).not.toContain('probably waiting');
+    expect(said).toContain('- theirs (waits on its owner)');
+  });
+
   it('says so when there is nothing', () => {
     const empty = scopeToday({ since: 0, now: 1, groups: [], shipped: [] }, 'all', [], scopeOf);
     expect(isEmptyView(empty)).toBe(true);

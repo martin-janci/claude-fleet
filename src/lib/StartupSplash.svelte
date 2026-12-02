@@ -14,6 +14,7 @@
   import { sessions } from './sessions';
   import { attentionIdleMinutes } from './notify';
   import { waitingForYou } from './waiting_count';
+  import { waitsOnMeOf } from './access';
   import { durationMs } from './motion';
   import { tokenPx } from './layout_tokens';
   import { GIVE_UP_MS, splashShown, startupFacts, startupStage, warmStart } from './startup';
@@ -87,7 +88,7 @@
   const answered = $derived(visibleHosts.filter((h) => h.reachable).length);
   const workRows = $derived($sessions.length);
   const needYou = $derived(
-    waitingForYou($sessions, { idleSecs: $attentionIdleMinutes * 60, now: Math.floor(now / 1000) }),
+    waitingForYou($sessions.filter((s) => $waitsOnMeOf(s)), { idleSecs: $attentionIdleMinutes * 60, now: Math.floor(now / 1000) }),
   );
 
   const title = $derived(

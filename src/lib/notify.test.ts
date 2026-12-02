@@ -20,6 +20,7 @@ import {
   attentionIdleMinutes,
   closeOsNotification,
   heldByQuietHours,
+  initOsNotifications,
   notificationsThroughPlugin,
   QuietHold,
   quietSummary,
@@ -102,18 +103,28 @@ describe('through tauri-plugin-notification (review w11-11)', () => {
     delete (globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
   });
 
-  it('posts with a numeric id, opens on a click by that id, and takes it down by id', () => {
+  const settle = async () => {
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+  };
+
+  // Review w04-2: the plugin reports a click (and, on Linux, can withdraw)
+  // only for a notification shown after a listener exists, so the first one
+  // waits for the registration instead of going out ahead of it.
+  it('posts with a numeric id, opens on a click by that id, and takes it down by id', async () => {
     const { shown } = installFakeNotification('granted');
     expect(notificationsThroughPlugin()).toBe(false);
     (globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
     expect(notificationsThroughPlugin()).toBe(true);
     const opened = vi.fn();
     expect(showOsNotification('dev-x needs you', 'trn', 'needs_you-7', opened)).toBe(true);
+    // Not before the listener is registered.
+    expect(shown).toHaveLength(0);
+    await settle();
+    expect(plugin.clicks).toHaveLength(1);
     expect(shown).toHaveLength(1);
     const id = (shown[0] as { id?: number }).id;
     expect(typeof id).toBe('number');
     expect(shown[0]).toEqual({ title: 'dev-x needs you', body: 'trn', id });
-    expect(plugin.clicks).toHaveLength(1);
     plugin.clicks[0]({ actionId: 'tap', notification: { id: id! } });
     expect(opened).toHaveBeenCalledTimes(1);
     // The click took it down; a second one finds nothing to run.
@@ -122,13 +133,25 @@ describe('through tauri-plugin-notification (review w11-11)', () => {
     expect(opened).toHaveBeenCalledTimes(1);
   });
 
-  it('withdraws a notification its row no longer earns', () => {
+  it('withdraws a notification its row no longer earns', async () => {
     const { shown } = installFakeNotification('granted');
     (globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
     showOsNotification('dev-y failed', 'trn', 'failed-8');
+    await settle();
     const id = (shown[0] as { id?: number }).id;
     closeOsNotification('failed-8');
     expect(plugin.removed).toContainEqual([{ id }]);
+  });
+
+  it('does not post one that was withdrawn before the listener answered, and registers once', async () => {
+    const { shown } = installFakeNotification('granted');
+    (globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    initOsNotifications();
+    showOsNotification('dev-z needs you', 'trn', 'needs_you-9');
+    closeOsNotification('needs_you-9');
+    await settle();
+    expect(shown).toHaveLength(0);
+    expect(plugin.clicks).toHaveLength(1);
   });
 });
 
@@ -193,9 +216,11 @@ describe('what quiet hours hold back (review w11-12)', () => {
   });
 
   it('words the summary', () => {
-    expect(quietSummary(1, ['dev-a'])).toEqual({ title: '1 session needs you', body: 'Held during quiet hours: dev-a' });
+    expect(quietSummary(1, ['dev-a'])).toEqual({ title: '1 waiting since quiet hours', body: 'Held during quiet hours: dev-a' });
+    // Review w04-5: a failed routine run is held too, and is not a session.
+    expect(quietSummary(2, ['Routine nightly', 'Routine backup']).title).toBe('2 waiting since quiet hours');
     expect(quietSummary(5, ['a', 'b', 'c', 'd']).body).toBe('Held during quiet hours: a, b, c and 1 more');
-    expect(quietSummary(3, ['a', 'b', 'c']).title).toBe('3 sessions need you');
+    expect(quietSummary(3, ['a', 'b', 'c']).title).toBe('3 waiting since quiet hours');
   });
 });
 

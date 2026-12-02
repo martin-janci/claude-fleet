@@ -113,6 +113,9 @@
     openCommit = null;
     branches = [];
     worktreeGone = false;
+    // A confirm opened on the session before this one ("Check out main in
+    // this worktree?") would run in this one's worktree (review w31-1).
+    dialog = null;
     void loadChanges();
   });
 

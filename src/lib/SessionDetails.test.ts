@@ -185,6 +185,31 @@ describe('SessionDetails', () => {
     expect((screen.getByTestId('session-login-pick') as HTMLSelectElement).value).toBe('');
   });
 
+  // Review w31-1: the pane is one instance for every session, and the
+  // selection also moves from outside it (a clicked notification, a pop back
+  // in). A destructive confirm left open would act on the next session.
+  it('closes an open Kill confirm when another session is selected', async () => {
+    const { rerender } = render(SessionDetails, { props: { session: sampleSession } });
+    await tick();
+    await fireEvent.click((await screen.findAllByTestId('kill-from-details'))[0]);
+    await tick();
+    expect(screen.getByTestId('kill-dialog')).toBeTruthy();
+    await rerender({ session: { ...sampleSession, id: 2, tmux_name: 'dev-bar' } });
+    await tick();
+    expect(screen.queryByTestId('kill-dialog')).toBeNull();
+  });
+
+  it('closes an open Restart confirm when another session is selected', async () => {
+    const { rerender } = render(SessionDetails, { props: { session: sampleSession } });
+    await tick();
+    await fireEvent.click((await screen.findAllByTestId('restart-from-details'))[0]);
+    await tick();
+    expect(screen.getByTestId('confirm-dialog')).toBeTruthy();
+    await rerender({ session: { ...sampleSession, id: 2, tmux_name: 'dev-bar' } });
+    await tick();
+    expect(screen.queryByTestId('confirm-dialog')).toBeNull();
+  });
+
   it('a shell session has no login to switch', async () => {
     render(SessionDetails, { props: { session: { ...sampleSession, kind: 'shell' } } });
     await tick();

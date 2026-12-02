@@ -132,6 +132,9 @@ export async function choose(key: string, option: string): Promise<void> {
   if (runId != null) await followRoute(runId, option);
 }
 
+/** The receipts being handed on now, by key: their button waits. */
+export const handingOn = writable<ReadonlySet<string>>(new Set());
+
 /**
  * Hand receipt `key`'s message on to the session it is about (the person's
  * pick, else the proposal). Recorded as the person's choice when they had
@@ -141,9 +144,25 @@ export async function handOn(key: string): Promise<string | null> {
   const r = get(receipts).find((x) => x.key === key);
   if (!r) return 'That receipt is gone.';
   if (r.handed) return null;
+  // A second press while the first is on its way is the same press: the
+  // mission path reads the mission before it marks the receipt, and a
+  // second read could answer the mission's NEXT question with this text
+  // (review w27-8).
+  if (get(handingOn).has(key)) return null;
   const t = targetOf(r.route, shownOption(r));
   if (!t) return 'Pick a mission or session first.';
-  if (t.kind === 'mission') return handOnToMission(key, r, t);
+  if (t.kind === 'mission') {
+    handingOn.update((s) => new Set([...s, key]));
+    try {
+      return await handOnToMission(key, r, t);
+    } finally {
+      handingOn.update((s) => {
+        const next = new Set(s);
+        next.delete(key);
+        return next;
+      });
+    }
+  }
   const row = get(sessions).find((s) => s.id === t.id);
   if (!row || row.lost_at != null) return `${t.name} is no longer running.`;
   outbox.enqueue({ id: row.id, host_alias: row.host_alias, tmux_name: row.tmux_name }, { kind: 'prompt', text: r.text });

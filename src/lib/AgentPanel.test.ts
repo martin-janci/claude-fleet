@@ -90,6 +90,45 @@ describe('AgentPanel', () => {
     expect(invoke).toHaveBeenCalledWith('restart_session', expect.anything());
   });
 
+  // Review w27-1: status was read once per visit, so the blocked panel
+  // outlived the block (and its Restart killed the agent's recovery turn).
+  it('leaves the lost panel when a row event brings the agent back, without a remount', async () => {
+    sessions.set([row({ status: 'lost', lost_at: 100 })]);
+    await mount('lost');
+    expect(screen.getByRole('button', { name: /restart/i })).toBeTruthy();
+    invoke.mockImplementation(async (cmd: string) =>
+      cmd === 'operator_status' ? { ready: true, session: get(operatorSession), blocked: null } : null,
+    );
+    sessions.set([row({ status: 'running', lost_at: null })]);
+    await vi.waitFor(() => expect(get(operatorState)).toBe('ready'));
+    await vi.waitFor(() => expect(screen.queryByRole('button', { name: /restart/i })).toBeNull());
+    expect(invoke).not.toHaveBeenCalledWith('ensure_operator', expect.anything());
+  });
+
+  it('shows a block that arrives while Control is open', async () => {
+    sessions.set([row({ status: 'running', lost_at: null })]);
+    await mount('ready');
+    invoke.mockImplementation(async (cmd: string) =>
+      cmd === 'operator_status' ? { ready: false, session: get(operatorSession), blocked: 'lost' } : null,
+    );
+    sessions.set([row({ status: 'lost', lost_at: 200 })]);
+    expect(await screen.findByRole('button', { name: /restart/i })).toBeTruthy();
+  });
+
+  it('asks again now and then while a blocked panel is up, and keeps it through a failed read', async () => {
+    vi.useFakeTimers();
+    try {
+      await mount('no_mcp');
+      invoke.mockRejectedValue({ code: 'E_HUB_UNREACHABLE', message: 'link down' });
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(invoke).toHaveBeenCalledWith('operator_status', undefined);
+      // A read that failed says nothing about the agent: not "not running".
+      expect(get(operatorState)).toBe('no_mcp');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('shows the context chip and drops it when removed', async () => {
     await mount('ready');
     // With no session selected elsewhere in the app there is no chip at all.

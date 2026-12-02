@@ -104,29 +104,39 @@ export function agentCell(h: HostRow, newestClaude: string | null): AgentCell {
 }
 
 /** The accounts signed in on the host: its own `/login`, then each login
- *  profile's, deduplicated, by short label (an email's local part). */
+ *  profile's, once per account, by short label (an email's local part). Two
+ *  accounts whose short labels are equal (`martin@work.example`,
+ *  `martin@gmail.com`) show their full labels, so two do not read as one;
+ *  a login known to be signed out is not listed (review w25-3). */
 export function accountsSignedIn(
   h: HostRow,
   byUuid: ReadonlyMap<string, AccountRow>,
 ): string[] {
-  const out: string[] = [];
-  const add = (label: string | null | undefined) => {
+  const out: { uuid: string; label: string }[] = [];
+  const signedOut = (profile: string | null) =>
+    (h.signed_out_logins ?? []).some((l) => (l.profile ?? null) === profile);
+  const add = (uuid: string, label: string | null | undefined) => {
     const l = label?.trim();
-    if (!l) return;
-    const short =
-      l.includes("@") && !l.startsWith("@") ? l.slice(0, l.indexOf("@")) : l;
-    if (!out.includes(short)) out.push(short);
+    if (!l || out.some((o) => o.uuid === uuid)) return;
+    out.push({ uuid, label: l });
   };
-  if (h.account_uuid) {
+  if (h.account_uuid && !signedOut(null)) {
     const a = byUuid.get(h.account_uuid);
-    add(a ? accountLabel(a) : h.account_uuid.slice(0, 8));
+    add(h.account_uuid, a ? accountLabel(a) : h.account_uuid.slice(0, 8));
   }
   for (const p of h.claude_profiles ?? []) {
-    if (!p.account_uuid) continue;
+    if (!p.account_uuid || signedOut(p.name)) continue;
     const a = byUuid.get(p.account_uuid);
-    add(a ? accountLabel(a) : (p.email ?? p.account_uuid.slice(0, 8)));
+    add(p.account_uuid, a ? accountLabel(a) : (p.email ?? p.account_uuid.slice(0, 8)));
   }
-  return out;
+  const short = (l: string) =>
+    l.includes("@") && !l.startsWith("@") ? l.slice(0, l.indexOf("@")) : l;
+  const shorts = out.map((o) => short(o.label));
+  const labels = out.map((o, i) =>
+    shorts.indexOf(shorts[i]) !== shorts.lastIndexOf(shorts[i]) ? o.label : shorts[i],
+  );
+  // Two accounts with one whole label (the same nickname) still read once.
+  return labels.filter((l, i) => labels.indexOf(l) === i);
 }
 
 /** The probe facts under a host's name: `16 CPU · 64 GB RAM · worktrees

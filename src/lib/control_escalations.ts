@@ -56,7 +56,25 @@ export interface Escalation {
 export const ESCALATIONS_SHOWN = 3;
 
 export function escalationKey(s: SessionRow, bucket: TriageBucket): string {
-  return `${s.id}:${bucket}:${s.turn_seq}`;
+  const key = `${s.id}:${bucket}:${s.turn_seq}`;
+  if (bucket !== 'waiting') return key;
+  // `turn_seq` moves only when a turn ends, and one turn can ask more than
+  // once: Later on "may I git fetch" must not hide "may I git push --force"
+  // of the same turn (review w27-4). So a waiting card is also keyed by
+  // what is asked.
+  const asked = s.pending_form?.form_id ?? shortHash(s.pending_input?.detail ?? s.pending_input?.question ?? '');
+  return asked ? `${key}:${asked}` : key;
+}
+
+/** A short stable hash (FNV-1a) of what a session asks; '' for nothing. */
+function shortHash(text: string): string {
+  if (!text) return '';
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(36);
 }
 
 /** Control's own row escalates only for these: the rest it reports itself. */

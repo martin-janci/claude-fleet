@@ -36,8 +36,15 @@
     replaceOperator,
     operatorAccount,
     operatorAccountLine,
+    operatorRowKey,
+    operatorSession,
+    rereadOperator,
     type OperatorBlocked,
   } from './operator';
+  import { listen } from '@tauri-apps/api/event';
+
+  /** How often a blocked panel asks whether it still is (review w27-1). */
+  const BLOCKED_REREAD_MS = 20_000;
   import { openSettingsAt, requestHostsView, requestNewSessionOnHost } from './app_views';
   import { hosts } from './hosts';
   import { accountByUuid, accountLabel } from './accounts';
@@ -105,6 +112,30 @@
     void ensureAgent();
   });
 
+  // ...and reads its status again when it may have moved (review w27-1):
+  // the blocked panel used to outlive the block, and a new block never
+  // showed, until Control was left and reopened.
+  const rowKey = $derived(operatorRowKey($operatorSession, $sessions));
+  let seenRowKey: string | null = null;
+  $effect(() => {
+    const key = rowKey;
+    // The first value is what the mount's own read is about.
+    if (seenRowKey !== null && seenRowKey !== key) void rereadOperator();
+    seenRowKey = key;
+  });
+  onMount(() => {
+    let off: (() => void) | null = null;
+    let gone = false;
+    void listen('hub:resynced', () => void rereadOperator()).then(
+      (fn) => (gone ? fn() : (off = fn)),
+      () => {},
+    );
+    return () => {
+      gone = true;
+      off?.();
+    };
+  });
+
   // Which context's chip the person dismissed, by label rather than a bare
   // boolean: "not this context" outlives the click, but only for as long as
   // it stays the SAME context. The moment `agentContext(...)` describes
@@ -148,6 +179,14 @@
         )
       : null,
   );
+  // A block can end with no row event (the control API turned on, a host
+  // added on another device): look again now and then while one shows.
+  const isBlocked = $derived(blocked !== null);
+  $effect(() => {
+    if (!isBlocked) return;
+    const t = setInterval(() => void rereadOperator(), BLOCKED_REREAD_MS);
+    return () => clearInterval(t);
+  });
   // Which function a blocked-state button runs, keyed on `blocked.next`
   // rather than the copy string.
   function runNext() {

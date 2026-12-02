@@ -107,24 +107,37 @@ const shown = new Map<string, ShownNotification>();
 const pluginIds = new Map<string, number>();
 const pluginClicks = new Map<number, () => void>();
 let nextPluginId = 1;
-let listening = false;
+/** Settles once the plugin's click listener is registered (or could not be). */
+let listening: Promise<void> | null = null;
 
 /** The plugin reports a click as an action (`tap`) on the notification's id,
- *  once something listens. Registered at the first notification. */
-function listenForPluginClicks(): void {
-  if (listening) return;
-  listening = true;
-  try {
-    void onAction((a) => {
-      const id = a?.notification?.id;
-      const run = id === undefined ? undefined : pluginClicks.get(id);
-      run?.();
-    }).catch(() => {
-      listening = false;
-    });
-  } catch {
-    listening = false;
-  }
+ *  but only for a notification shown AFTER something listens (it decides at
+ *  show time; on Linux the same goes for `removeActive`). So this is
+ *  registered at start-up (`initOsNotifications`), and a notification is
+ *  posted only once it settled (review w04-2). */
+function listenForPluginClicks(): Promise<void> {
+  if (listening) return listening;
+  let mine: Promise<void> | null = null;
+  mine = (async () => {
+    try {
+      await onAction((a) => {
+        const id = a?.notification?.id;
+        const run = id === undefined ? undefined : pluginClicks.get(id);
+        run?.();
+      });
+    } catch {
+      // Not registered: the next notification tries again.
+      if (listening === mine) listening = null;
+    }
+  })();
+  listening = mine;
+  return mine;
+}
+
+/** Register the click listener before anything is posted. Called once from
+ *  App's start-up; a no-op where notifications do not go through the plugin. */
+export function initOsNotifications(): void {
+  if (notificationsThroughPlugin()) void listenForPluginClicks();
 }
 
 /** Take down the notification posted under `tag`, if it is still up: the
@@ -186,11 +199,6 @@ export function showOsNotification(title: string, body: string, tag?: string, on
 function showThroughPlugin(api: NotificationCtor, title: string, body: string, tag?: string, onclick?: () => void): boolean {
   if (tag) closeOsNotification(tag);
   const id = nextPluginId++;
-  try {
-    new (api as unknown as new (t: string, o: { body: string; id: number }) => unknown)(title, { body, id });
-  } catch {
-    return false;
-  }
   if (tag) pluginIds.set(tag, id);
   pluginClicks.set(id, () => {
     focusAppWindow();
@@ -198,7 +206,17 @@ function showThroughPlugin(api: NotificationCtor, title: string, body: string, t
     else pluginClicks.delete(id);
     onclick?.();
   });
-  listenForPluginClicks();
+  // Posted once the listener is there, so this one can be clicked and
+  // withdrawn too. One withdrawn meanwhile is not posted at all.
+  void listenForPluginClicks().then(() => {
+    if (!pluginClicks.has(id)) return;
+    try {
+      new (api as unknown as new (t: string, o: { body: string; id: number }) => unknown)(title, { body, id });
+    } catch {
+      pluginClicks.delete(id);
+      if (tag && pluginIds.get(tag) === id) pluginIds.delete(tag);
+    }
+  });
   return true;
 }
 
@@ -293,9 +311,11 @@ export class QuietHold {
   }
 }
 
-/** The one notification at the end of quiet hours: "3 sessions need you". */
+/** The one notification at the end of quiet hours: "3 waiting since quiet hours". */
 export function quietSummary(count: number, names: readonly string[]): { title: string; body: string } {
-  const title = count === 1 ? '1 session needs you' : `${count} sessions need you`;
+  // Not "sessions need you": the hold also counts a failed routine run and,
+  // when the Desktop column lists it, a session that finished (review w04-5).
+  const title = `${count} waiting since quiet hours`;
   const shown = names.length > 3 ? `${names.slice(0, 3).join(', ')} and ${names.length - 3} more` : names.join(', ');
   return { title, body: shown ? `Held during quiet hours: ${shown}` : 'Held during quiet hours' };
 }

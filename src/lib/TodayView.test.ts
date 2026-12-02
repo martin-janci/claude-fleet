@@ -21,6 +21,8 @@ import { expectAccessible } from './a11y_check';
 import { agents, type AgentsStatus } from './agents';
 import { failing, type FailingRoutine } from './routines';
 import { workspaceLanding } from './workspace';
+import { bumpWorkChanged } from './work';
+import { reviewRequests } from './review_requests';
 
 const digest: Today = {
   since: 0,
@@ -85,6 +87,24 @@ describe('TodayView', () => {
     } finally {
       agents.set(null);
       failing.set([]);
+    }
+  });
+
+  // Review w27-3: the tile counted review asks, the page listed no row for
+  // them and could say "Nothing running today" beside the number.
+  it('lists review asks under Waiting on you, and is not empty beside them', async () => {
+    vi.mocked(invoke).mockImplementation(async (cmd: string) =>
+      cmd === 'work_today' ? { since: 0, now: 200, groups: [], shipped: [] } : null,
+    );
+    reviewRequests.set([{ id: 1 }, { id: 2 }] as never);
+    try {
+      render(TodayView);
+      await flush();
+      expect(screen.getByTestId('today-waiting').textContent).toContain('2');
+      expect(screen.getByTestId('today-review-asks').textContent).toBe('2 review asks');
+      expect(screen.queryByTestId('details-empty')).toBeNull();
+    } finally {
+      reviewRequests.set([]);
     }
   });
 
@@ -216,6 +236,33 @@ describe('TodayView', () => {
       vi.advanceTimersByTime(2_500);
       await flush();
       expect(vi.mocked(invoke).mock.calls.filter((c) => c[0] === 'work_today').length).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // Review w27-2: a trailing debounce with no cap never fired on a busy
+  // fleet, and a work change that moves no session row was not followed.
+  it('refreshes at most 10 s into a steady stream of row events, and on a work change', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      render(TodayView);
+      await flush();
+      const asked = () => vi.mocked(invoke).mock.calls.filter((c) => c[0] === 'work_today').length;
+      expect(asked()).toBe(1);
+      for (let i = 0; i < 11; i++) {
+        sessions.set([session('mefistos', 'pay', { id: 41, last_activity_at: i })]);
+        vi.advanceTimersByTime(1_000);
+      }
+      await flush();
+      expect(asked()).toBe(2);
+      vi.advanceTimersByTime(5_000);
+      await flush();
+      const before = asked();
+      bumpWorkChanged('local');
+      vi.advanceTimersByTime(2_100);
+      await flush();
+      expect(asked()).toBe(before + 1);
     } finally {
       vi.useRealTimers();
     }

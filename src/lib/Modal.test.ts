@@ -31,6 +31,19 @@ describe('Modal (via ConfirmDialog)', () => {
     expect(dlg.hasAttribute('open')).toBe(true); // parent's {#if} owns visibility
   });
 
+  // Review w31-4: `busy` turned the buttons off, but Escape still cancelled.
+  it('Escape does not cancel a ConfirmDialog while its action is in flight', async () => {
+    const oncancel = vi.fn();
+    render(ConfirmDialog, { props: { title: 'T', message: 'm', busy: true, onconfirm: () => {}, oncancel } });
+    await tick();
+    const dlg = screen.getByRole('dialog') as HTMLDialogElement;
+    const ev = new Event('cancel', { cancelable: true });
+    dlg.dispatchEvent(ev);
+    expect(oncancel).not.toHaveBeenCalled();
+    expect(ev.defaultPrevented).toBe(true);
+    expect(dlg.hasAttribute('open')).toBe(true);
+  });
+
   it('a backdrop click (target is the <dialog>) calls oncancel; a click inside does not', async () => {
     const oncancel = vi.fn();
     render(ConfirmDialog, { props: { title: 'T', message: 'm', onconfirm: () => {}, oncancel } });

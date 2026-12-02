@@ -57,6 +57,19 @@ describe('FilesPanel branch checkout', () => {
     );
   });
 
+  // Review w31-1: the panel is one instance for every session; a confirm
+  // opened on one must not stay up to check out in the next one's worktree.
+  it('closes the checkout confirm when another session is selected', async () => {
+    const r = render(FilesPanel, { props: { session: { id: 1 } as SessionRow } });
+    await fireEvent.click(await screen.findByText('Branches'));
+    const row = (await screen.findByText('feature/x')).closest('.brow') as HTMLElement;
+    await fireEvent.click(within(row).getByText('Checkout'));
+    await screen.findByTestId('confirm-checkout-branch');
+    await r.rerender({ session: { id: 2 } as SessionRow });
+    await waitFor(() => expect(screen.queryByTestId('confirm-checkout-branch')).toBeNull());
+    expect(invoke.mock.calls.some((c) => c[0] === 'repo_checkout')).toBe(false);
+  });
+
   it('cancelling leaves the branch alone', async () => {
     render(FilesPanel, { props: { session: { id: 1 } as SessionRow } });
     await fireEvent.click(await screen.findByText('Branches'));

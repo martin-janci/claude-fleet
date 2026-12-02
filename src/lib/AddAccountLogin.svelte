@@ -90,14 +90,36 @@
     requestNewSessionOnHost(login.host);
   }
 
-  async function poll() {
+  /** Review w25-8: one status read at a time. Each is an SSH capture, and
+   *  on a slow host the 2 s ticks piled up and answered out of order, an
+   *  older "not signed in" landing over a newer "signed in". A tick is
+   *  skipped while one runs; a read asked for after a key or a code (`now`)
+   *  runs once the one in flight, which may predate it, is back. */
+  let polling = false;
+  let pollAgain = false;
+  /** Why the last read failed; the pane is then not being read. */
+  let pollError = $state<string | null>(null);
+  async function poll(fresh = false) {
+    if (polling) {
+      if (fresh) pollAgain = true;
+      return;
+    }
+    polling = true;
     const r = await loginStatus(login.host, login.profile, again);
+    polling = false;
     if (r.ok) {
       status = r.value;
+      pollError = null;
       const url = r.value.sign_in_url;
       if (url && linkSeen?.url !== url) linkSeen = { url, at: Date.now() };
+    } else {
+      pollError = `Could not read the sign-in on ${login.host}: ${errorText(r.error)}`;
     }
     now = Date.now();
+    if (pollAgain) {
+      pollAgain = false;
+      void poll();
+    }
   }
 
   async function startOver() {
@@ -106,7 +128,7 @@
     const r = await startLogin(login.host, login.profile, again);
     if (!r.ok) stepError = errorText(r.error);
     linkSeen = null;
-    void poll();
+    void poll(true);
   }
 
   // Review w17-3: keyed on the boolean, not on `status` (each poll assigns a
@@ -122,7 +144,7 @@
     stepError = null;
     const r = await loginKey(login.host, login.profile, key, again);
     if (!r.ok) stepError = errorText(r.error);
-    void poll();
+    void poll(true);
   }
 
   async function sendCode() {
@@ -133,7 +155,7 @@
     sending = false;
     if (r.ok) code = '';
     else stepError = errorText(r.error);
-    void poll();
+    void poll(true);
   }
 
   async function copy(text: string, what: string) {
@@ -162,7 +184,12 @@
     return a?.email ?? a?.nickname ?? storedUuid.slice(0, 8);
   });
 
+  /** Done or Cancel is on its way: `end_login` is an SSH call, and a second
+   *  click sent a second one and a second toast (review w25-8). */
+  let finishing = $state(false);
   async function finish() {
+    if (finishing) return;
+    finishing = true;
     ended = true;
     await endLogin(login.host, login.profile, again);
     if (status?.logged_in) {
@@ -260,6 +287,7 @@
         >
       </form>
       {#if stepError}<p class="err" role="alert" data-testid="add-account-step-error">{stepError}</p>{/if}
+      {#if pollError && !signedIn}<p class="err" role="status" data-testid="add-account-poll-error">{pollError}</p>{/if}
       <details class="fallback">
         <summary>Run it there instead</summary>
         <p>In a terminal on {login.host}:</p>
@@ -275,14 +303,14 @@
     <div class="row">
       <span class="grow"></span>
       {#if !status?.logged_in}
-        <button type="button" class="btn" data-testid="add-account-cancel" onclick={() => void finish()}>Cancel</button>
+        <button type="button" class="btn" data-testid="add-account-cancel" disabled={finishing} onclick={() => void finish()}>Cancel</button>
       {/if}
       {#if status?.logged_in}
-        <button type="button" class="btn" data-testid="add-account-start-session" onclick={() => void startOnIt()}
+        <button type="button" class="btn" data-testid="add-account-start-session" disabled={finishing} onclick={() => void startOnIt()}
           >Start a session on {login.host}</button
         >
       {/if}
-      <button bind:this={doneBtn} type="button" class="btn primary" data-testid="add-account-done" disabled={!status?.logged_in} onclick={() => void finish()}
+      <button bind:this={doneBtn} type="button" class="btn primary" data-testid="add-account-done" disabled={!status?.logged_in || finishing} onclick={() => void finish()}
         >Done</button
       >
     </div>
