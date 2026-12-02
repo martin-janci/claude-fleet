@@ -61,6 +61,7 @@ fn agent_frames() -> Vec<AgentFrame> {
             os: "linux".into(),
             proto: PROTO_VERSION,
             hook_port: None,
+            instance: None,
         },
         AgentFrame::Result {
             chunks: 0,
@@ -595,6 +596,7 @@ fn a_hello_without_proto_decodes_as_zero() {
             os: "linux".into(),
             proto: 0,
             hook_port: None,
+            instance: None,
         }
     );
 }
@@ -613,6 +615,7 @@ fn a_hello_with_only_its_kind_decodes_with_empty_informational_fields() {
             os: String::new(),
             proto: 0,
             hook_port: None,
+            instance: None,
         }
     );
 }
@@ -694,6 +697,7 @@ fn the_optional_fields_are_still_always_written() {
         os: String::new(),
         proto: 0,
         hook_port: None,
+        instance: None,
     })
     .expect("encodes");
     assert_eq!(
@@ -712,6 +716,7 @@ fn a_hello_with_proto_round_trips_it() {
         os: "linux".into(),
         proto: 7,
         hook_port: None,
+        instance: None,
     };
     let text = encode_agent_frame(&frame).expect("encodes");
     assert!(text.contains(r#""proto":7"#), "{text}");
@@ -729,12 +734,26 @@ fn a_hello_s_hook_port_is_optional_and_round_trips() {
         os: "linux".into(),
         proto: PROTO_VERSION,
         hook_port: Some(4181),
+        instance: None,
     };
     let text = encode_agent_frame(&frame).expect("encodes");
     assert!(text.contains(r#""hook_port":4181"#), "{text}");
     assert_eq!(decode_agent_frame(&text).expect("decodes"), frame);
 
     let bare = decode_agent_frame(r#"{"kind":"hello","proto":2}"#).expect("decodes");
+    // `instance` (review w32-5) is optional the same way.
+    assert!(!text.contains("instance"), "{text}");
+    let with = AgentFrame::Hello {
+        agent_version: String::new(),
+        host_name: String::new(),
+        os: String::new(),
+        proto: 2,
+        hook_port: None,
+        instance: Some("1f-ab".into()),
+    };
+    let sent = encode_agent_frame(&with).unwrap();
+    assert!(sent.contains(r#""instance":"1f-ab""#), "{sent}");
+    assert_eq!(decode_agent_frame(&sent).unwrap(), with);
     let AgentFrame::Hello { hook_port, .. } = bare else {
         unreachable!()
     };

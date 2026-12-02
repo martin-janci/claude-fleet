@@ -141,6 +141,7 @@ pub fn hello() -> AgentHello {
         os: "linux".into(),
         proto: fleet_proto::PROTO_VERSION,
         hook_port: None,
+        instance: None,
     }
 }
 

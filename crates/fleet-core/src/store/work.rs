@@ -755,7 +755,11 @@ impl Store {
     /// Keyed local work items changed since `since` (unix seconds), newest
     /// first — the classification nudge's (work graph M4.6) local
     /// candidates. A keyless item cannot be named back by key, so it is not
-    /// one.
+    /// one. Open work only, as `tickets { view }` shows it (review w50-2):
+    /// not done, not resolved, not archived, not an undecided or rejected
+    /// proposal, and not a mission's own task — a session is never asked to
+    /// pick among finished work, and one mission's tasks alone no longer
+    /// fill the list.
     pub fn recent_local_work_items(
         &self,
         since: i64,
@@ -764,6 +768,10 @@ impl Store {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {ITEM_COLUMNS} FROM work_items \
              WHERE source = 'local' AND key IS NOT NULL AND updated_at >= ?1 \
+               AND status_category <> 'done' AND resolution IS NULL \
+               AND unavailable_at IS NULL AND archived_at IS NULL \
+               AND orchestration_project_id IS NULL \
+               AND (proposal_state IS NULL OR proposal_state = 'accepted') \
              ORDER BY updated_at DESC, id DESC LIMIT ?2"
         ))?;
         let rows = stmt.query_map(rusqlite::params![since, limit as i64], map_item)?;

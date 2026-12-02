@@ -270,7 +270,14 @@ fn a_grant_until_done_needs_a_budget_and_ends_with_the_finite_mission() {
         until_done: Some(true),
         ..by_id("mission_grant", fx.m.id)
     };
-    for bad in [args(None, None), args(Some(2), Some(500))] {
+    // Review w47-3: a budget past the ceiling (dollars sent as micro-USD)
+    // is refused, where it once wrapped to a negative budget.
+    for bad in [
+        args(None, None),
+        args(Some(2), Some(500)),
+        args(None, Some(1_000_000_000_000_000)),
+        args(None, Some(super::GRANT_MAX_BUDGET_CENTS + 1)),
+    ] {
         assert_eq!(
             grant(&bad, &fx.deps.store, &fx.me).unwrap_err().code,
             codes::E_INVALID
