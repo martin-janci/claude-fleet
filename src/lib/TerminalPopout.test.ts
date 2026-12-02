@@ -84,6 +84,8 @@ describe('pop-out terminal window (step 5.4)', () => {
     expect(opens[0]).toMatchObject({ id: 'term-1-sh2', session_name: 'api--sh2', host_alias: 'alpha' });
     expect(screen.queryByTestId('terminal-strip')).toBeNull();
     expect(calls('voice_claim')).toHaveLength(0);
+    // The window's terminal has the keyboard without a click (review w28-4).
+    expect((document.activeElement as HTMLElement | null)?.classList.contains('ime-proxy')).toBe(true);
     // The main window's next launch still reopens what it had.
     expect(readPref('session.last', null, (_v): _v is unknown => true)).toBeNull();
   });

@@ -81,7 +81,7 @@ const settle = async (n = 8) => {
 
 /** A drain result carrying every field the backend sends. */
 const drained = (
-  over: Partial<{ data: string; bytes: number; eof: boolean; overflowed: boolean }> = {},
+  over: Partial<{ data: string; bytes: number; eof: boolean; overflowed: boolean; exited: boolean }> = {},
 ) => ({ data: '', bytes: 0, eof: false, overflowed: false, ...over });
 
 /** A promise a test resolves by hand, to hold one invoke in flight. */
@@ -605,6 +605,103 @@ describe('TerminalView PTY death detection (F11/N8)', () => {
     // restored each time and the manual banner never appeared.
     expect(screen.queryByTestId('terminal-reconnect-banner')).toBeNull();
   });
+
+  it('a self-heal re-attaches without the workspace check (review w28-1)', async () => {
+    // The check starts a dead tmux session again: run on the EOF of a
+    // session that is being killed, it undid the kill.
+    let dead = false;
+    inv().mockImplementation(async (cmd: string) => {
+      if (cmd === 'pty_open') dead = false;
+      if (cmd === 'pty_drain') {
+        if (dead) return drained();
+        dead = true;
+        return drained({ eof: true, exited: true });
+      }
+      return null;
+    });
+    render(TerminalView);
+    selectSession(onAlpha);
+    await settle();
+    expect(calls('repair_session')).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(800);
+    await settle();
+    expect(calls('pty_open')).toHaveLength(2);
+    expect(calls('repair_session')).toHaveLength(1);
+  });
+
+  it('a ghost row is not re-attached by the self-heal (review w28-1)', async () => {
+    inv().mockImplementation(async (cmd: string) => {
+      if (cmd === 'pty_drain') return drained({ eof: true, exited: true });
+      return null;
+    });
+    render(TerminalView);
+    selectSession(onAlpha);
+    await settle();
+    // The kill marked the row before the PTY's EOF was drained.
+    sessions.set([{ ...onAlpha, status: 'ghost', lost_reason: 'killed' }, onBeta]);
+    await settle();
+    await vi.advanceTimersByTimeAsync(8000);
+    await settle();
+    expect(calls('pty_open')).toHaveLength(1);
+    expect(calls('repair_session')).toHaveLength(1);
+    expect(screen.queryByTestId('terminal-reconnect-banner')).not.toBeNull();
+  });
+
+  it("a timed-out attach's last words do not refill the budget (review w28-2)", async () => {
+    // ssh's ConnectTimeout: nothing for 10 s, then its error together with
+    // the reader's exit, then EOF on the next drain.
+    let openedAt = Date.now();
+    let said = false;
+    inv().mockImplementation(async (cmd: string) => {
+      if (cmd === 'pty_open') {
+        openedAt = Date.now();
+        said = false;
+        return null;
+      }
+      if (cmd === 'pty_drain') {
+        if (Date.now() - openedAt < 10_000) return drained();
+        if (!said) {
+          said = true;
+          return drained({ data: 'ssh: connect timed out', bytes: 22, exited: true });
+        }
+        return drained({ eof: true, exited: true });
+      }
+      return null;
+    });
+    render(TerminalView);
+    selectSession(onAlpha);
+    await settle();
+    await vi.advanceTimersByTimeAsync(90_000);
+    await settle();
+    // 1 initial attach + MAX_AUTO_RECONNECT (3) tries, then the manual banner.
+    expect(calls('pty_open')).toHaveLength(4);
+    expect(screen.queryByTestId('terminal-reconnect-banner')).not.toBeNull();
+  });
+
+  it('a spent budget gets one more try when the machine is back online (review w28-3)', async () => {
+    inv().mockImplementation(async (cmd: string) => {
+      if (cmd === 'pty_drain') return drained({ eof: true, exited: true });
+      return null;
+    });
+    render(TerminalView);
+    selectSession(onAlpha);
+    await settle();
+    await vi.advanceTimersByTimeAsync(15_000);
+    await settle();
+    expect(calls('pty_open')).toHaveLength(4);
+    expect(screen.queryByTestId('terminal-reconnect-banner')).not.toBeNull();
+    window.dispatchEvent(new Event('online'));
+    // Twice in a row is still one try.
+    window.dispatchEvent(new Event('online'));
+    await vi.advanceTimersByTimeAsync(3000);
+    await settle();
+    expect(calls('pty_open')).toHaveLength(5);
+    // It failed too: the banner is back, and nothing loops.
+    await vi.advanceTimersByTimeAsync(5000);
+    await settle();
+    expect(calls('pty_open')).toHaveLength(5);
+    expect(screen.queryByTestId('terminal-reconnect-banner')).not.toBeNull();
+  });
 });
 
 describe('TerminalView open lifecycle (F12/N4)', () => {
@@ -958,6 +1055,22 @@ describe('TerminalView keyboard (FE-6)', () => {
     expect(ev.defaultPrevented).toBe(true);
     expect(clipboardReadText).toHaveBeenCalledTimes(1);
     expect(written()).toEqual(['pasted text']);
+  });
+
+  it('a failed paste is a toast, not the attach-error line (review w28-5)', async () => {
+    clipboardReadText.mockRejectedValue(new Error('no text on the clipboard'));
+    render(TerminalView);
+    selectSession(onAlpha);
+    await settle();
+    const host = screen.getByTestId('terminal-host');
+    host.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'V', code: 'KeyV', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }),
+    );
+    await settle();
+    expect(screen.queryByTestId('terminal-open-error')).toBeNull();
+    const all = get(toasts);
+    expect(all).toHaveLength(1);
+    expect(all[0].message).toContain('Paste failed');
   });
 
   it('Ctrl+Shift+C does not send SIGINT; plain Ctrl+C still does', async () => {

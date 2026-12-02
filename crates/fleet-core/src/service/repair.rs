@@ -2782,6 +2782,20 @@ async fn repair_session_with(
         let row = s
             .get_session_by_id(session_id)?
             .ok_or_else(|| IpcError::new(codes::E_NOTFOUND, "session not found"))?;
+        // The attach check starts a tmux session that is confirmed dead and
+        // restores its row. For a session fleet itself killed that undoes
+        // the kill: a pane (or a phone) that re-attaches while the row waits
+        // for its reap brought it back (review w28-1). Repair workspace, a
+        // click that asks for it, still may.
+        if !explicit && row.status == "ghost" && row.lost_reason.as_deref() == Some("killed") {
+            return Err(IpcError::new(
+                codes::E_CONFLICT,
+                format!(
+                    "{} was killed; the attach check does not start it again",
+                    row.tmux_name
+                ),
+            ));
+        }
         let host = s
             .get_host_row(&row.host_alias)?
             .ok_or_else(|| IpcError::new(codes::E_NOTFOUND, "host not found"))?;
@@ -4761,6 +4775,20 @@ mod tests {
         let ssh = Arc::new(SshClient::new());
         let err = repair_session(sid, true, &store, &ssh).await.unwrap_err();
         assert_eq!(err.code, codes::E_HOST_OFFLINE);
+    }
+
+    /// Review w28-1: the pre-attach check must not start a session fleet
+    /// itself killed while its ghost row waits for the reap.
+    #[tokio::test]
+    async fn the_attach_check_refuses_a_killed_ghost_before_probing() {
+        let (store, sid, _) = seeded_store("/repo/.worktrees/feat");
+        store.lock().unwrap().mark_session_killed(sid, 5).unwrap();
+        let ssh = Arc::new(SshClient::with_ssh_binary("/nonexistent/fleet-test-ssh"));
+        let err = repair_session(sid, false, &store, &ssh).await.unwrap_err();
+        assert_eq!(err.code, codes::E_CONFLICT);
+        assert!(err.message.contains("was killed"), "{}", err.message);
+        let s = store.lock().unwrap();
+        assert_eq!(s.get_session_by_id(sid).unwrap().unwrap().status, "ghost");
     }
 
     // ── automatic vs explicit (review round 2) ────────────────────────────
