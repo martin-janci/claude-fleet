@@ -531,8 +531,14 @@ pub fn complete_task_reported(
     if !changed {
         return Ok(false);
     }
+    // Best-effort, like the mirror below (review w35-6): the task is `done`
+    // and committed by now, and a repeated call answers "already done". An
+    // error returned here skipped the requester's `task_result`, the
+    // mission wake and the work-item mirror for good.
     if let Some(rep) = report {
-        s.set_task_report(task.id, rep)?;
+        if let Err(e) = s.set_task_report(task.id, rep) {
+            tracing::warn!(task_id = task.id, error = %e.message, "[tasks] the structured report was not stored");
+        }
     }
     if let Some(ref r) = row {
         mirror_state(s, r.id);
@@ -1643,6 +1649,29 @@ mod tests {
                 .collect();
             assert!(kinds.iter().any(|k| k == "task_done"), "{sid}: {kinds:?}");
         }
+    }
+
+    /// Review w35-6: the task is `done` before the report is stored; a
+    /// failure storing it still delivers the requester's `task_result`.
+    #[test]
+    fn a_report_that_cannot_be_stored_still_delivers_the_result() {
+        let s = Store::open_in_memory().unwrap();
+        let req = seed(&s, "local", "ctl");
+        let w = seed(&s, "local", "w");
+        let t = start_task(&s, &create_task(&s, Some(req), Some(w), "do it").unwrap()).unwrap();
+        s.conn_ref()
+            .execute_batch(
+                "CREATE TEMP TRIGGER no_report BEFORE UPDATE OF result_json ON tasks \
+                 BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END;",
+            )
+            .unwrap();
+        let (row, changed) = report_task_done(&s, &t, w, &t.nonce, &report("all done")).unwrap();
+        assert!(changed);
+        assert_eq!(row.state, "done");
+        assert!(row.report.is_none(), "the report itself was not stored");
+        let inbox = s.list_inbox(req, true, 10).unwrap();
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].kind, "task_result");
     }
 
     #[test]

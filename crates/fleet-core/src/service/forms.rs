@@ -513,14 +513,14 @@ pub async fn answer(
         .flat_map(|st| st.fields.iter())
         .filter_map(|f| f.env_target.clone().map(|t| (f.name.clone(), t)))
         .collect();
+    // Held here and stored with the finish, in one transaction, only when
+    // the form flipped to answered (review w35-4). Written up front, a host
+    // write that failed below left the token on the session, exported on
+    // every relaunch, for a form later declined, expired or withdrawn.
+    let mut env_secrets: Vec<(String, String)> = Vec::new();
     for (field, target) in &env_fields {
         if let Some(secret) = answers.secrets.remove(field) {
-            lock(store)?.set_env_var(
-                "session",
-                &row.session_id.to_string(),
-                target,
-                &crate::store::EnvValue::Secret(crate::store::Secret::new(secret)),
-            )?;
+            env_secrets.push((target.clone(), secret));
         }
     }
     let mut paths = BTreeMap::new();
@@ -566,7 +566,21 @@ pub async fn answer(
     };
     let finished = {
         let s = lock(store)?;
-        s.finish_form(form_id, &done)?
+        let scope_key = row.session_id.to_string();
+        s.atomically(|s| {
+            if !s.finish_form(form_id, &done)? {
+                return Ok(false);
+            }
+            for (target, secret) in env_secrets {
+                s.set_env_var(
+                    "session",
+                    &scope_key,
+                    &target,
+                    &crate::store::EnvValue::Secret(crate::store::Secret::new(secret)),
+                )?;
+            }
+            Ok(true)
+        })?
     };
     if !finished {
         if !paths.is_empty() {
@@ -977,6 +991,39 @@ mod tests {
             .env_for_launch("h", None, None, Some(sid))
             .unwrap();
         assert_eq!(launch.len(), 1, "the session gets it at launch");
+    }
+
+    /// Review w35-4: an answer whose host write fails stores no env secret;
+    /// the form stays pending and the session's environment stays as it was.
+    #[tokio::test]
+    async fn a_failed_answer_leaves_no_env_secret_on_the_session() {
+        let (st, sid) = fixture();
+        let spec = json!({ "spec": "fleet.form/1", "title": "Tokens", "steps": [
+            { "title": "T", "fields": [
+                { "name": "tok", "type": "secret", "label": "Token", "required": true,
+                  "env_target": "NPM_TOKEN" },
+                { "name": "pw", "type": "secret", "label": "Password", "required": true } ] } ] });
+        let id = open(&st, sid, &spec, None).unwrap().form_id;
+        let fake = FakeSsh::new();
+        // Later rules win: everything fails except the home lookup.
+        fake.on(Match::Any, Reply::fail(1, "disk full"));
+        fake.with_home("/home/u");
+        let err = answer(
+            &st,
+            &fake,
+            &id,
+            &values(json!({ "tok": PASSWORD, "pw": PASSWORD })),
+            "ada",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, codes::E_HOST_WRITE);
+        let s = st.lock().unwrap();
+        assert_eq!(s.form(&id).unwrap().unwrap().state, "pending");
+        assert!(
+            s.list_env_vars().unwrap().is_empty(),
+            "nothing stored for an answer that failed"
+        );
     }
 
     #[tokio::test]

@@ -146,6 +146,10 @@ pub fn check_notes(notes: &[NewReviewNote]) -> Result<Vec<NewReviewNote>, IpcErr
 
 /// The notes with their send's delivery: the kept prompt (migration 226) and
 /// what became of it.
+/// What a send's queue row says from the insert until its typing answered.
+pub const REVIEW_SEND_UNFINISHED: &str =
+    "the send did not finish; it may not have reached the session";
+
 const FROM: &str = "review_notes n \
      LEFT JOIN review_note_queue q ON q.session_id = n.session_id AND q.batch = n.batch \
      LEFT JOIN deferred_prompts d ON d.id = q.deferred_prompt_id";
@@ -249,6 +253,64 @@ impl Store {
         author_person_id: Option<i64>,
         now: i64,
     ) -> Result<(bool, Vec<ReviewNoteRow>), IpcError> {
+        self.insert_review_notes_as(
+            session_id,
+            batch,
+            notes,
+            author,
+            author_person_id,
+            now,
+            false,
+        )
+    }
+
+    /// [`Self::insert_review_notes`] for a send that is about to be typed:
+    /// a fresh batch is stored together with a queue row that says the send
+    /// did not finish (review w35-3). A batch with no queue row reads as
+    /// delivered, so a send cut off between this insert and the typing read
+    /// "Sent" for good and its retry typed nothing. The caller settles the
+    /// row once the typing answered ([`Self::set_review_note_queue`],
+    /// [`Self::clear_review_note_queue`]).
+    pub fn insert_review_notes_unsent(
+        &self,
+        session_id: i64,
+        batch: &str,
+        notes: &[NewReviewNote],
+        author: &str,
+        author_person_id: Option<i64>,
+        now: i64,
+    ) -> Result<(bool, Vec<ReviewNoteRow>), IpcError> {
+        self.insert_review_notes_as(
+            session_id,
+            batch,
+            notes,
+            author,
+            author_person_id,
+            now,
+            true,
+        )
+    }
+
+    /// Send `batch` reached the session: nothing more to say about it.
+    pub fn clear_review_note_queue(&self, session_id: i64, batch: &str) -> Result<(), IpcError> {
+        self.conn.execute(
+            "DELETE FROM review_note_queue WHERE session_id = ?1 AND batch = ?2",
+            rusqlite::params![session_id, batch],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_review_notes_as(
+        &self,
+        session_id: i64,
+        batch: &str,
+        notes: &[NewReviewNote],
+        author: &str,
+        author_person_id: Option<i64>,
+        now: i64,
+        unsent: bool,
+    ) -> Result<(bool, Vec<ReviewNoteRow>), IpcError> {
         let tx = self.conn.unchecked_transaction()?;
         let exists: bool = tx
             .query_row(
@@ -280,6 +342,13 @@ impl Store {
                     author_person_id,
                     now
                 ],
+            )?;
+        }
+        if unsent {
+            tx.execute(
+                "INSERT OR REPLACE INTO review_note_queue \
+                 (session_id, batch, deferred_prompt_id, error) VALUES (?1, ?2, NULL, ?3)",
+                rusqlite::params![session_id, batch, REVIEW_SEND_UNFINISHED],
             )?;
         }
         tx.commit()?;
@@ -452,6 +521,38 @@ mod tests {
         assert_eq!(s.review_notes(sid).unwrap().len(), 2);
         s.delete_review_note_batch(sid, "m1").unwrap();
         assert!(s.review_notes(sid).unwrap().is_empty());
+    }
+
+    /// Review w35-3: a send that was stored but never finished reads
+    /// `uncertain`, not "Sent"; one that reached the session reads nothing.
+    #[test]
+    fn a_send_cut_off_before_its_typing_reads_uncertain() {
+        let s = Store::open_in_memory().unwrap();
+        let sid = session(&s);
+        let notes = vec![note("src/a.rs", Some(4), "Cap this")];
+        let (fresh, sent) = s
+            .insert_review_notes_unsent(sid, "m1", &notes, "Ada", None, 100)
+            .unwrap();
+        assert!(fresh);
+        assert_eq!(sent[0].delivery.as_deref(), Some("uncertain"));
+        assert_eq!(
+            sent[0].delivery_error.as_deref(),
+            Some(REVIEW_SEND_UNFINISHED)
+        );
+        // The process stopped here: the list still says so.
+        assert_eq!(
+            s.review_notes(sid).unwrap()[0].delivery.as_deref(),
+            Some("uncertain")
+        );
+        // A repeat of the same id finds the batch and leaves its state.
+        let (fresh, again) = s
+            .insert_review_notes_unsent(sid, "m1", &notes, "Ada", None, 101)
+            .unwrap();
+        assert!(!fresh);
+        assert_eq!(again[0].delivery.as_deref(), Some("uncertain"));
+        // The typing answered: delivered.
+        s.clear_review_note_queue(sid, "m1").unwrap();
+        assert!(s.review_notes(sid).unwrap()[0].delivery.is_none());
     }
 
     #[test]

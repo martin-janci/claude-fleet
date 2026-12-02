@@ -337,10 +337,21 @@ where
             && !ahead
             && !held
             && s.claim_deferred_prompt_in(id, now, idle_moment(&row))?;
+        if send_now {
+            // Claimed is not typed (review w35-1): said under the claim's
+            // lock, cleared once the paste returned.
+            s.mark_deferred_typing(id)?;
+        }
         (id, send_now)
     };
     if send_now {
-        if let Err(e) = type_it(row.clone(), body).await {
+        let typed = type_it(row.clone(), body).await;
+        if typed.is_ok() {
+            if let Ok(s) = lock(store) {
+                let _ = s.mark_deferred_typed(id);
+            }
+        }
+        if let Err(e) = typed {
             // The caller sees the error and decides; the row is taken back,
             // not left to be typed again behind its back. One that may have
             // been typed fails instead and keeps the moment it claimed, so
@@ -679,10 +690,15 @@ where
         if !s.claim_deferred_prompt_in(next.id, now, idle_moment(&row))? {
             return Ok(None);
         }
+        // Claimed is not typed (review w35-1).
+        s.mark_deferred_typing(next.id)?;
         (row, next)
     };
     match type_it(row, next.body.clone()).await {
-        Ok(()) => Ok(Some(next)),
+        Ok(()) => {
+            lock(store)?.mark_deferred_typed(next.id)?;
+            Ok(Some(next))
+        }
         Err(e) if maybe_typed(&e) => {
             lock(store)?.fail_deferred_prompt(
                 next.id,

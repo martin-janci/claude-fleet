@@ -251,11 +251,18 @@ pub const OUT_MARKER: &str = "__CF_OUT__";
 /// config could change about the text is pinned: `core.quotePath` (how a
 /// non-ASCII name is spelled), `status.renames`, and
 /// `status.showUntrackedFiles` — with which a target host can otherwise hide
-/// its own untracked work from the dirty check. The source's porcelain and
+/// its own untracked work from the dirty check — and `core.excludesFile`
+/// ([`NO_GLOBAL_IGNORE`], review w09-3). The source's porcelain and
 /// the target's are compared for equality, so both must be produced by the
 /// same rules; one const, so the call sites cannot drift apart.
 pub const STATUS_PORCELAIN: &str =
-    "-c core.quotePath=true -c status.renames=true status --porcelain=v1 --untracked-files=normal";
+    "-c core.excludesFile=/dev/null -c core.quotePath=true -c status.renames=true status --porcelain=v1 --untracked-files=normal";
+/// The git option that takes the HOST's ignore file (`core.excludesFile`,
+/// by default `~/.config/git/ignore`) out of a command, so both hosts judge
+/// "ignored" by the repository's own rules (review w09-3). A target whose
+/// global ignore lists `.env` reported a carried, untracked `.env` as
+/// nothing, and every move failed at verify. Goes right after `git`.
+pub const NO_GLOBAL_IGNORE: &str = "-c core.excludesFile=/dev/null";
 /// Bytes per relay chunk: the orchestrator's peak memory for a payload.
 pub const CHUNK_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -471,7 +478,7 @@ touch -r "$real" -- "$dir/index.ix" "$dir/index.wt" 2>/dev/null || fail index
 # stays 0077.
 umask "$old"
 itree=$(GIT_INDEX_FILE="$dir/index.ix" git write-tree 2>/dev/null) || fail write-tree-index
-GIT_INDEX_FILE="$dir/index.wt" git add -A >/dev/null 2>&1 || fail add
+GIT_INDEX_FILE="$dir/index.wt" git -c core.excludesFile=/dev/null add -A >/dev/null 2>&1 || fail add
 wtree=$(GIT_INDEX_FILE="$dir/index.wt" git write-tree 2>/dev/null) || fail write-tree-worktree
 rm -f -- "$dir/index.ix" "$dir/index.wt"
 ix=$(git commit-tree "$itree" -p HEAD -m 'fleet transfer: index' 2>/dev/null) || fail commit-index
@@ -776,7 +783,7 @@ clean() {{ rm -f -- "$tmp" "$ours" "$theirs"; }}
 GIT_INDEX_FILE="$tmp" git read-tree "$ref/wt^{{tree}}" >/dev/null 2>&1 || {{ clean; fail read-tree; }}
 GIT_INDEX_FILE="$tmp" git update-index -q --refresh >/dev/null 2>&1
 GIT_INDEX_FILE="$tmp" git diff-index -z --name-only "$ref/wt^{{tree}}" -- > "$ours" 2>/dev/null || {{ clean; fail diff-worktree; }}
-GIT_INDEX_FILE="$tmp" git ls-files -z --others --exclude-standard > "$theirs" 2>/dev/null || {{ clean; fail ls-others; }}
+GIT_INDEX_FILE="$tmp" git -c core.excludesFile=/dev/null ls-files -z --others --exclude-standard > "$theirs" 2>/dev/null || {{ clean; fail ls-others; }}
 git diff-index -z --name-only --cached "$ref/ix^{{tree}}" -- >> "$ours" 2>/dev/null || {{ clean; fail diff-index; }}
 rm -f -- "$tmp"
 if [ -s "$ours" ] || [ -s "$theirs" ]; then
@@ -883,7 +890,7 @@ deny=' {deny} '
 cd -- "$wt" 2>/dev/null || {{ printf '{FAILED} cd\n' >&2; exit 5; }}
 git rev-parse --is-inside-work-tree >/dev/null 2>&1 || {{ printf '{FAILED} not-a-repo\n' >&2; exit 5; }}
 printf '\n{OUT_MARKER}\n'
-git ls-files -o -i --exclude-standard --directory -z 2>/dev/null | while IFS= read -r -d '' p; do
+git -c core.excludesFile=/dev/null ls-files -o -i --exclude-standard --directory -z 2>/dev/null | while IFS= read -r -d '' p; do
   b=$(basename -- "${{p%/}}")
   case "$deny" in
     *" $b "*) k=-1 ;;
@@ -1739,6 +1746,43 @@ pub(crate) mod tests {
         let none = size(&[head]);
         assert_eq!(none.commits, 0);
         assert!(none.bytes > 0);
+    }
+
+    /// Review w09-3: the host's global ignore file does not change what the
+    /// carry's `git status` reports, so the source's and the target's text
+    /// are produced by the same rules.
+    #[cfg(unix)]
+    #[test]
+    fn the_hosts_global_ignore_file_does_not_change_the_porcelain() {
+        if !require(&["git", "bash"]) {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(home.join(".config/git")).unwrap();
+        std::fs::write(home.join(".config/git/ignore"), ".env\n").unwrap();
+        let (src, _) = dirty_source(tmp.path());
+        std::fs::write(src.join(".env"), "TOKEN=1\n").unwrap();
+        let status = |git_args: &str| {
+            let out = bash(
+                &format!(
+                    "cd {} && XDG_CONFIG_HOME=\"$HOME/.config\" git {git_args}",
+                    crate::shell::quote(src.to_str().unwrap())
+                ),
+                &home,
+            );
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        assert!(
+            !status("status --porcelain=v1").contains(".env"),
+            "fixture premise: the host's ignore file hides it"
+        );
+        assert!(status(STATUS_PORCELAIN).contains("?? .env"));
+        assert!(!status(&format!(
+            "{NO_GLOBAL_IGNORE} ls-files -o -i --exclude-standard"
+        ))
+        .contains(".env"));
     }
 
     #[cfg(unix)]

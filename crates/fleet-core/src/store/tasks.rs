@@ -364,7 +364,16 @@ impl Store {
             rusqlite::params![state, result, error, now_unix(), id],
         )?;
         let row = if changed > 0 {
-            self.emit_task(id)?
+            // The transition is committed: a failed emit must not turn it
+            // into an error the caller reads as "nothing happened" (review
+            // w35-6), or what follows a finish is skipped and never retried.
+            match self.emit_task(id) {
+                Ok(row) => row,
+                Err(e) => {
+                    tracing::warn!(task_id = id, error = %e.message, "[tasks] finished, but the row event was not emitted");
+                    self.fetch_task(id)?
+                }
+            }
         } else {
             self.fetch_task(id)?
         };

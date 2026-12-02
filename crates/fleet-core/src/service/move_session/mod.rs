@@ -679,7 +679,7 @@ fn worktree_size_script_within(worktree: &str, secs: u64) -> String {
            p=${{p%/}}\n\
            case \"${{p##*/}}\" in {deny}) ;; *) continue ;; esac\n\
            if [ $# -eq 0 ]; then set -- -path \"./$p\"; else set -- \"$@\" -o -path \"./$p\"; fi\n\
-         done < <(git ls-files -o -i --exclude-standard --directory -z 2>/dev/null)\n\
+         done < <(git -c core.excludesFile=/dev/null ls-files -o -i --exclude-standard --directory -z 2>/dev/null)\n\
          measure() {{\n\
            if [ $# -eq 0 ]; then find . -type f -exec du -k {{}} +\n\
            else find . \\( \"$@\" \\) -prune -o -type f -exec du -k {{}} +; fi 2>/dev/null \\\n\
@@ -3521,20 +3521,43 @@ async fn move_session_inner(
         to_turn_seq: None,
         to_last_turn_at: None,
     };
-    hooks
-        .refresh_host(store, &target)
-        .await
-        .map_err(|e| partial("reconciling the target host", &partial_ctx, None, &e))?;
+    // The target's row comes from a reconcile of its host. One pass that
+    // fails or misses it is tried again, as the confirm loop below already
+    // does (review w09-4): giving up at once left a live copy of the
+    // conversation with no owner, no parent and no `target_session_id` for
+    // `resolve_move` to work with.
+    let registered = {
+        let deadline = tokio::time::Instant::now() + opts.confirm_timeout;
+        loop {
+            let refreshed = hooks.refresh_host(store, &target).await;
+            let row = lock(store)
+                .and_then(|s| Ok(s.get_session(&tmux_name, &target)?))
+                .map_err(|e| partial("registering the target row", &partial_ctx, None, &e))?;
+            if let Some(row) = row {
+                break Ok(row);
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break Err(match refreshed {
+                    Err(e) => partial("reconciling the target host", &partial_ctx, None, &e),
+                    Ok(()) => partial(
+                        "registering the target row",
+                        &partial_ctx,
+                        None,
+                        &IpcError::new(codes::E_NOTFOUND, "no row after reconcile"),
+                    ),
+                });
+            }
+            tokio::time::sleep(opts.poll.min(deadline - now)).await;
+        }
+    }?;
     let new_row = {
-        let s = lock(store)?;
-        let row = s.get_session(&tmux_name, &target)?.ok_or_else(|| {
-            partial(
-                "registering the target row",
-                &partial_ctx,
-                None,
-                &IpcError::new(codes::E_NOTFOUND, "no row after reconcile"),
-            )
-        })?;
+        let row = registered;
+        // Every failure from here on is PARTIAL, a failed lock or read
+        // included (review w09-5): a plain `E_DB` / `E_LOCK` skipped the
+        // partial record and left two live sessions with no handle.
+        let s = lock(store)
+            .map_err(|e| partial("registering the target row", &partial_ctx, Some(row.id), &e))?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
@@ -3647,7 +3670,16 @@ async fn move_session_inner(
                 );
             }
         }
-        s.set_parent_session_id(row.id, Some(snap.row.id))?;
+        s.set_parent_session_id(row.id, Some(snap.row.id))
+            .map_err(|e| {
+                partial(
+                    "linking the target row to its source",
+                    &partial_ctx,
+                    Some(row.id),
+                    &e.into(),
+                )
+            })?;
+        drop(s);
         row
     };
     // The target row exists now: its counters, as this move has seen them.
@@ -3664,10 +3696,16 @@ async fn move_session_inner(
                 .is_ok_and(|n| n >= copied as i64),
             _ => false,
         };
-        let row = {
-            let s = lock(store)?;
-            s.get_session_by_id(new_row.id)?
-        };
+        let row = lock(store)
+            .and_then(|s| Ok(s.get_session_by_id(new_row.id)?))
+            .map_err(|e| {
+                partial(
+                    "confirming the target is running",
+                    &partial_ctx,
+                    Some(new_row.id),
+                    &e,
+                )
+            })?;
         if size_ok && row.as_ref().is_some_and(|r| r.status == "running") {
             break row;
         }
@@ -3696,7 +3734,14 @@ async fn move_session_inner(
     partial_ctx.to_turn_seq = Some(target_row.turn_seq);
     partial_ctx.to_last_turn_at = target_row.last_turn_at;
     {
-        let s = lock(store)?;
+        let s = lock(store).map_err(|e| {
+            partial(
+                "dropping the source's grants",
+                &partial_ctx,
+                Some(target_row.id),
+                &e,
+            )
+        })?;
         // The GRANTS are DROPPED — the owner's decision of
         // 2026-09-30 (spec §4.3). A grant is a statement about a ROW: it is
         // keyed on `sessions.id`, the target is a new row with a new id, and
@@ -4139,6 +4184,8 @@ mod tests {
         /// `refresh_host` fails when reconciling the target — the earliest
         /// partial call site, before any target row exists.
         refresh_target_fails: bool,
+        /// The *next* `refresh_host` of the target fails, then clears itself.
+        refresh_target_fails_once: AtomicBool,
         /// When set, the *next* `refresh_host` for the source host flips its
         /// Claude status to `working` before returning (a turn slipping in
         /// while a wait's retry re-checks idle), then clears itself — so it
@@ -4182,6 +4229,7 @@ mod tests {
                 grow_source_on_start: false,
                 grow_source_on_kill: false,
                 refresh_target_fails: false,
+                refresh_target_fails_once: AtomicBool::new(false),
                 busy_once_on_refresh: AtomicBool::new(false),
                 probe_wait_mid_move: Mutex::new(None),
                 mid_move_answers: Mutex::new(None),
@@ -4260,6 +4308,9 @@ mod tests {
         async fn refresh_host(&self, store: &Mutex<Store>, host: &str) -> Result<(), IpcError> {
             if self.refresh_target_fails && host != "alpha" {
                 return Err(IpcError::new(codes::E_SSH, "refresh failed"));
+            }
+            if host != "alpha" && self.refresh_target_fails_once.swap(false, Ordering::SeqCst) {
+                return Err(IpcError::new(codes::E_SSH_TIMEOUT, "refresh timed out"));
             }
             if host == "alpha" && self.busy_once_on_refresh.swap(false, Ordering::SeqCst) {
                 store
@@ -6410,6 +6461,22 @@ mod tests {
         // ...but a fact the move never reached must be null, never a guessed 0.
         assert!(d["to_turn_seq"].is_null(), "{d}");
         assert!(d["to_last_turn_at"].is_null(), "{d}");
+    }
+
+    /// Review w09-4: one failed reconcile right after the target starts is
+    /// tried again; the move completes instead of leaving an unowned twin.
+    #[tokio::test]
+    async fn one_failed_reconcile_after_the_target_starts_is_retried() {
+        let f = fixture();
+        let hooks = FakeHooks::new(&f.fake, f.project_id, f.worktree_id);
+        hooks
+            .refresh_target_fails_once
+            .store(true, Ordering::SeqCst);
+        let rep = run(&f, &hooks, true).await.expect("move");
+        assert!(!rep.source_killed);
+        assert!(events(&f, f.source_id)
+            .iter()
+            .all(|(k, _)| k != EVENT_MOVE_PARTIAL));
     }
 
     #[tokio::test]

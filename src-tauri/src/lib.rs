@@ -188,6 +188,13 @@ pub fn run() {
             // SEC-11: the DB holds bearer tokens and account metadata in
             // plaintext — keep it owner-only. Best-effort, logged on failure.
             fleet_core::service::provision::set_private_mode(&db_path);
+            // A queued prompt the last run was typing when it stopped is
+            // failed and listed, not left recorded as sent (review w35-1).
+            if let Err(e) =
+                store.fail_interrupted_deferred_prompts(fleet_core::store::now_unix())
+            {
+                tracing::warn!(error = %e, "could not fail interrupted queued prompts");
+            }
             // File downloads (standalone: this machine keeps the copies).
             if let Err(e) = fleet_core::service::downloads::init(&data_dir, &store) {
                 tracing::warn!(error = %e, "downloads unavailable");
