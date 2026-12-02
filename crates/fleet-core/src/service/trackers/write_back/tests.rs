@@ -1054,3 +1054,29 @@ async fn the_gc_sweep_drops_settled_writes_past_the_journal_window() {
     assert_eq!((left[0].id, left[0].state.as_str()), (ids[1], "pending"));
     assert!(fake.requests().is_empty());
 }
+
+/// w35-2: a comment that was going out when the hub stopped (or whose
+/// `done` could not be stored) may be at the tracker: the next pass says
+/// so and does not post it a second time.
+#[tokio::test]
+async fn a_comment_left_marked_as_sending_is_not_sent_again() {
+    let (f, _comment) = with_comment_post(true);
+    let t = f.s.require_tracker(f.tracker).unwrap();
+    let id = outbox(&f.s)[0].id;
+    assert!(f.s.mark_tracker_write_sending(id).unwrap());
+    let store = Mutex::new(f.s);
+    let fake = FakeTransport::new();
+    let r = drain(&t, &cloud(&fake), &store, crate::store::now_unix() + 1).await;
+    assert_eq!(r.given_up, 1, "{r:?}");
+    assert!(fake.requests().is_empty(), "nothing is sent");
+    let s = store.lock().unwrap();
+    let row = &outbox(&s)[0];
+    assert_eq!(row.state, "failed");
+    assert!(
+        row.last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("may have been posted")),
+        "{:?}",
+        row.last_error
+    );
+}

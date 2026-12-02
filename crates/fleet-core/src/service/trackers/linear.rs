@@ -489,7 +489,8 @@ impl Linear {
                         json!({ "id": id }),
                         CallKind::Other,
                     )
-                    .await?;
+                    .await
+                    .map_err(TrackerError::not_sent)?;
                 let team = d["issue"]["team"]["id"].as_str().map(str::to_string);
                 let parent_id = d["issue"]["id"].as_str().map(str::to_string);
                 (team.ok_or(TrackerError::NotFound)?, parent_id)
@@ -507,7 +508,8 @@ impl Linear {
                         json!({ "k": key }),
                         CallKind::Other,
                     )
-                    .await?;
+                    .await
+                    .map_err(TrackerError::not_sent)?;
                 let team = d["teams"]["nodes"][0]["id"]
                     .as_str()
                     .map(str::to_string)

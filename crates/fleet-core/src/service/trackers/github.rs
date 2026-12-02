@@ -80,7 +80,11 @@ pub fn valid_name(s: &str) -> bool {
 /// `owner/repo`, both halves [`valid_name`], lower-cased.
 pub fn normalize_repo(s: &str) -> Option<String> {
     let (o, r) = s.trim().split_once('/')?;
-    (valid_name(o) && valid_name(r)).then(|| format!("{o}/{r}").to_ascii_lowercase())
+    // A repository may start with a dot (`acme/.github`); it only ever
+    // travels as a GraphQL variable or after `repo:`, where that is
+    // harmless. A leading dash still is not, and neither are `.` and `..`.
+    let repo_ok = valid_name(r.trim_start_matches('.')) && r != "." && r != "..";
+    (valid_name(o) && repo_ok).then(|| format!("{o}/{r}").to_ascii_lowercase())
 }
 
 /// The key of issue `n` in `repo`.
@@ -367,14 +371,18 @@ impl GitHub {
                     Some(id) => ItemRef::Id(id.clone()),
                     None => ItemRef::parse(&p.key),
                 };
-                let id = self.issue_node_id(&r).await?;
+                let id = self
+                    .issue_node_id(&r)
+                    .await
+                    .map_err(TrackerError::not_sent)?;
                 let d = self
                     .gql(
                         "query($id: ID!) { node(id: $id) { ... on Issue { id repository { id } } } }",
                         json!({ "id": id }),
                         CallKind::Other,
                     )
-                    .await?;
+                    .await
+                    .map_err(TrackerError::not_sent)?;
                 let repo = d["node"]["repository"]["id"]
                     .as_str()
                     .filter(|id| node_id_ok(id))
@@ -410,7 +418,8 @@ impl GitHub {
                         json!({ "o": o, "r": name }),
                         CallKind::Other,
                     )
-                    .await?;
+                    .await
+                    .map_err(TrackerError::not_sent)?;
                 let id = d["repository"]["id"]
                     .as_str()
                     .filter(|id| node_id_ok(id))
@@ -972,7 +981,10 @@ impl TrackerProvider for GitHub {
             Some(id) => ItemRef::Id(id.clone()),
             None => ItemRef::parse(key),
         };
-        let subject = self.issue_node_id(&r).await?;
+        let subject = self
+            .issue_node_id(&r)
+            .await
+            .map_err(TrackerError::not_sent)?;
         let data = self
             .gql(
                 "mutation($id: ID!, $body: String!) { addComment(input: { subjectId: $id, \

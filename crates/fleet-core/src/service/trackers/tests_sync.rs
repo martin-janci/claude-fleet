@@ -1021,7 +1021,9 @@ async fn a_sync_token_view_reads_changes_and_an_expired_token_lists_whole() {
         bad: false,
     };
     // No token yet: a whole listing, then a first token.
-    let (items, full, mark) = read_view(&p, &def, Incremental::SyncToken, false, None, None)
+    let ViewRead {
+        items, full, mark, ..
+    } = read_view(&p, &def, Incremental::SyncToken, false, None, None)
         .await
         .unwrap();
     assert_eq!(
@@ -1029,10 +1031,11 @@ async fn a_sync_token_view_reads_changes_and_an_expired_token_lists_whole() {
         (vec!["whole".into()], true, Some("tok-2"))
     );
     // A live token: only the changes, and the next token.
-    let (items, full, mark) =
-        read_view(&p, &def, Incremental::SyncToken, false, None, Some("tok-1"))
-            .await
-            .unwrap();
+    let ViewRead {
+        items, full, mark, ..
+    } = read_view(&p, &def, Incremental::SyncToken, false, None, Some("tok-1"))
+        .await
+        .unwrap();
     assert_eq!(
         (ids(&items), full, mark.as_deref()),
         (vec!["changed".into()], false, Some("tok-2"))
@@ -1042,7 +1045,9 @@ async fn a_sync_token_view_reads_changes_and_an_expired_token_lists_whole() {
         expired: true,
         bad: false,
     };
-    let (items, full, mark) = read_view(&p, &def, Incremental::SyncToken, false, None, Some("old"))
+    let ViewRead {
+        items, full, mark, ..
+    } = read_view(&p, &def, Incremental::SyncToken, false, None, Some("old"))
         .await
         .unwrap();
     assert_eq!(

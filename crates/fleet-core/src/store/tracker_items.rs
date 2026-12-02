@@ -843,6 +843,39 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// External ids of this tracker's open items assigned to `account_id`
+    /// that no listing or fetch has seen since `before` (unix seconds),
+    /// longest unseen first, at most `limit` (review w16-1).
+    ///
+    /// Every provider's "mine" view is a query for what is assigned to me
+    /// and open, so an item reassigned, unassigned or completed elsewhere
+    /// simply stops being listed: with no session link nothing ever read it
+    /// again, and its cached assignee kept it in "My work" for good. An item
+    /// a whole listing still returns has a fresh `fetched_at` and is not in
+    /// this set; the ones that are get one read by id, which stamps them.
+    pub fn stale_assigned_item_ids(
+        &self,
+        tracker_id: i64,
+        account_id: &str,
+        before: i64,
+        limit: i64,
+    ) -> Result<Vec<String>, IpcError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT external_id FROM work_items \
+             WHERE tracker_id = ?1 AND external_id IS NOT NULL \
+               AND unavailable_at IS NULL \
+               AND COALESCE(status_category, '') != 'done' \
+               AND json_valid(meta) AND json_extract(meta, '$.assignee_id') = ?2 \
+               AND COALESCE(fetched_at, 0) < ?3 \
+             ORDER BY COALESCE(fetched_at, 0), id LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(
+            rusqlite::params![tracker_id, account_id, before, limit],
+            |r| r.get(0),
+        )?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// Bare `ref_key`s (links with no item) this tracker may answer and
     /// that no item of it carries yet: the keys a sync fetches so they can be
     /// bound. Newest link first, at most `limit`. See [`tracker_claims`] for
@@ -1444,6 +1477,40 @@ mod tests {
         .unwrap();
         bus.take();
         (s, t.id, bus)
+    }
+
+    /// w16-1: an open item cached as mine that nothing has listed for a
+    /// while is in the by-id refresh set; a fresh one, a done one and
+    /// somebody else's are not.
+    #[test]
+    fn open_items_assigned_to_me_that_no_listing_returns_are_refreshed_by_id() {
+        let (s, t, _) = with_tracker(&["ABC"]);
+        let mine = |ext: &str, who: &str, status: (&str, &str)| {
+            let w = TrackerItemWrite {
+                assignee_id: Some(who.into()),
+                ..write(ext, &format!("ABC-{ext}"), status)
+            };
+            s.upsert_tracker_item(t, &w).unwrap().id
+        };
+        let gone = mine("1", "me", ("To Do", "todo"));
+        let fresh = mine("2", "me", ("To Do", "todo"));
+        let done = mine("3", "me", ("Done", "done"));
+        let theirs = mine("4", "ana", ("To Do", "todo"));
+        for id in [gone, done, theirs] {
+            s.conn
+                .execute("UPDATE work_items SET fetched_at = 100 WHERE id = ?1", [id])
+                .unwrap();
+        }
+        s.conn
+            .execute(
+                "UPDATE work_items SET fetched_at = 5000 WHERE id = ?1",
+                [fresh],
+            )
+            .unwrap();
+        assert_eq!(
+            s.stale_assigned_item_ids(t, "me", 1000, 10).unwrap(),
+            vec!["1".to_string()]
+        );
     }
 
     #[test]

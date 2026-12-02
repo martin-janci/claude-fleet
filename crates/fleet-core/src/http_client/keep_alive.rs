@@ -197,8 +197,9 @@ where
         // `Dechunker` stops at the zero-size chunk's line; what follows it
         // is the trailer section and its blank line, which nothing here
         // sends. Anything left unread would be read as the NEXT response's
-        // head, so a connection that may hold some is not kept.
-        reusable = !closes && !http10;
+        // head, so a connection that may hold some is not kept: only one
+        // whose closing blank line arrived with the last chunk is.
+        reusable = chunks.ended_clean() && !closes && !http10;
     } else if let Some(len) = header("content-length") {
         let len: u64 = len.trim().parse().map_err(|_| {
             Failure::Other(format!("{at} sent an unreadable Content-Length {len:?}"))

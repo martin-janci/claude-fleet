@@ -469,7 +469,7 @@ impl TrackerProvider for JiraCloud {
                         Call::Other,
                     )
                     .await
-                    .map_err(|e| e.during(&format!("createmeta for {project}")))?;
+                    .map_err(|e| e.not_sent().during(&format!("createmeta for {project}")))?;
                 let issue_type = super::jira_common::pick_issue_type(&meta, parent_key.is_some())
                     .ok_or_else(|| {
                     TrackerError::Invalid(format!(

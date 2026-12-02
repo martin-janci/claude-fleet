@@ -160,3 +160,25 @@ fn a_size_line_that_never_ends_is_an_error_not_a_buffer() {
     assert_eq!(d.take(&mut raw).unwrap(), b"abc");
     assert!(d.finished());
 }
+
+/// w16-5: the zero chunk without its closing blank line is an end, but not
+/// a clean one: the connection still owes this response two bytes.
+#[test]
+fn a_last_chunk_without_its_blank_line_is_not_a_clean_end() {
+    let mut d = Dechunker::new(true);
+    let mut raw = b"3\r\nabc\r\n0\r\n".to_vec();
+    assert_eq!(d.take(&mut raw).unwrap(), b"abc");
+    assert!(d.finished());
+    assert!(!d.ended_clean());
+
+    let mut d = Dechunker::new(true);
+    let mut raw = b"3\r\nabc\r\n0\r\n\r\n".to_vec();
+    assert_eq!(d.take(&mut raw).unwrap(), b"abc");
+    assert!(d.ended_clean());
+
+    // A trailer section is not read here either.
+    let mut d = Dechunker::new(true);
+    let mut raw = b"0\r\nX-T: 1\r\n\r\n".to_vec();
+    d.take(&mut raw).unwrap();
+    assert!(d.finished() && !d.ended_clean());
+}

@@ -72,6 +72,9 @@ pub struct Dechunker {
     remaining: usize,
     /// The zero-size chunk arrived.
     done: bool,
+    /// ... and exactly the blank line that ends the body was in the buffer
+    /// with it: nothing of this response is left on the connection.
+    clean_end: bool,
 }
 
 impl Dechunker {
@@ -80,7 +83,17 @@ impl Dechunker {
             chunked,
             remaining: 0,
             done: false,
+            clean_end: false,
         }
+    }
+
+    /// The body ended and its closing blank line was read with the last
+    /// chunk, with nothing after it. `false` when that line (or a trailer
+    /// section) may still be on its way: the connection then holds bytes of
+    /// THIS response, and the next request on it would read them as the
+    /// head of its own answer (w16-5).
+    pub fn ended_clean(&self) -> bool {
+        self.done && self.clean_end
     }
 
     pub fn finished(&self) -> bool {
@@ -128,6 +141,7 @@ impl Dechunker {
             raw.drain(..skip + eol + 2);
             if size == 0 {
                 self.done = true;
+                self.clean_end = raw.as_slice() == b"\r\n";
                 raw.clear();
                 break;
             }
