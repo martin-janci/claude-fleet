@@ -188,15 +188,7 @@ const EXEMPT: &[(&str, &str)] = &[
         "the planner's script; run_planner takes its login from limit::choose_in",
     ),
     (
-        "service/context_help/mod.rs",
-        "runs under the session's own stored login: the account its work already runs on",
-    ),
-    (
         "service/drafts.rs",
-        "runs under the session's own stored login: the account its work already runs on",
-    ),
-    (
-        "service/watch_summary.rs",
         "runs under the session's own stored login: the account its work already runs on",
     ),
     (
@@ -286,13 +278,35 @@ const SITES: &[Site] = &[
     Site {
         file: "service/prompt_tune.rs",
         signature: "pub async fn tune_for_session(",
-        // The session's own stored login: the account its work runs on.
-        guards: &["session_launch("],
+        // The session's own stored login, held like a run (review w14-2).
+        guards: &["session_launch(", "run_login::refuse("],
+    },
+    Site {
+        file: "service/context_help/mod.rs",
+        signature: "pub async fn ask_for_session(",
+        guards: &["session_launch(", "run_login::refuse("],
+    },
+    Site {
+        file: "service/watch_summary.rs",
+        signature: "pub fn plan(",
+        guards: &["session_launch(", "run_login::refuse("],
+    },
+    Site {
+        file: "service/watch_summary.rs",
+        signature: "pub async fn summarize_since(",
+        guards: &["plan(&s, row)"],
     },
     Site {
         file: "src-tauri/src/commands/context_help.rs",
         signature: "pub async fn context_help(",
-        guards: &["run_login::refuse("],
+        // Standalone the rules are its own; paired it asks the hub's
+        // (`Headroom::refusal`, review w19-4).
+        guards: &["run_login::refuse(", "hub_refusal("],
+    },
+    Site {
+        file: "src-tauri/src/commands/context_help.rs",
+        signature: "pub(crate) async fn hub_refusal(",
+        guards: &["check_account_headroom(", "refusal"],
     },
     Site {
         file: "service/work/brief_draft.rs",

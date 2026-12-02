@@ -999,7 +999,7 @@
         "level": "none"
       },
       "default": "300",
-      "help": "Seconds between garbage-collection sweeps.",
+      "help": "Seconds between garbage-collection sweeps. 0 = off: no retention deletes, idle killing or auto-tidy at all.",
       "key": "gc.sweep_interval_secs",
       "kind": {
         "max": 315360000,

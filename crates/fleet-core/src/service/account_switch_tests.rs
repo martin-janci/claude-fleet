@@ -295,6 +295,7 @@ fn the_pick_is_the_least_used_and_the_hosts_own_wins_a_tie() {
         profile: p.map(str::to_string),
         account_uuid: p.unwrap_or("own").to_string(),
         used_pct: Some(u),
+        read_at: None,
         signed_out: false,
         conflicted: false,
     };
@@ -313,6 +314,7 @@ fn a_conflicted_login_is_the_last_pick() {
         profile: Some(p.to_string()),
         account_uuid: p.to_string(),
         used_pct: Some(u),
+        read_at: None,
         signed_out: false,
         conflicted,
     };
@@ -502,6 +504,42 @@ fn the_backoff_is_read_back_from_the_timeline_once() {
     event_at(&s, id, EVENT_SWITCH_FAILED, NOW - 500);
     r.seed(&s, NOW).unwrap();
     assert_eq!(r.failures.get(&id), Some(&2));
+}
+
+/// Review w07-3: at the daily cap the count of failures in a row outlives
+/// the wait. A run right after the 24 h with no target to offer used to
+/// drop it, and a restart counted only the rows of the last 24 h: the next
+/// failure was "the first" again, tried every half hour.
+#[tokio::test]
+async fn the_failure_count_outlives_the_daily_cap() {
+    let (s, id, _) = fleet();
+    // A restart: the newest failure says it was the seventh in a row (one
+    // row in the window; counting rows would say the first).
+    s.insert_session_event(id, EVENT_SWITCH_FAILED, Some(r#"{"failures":7}"#))
+        .unwrap();
+    s.conn_for_test()
+        .execute(
+            "UPDATE session_events SET at = ?2 WHERE id = (SELECT MAX(id) FROM session_events WHERE session_id = ?1)",
+            rusqlite::params![id, NOW - 100],
+        )
+        .unwrap();
+    let mut r = Recent::default();
+    r.seed(&s, NOW).unwrap();
+    assert_eq!(r.failures.get(&id), Some(&7));
+    assert_eq!(r.retry_after(id), MAX_RETRY_AFTER_SECS);
+    // A run just past the 24 h wait, on day-old readings (no target):
+    // nothing is tried, and the count is still there for the next failure.
+    // (The try is remembered `FAILED_KEPT_SECS`, two days.)
+    let store = Arc::new(Mutex::new(s));
+    let recent = Mutex::new(r);
+    let at = NOW + MAX_RETRY_AFTER_SECS;
+    let report = run_with(&store, &Fake::default(), None, &recent, true, at)
+        .await
+        .unwrap();
+    assert_eq!(report, RunReport::default());
+    let r = recent.lock().unwrap();
+    assert_eq!(r.failures.get(&id), Some(&7));
+    assert_eq!(r.retry_after(id), MAX_RETRY_AFTER_SECS);
 }
 
 /// w06-3: a repaired workspace ends the backoff its failures set.
@@ -698,6 +736,27 @@ async fn a_switch_queues_continue_for_a_turn_the_limit_cut_off() {
     let ev = events(&s, id);
     let d: serde_json::Value = serde_json::from_str(&ev.last().unwrap().1).unwrap();
     assert_eq!(d["continue"], true);
+}
+
+/// Review w07-4: two switches with no turn between them (the first
+/// Continue is still held) leave one prompt waiting, not two.
+#[test]
+fn a_second_switch_before_a_turn_queues_no_second_continue() {
+    let (s, id, _) = fleet();
+    let store = Mutex::new(s);
+    queue_continue(&store, id, NOW);
+    queue_continue(&store, id, NOW + 1_800);
+    let s = store.lock().unwrap();
+    assert_eq!(
+        queued(&s, id),
+        [(CONTINUE_PROMPT.to_string(), Some(NOW + CONTINUE_AFTER_SECS))]
+    );
+    // Once that one was typed, a later cut-off turn gets its own.
+    let first = s.list_deferred_prompts(Some(id)).unwrap()[0].id;
+    assert!(s.claim_deferred_prompt(first, NOW + 2_000).unwrap());
+    drop(s);
+    queue_continue(&store, id, NOW + 4_000);
+    assert_eq!(queued(&store.lock().unwrap(), id).len(), 2);
 }
 
 #[tokio::test]

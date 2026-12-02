@@ -344,6 +344,16 @@ describe('App: the Hosts view', () => {
     expect(get(hostFilter)).toBe('mefistos');
   });
 
+  // Review w04-1: the notifier lived in the sidebar, so a collapsed rail
+  // meant no OS notification, no chime and no quiet-hours summary.
+  it('keeps the notifier mounted with the sidebar collapsed', async () => {
+    localStorage.setItem('cf:pref:layout.sidebar-collapsed', 'true');
+    render(App);
+    await waitFor(() => expect(screen.getByTestId('sidebar-expand')).toBeTruthy());
+    expect(screen.getAllByTestId('stuck-announcer')).toHaveLength(1);
+    localStorage.removeItem('cf:pref:layout.sidebar-collapsed');
+  });
+
   it('an Add project request from the switcher expands a collapsed sidebar and opens the dialog prefilled', async () => {
     // The dialog is mounted by the Sidebar, which is unmounted behind the
     // collapsed rail: without the expand, the request would sit unanswered.

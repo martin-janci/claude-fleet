@@ -378,8 +378,9 @@ impl FleetTools {
         // why the worktrees themselves stay whole for everyone (a caller
         // who may start work in a checkout has to be able to see it, the
         // same argument `list_worktrees` makes one function up). The master
-        // token and every paired client are unbound and pass.
-        require_host(&caller, &p.host_alias, "the worktrees to scan")?;
+        // token and an unbound paired client pass; a device bound to an org
+        // reaches only that org's hosts (review w44-4).
+        self.require_host_reach(&caller, &p.host_alias, "the worktrees to scan")?;
         let args = worktrees::ListHostWorktreesArgs {
             host_alias: p.host_alias,
             project_id: p.project_id,

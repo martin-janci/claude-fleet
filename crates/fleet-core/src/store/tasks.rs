@@ -74,6 +74,19 @@ impl Store {
         host: Option<&str>,
         limit: i64,
     ) -> Result<Vec<TaskRow>, crate::ipc_error::IpcError> {
+        self.list_tasks_page(end, state, host, limit, 0)
+    }
+
+    /// [`Self::list_tasks`] after skipping the `offset` newest: for a
+    /// caller that filters the rows afterwards and reads on.
+    pub fn list_tasks_page(
+        &self,
+        end: TaskEnd,
+        state: Option<&str>,
+        host: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<TaskRow>, crate::ipc_error::IpcError> {
         let (requester, worker, either) = match end {
             TaskEnd::Any => (None, None, None),
             TaskEnd::Requester(id) => (Some(id), None, None),
@@ -90,11 +103,11 @@ impl Store {
                         OR t.worker_session_id = ?6) \
                    AND (?2 IS NULL OR t.state = ?2) \
                    AND (?3 IS NULL OR r.host_alias = ?3 OR w.host_alias = ?3) \
-                 ORDER BY t.created_at DESC, t.id DESC LIMIT ?4",
+                 ORDER BY t.created_at DESC, t.id DESC LIMIT ?4 OFFSET ?7",
             cols = task_columns_t()
         ))?;
         let rows = stmt.query_map(
-            rusqlite::params![requester, state, host, limit, worker, either],
+            rusqlite::params![requester, state, host, limit, worker, either, offset],
             map_task_row,
         )?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -364,7 +377,16 @@ impl Store {
             rusqlite::params![state, result, error, now_unix(), id],
         )?;
         let row = if changed > 0 {
-            self.emit_task(id)?
+            // The transition is committed: a failed emit must not turn it
+            // into an error the caller reads as "nothing happened" (review
+            // w35-6), or what follows a finish is skipped and never retried.
+            match self.emit_task(id) {
+                Ok(row) => row,
+                Err(e) => {
+                    tracing::warn!(task_id = id, error = %e.message, "[tasks] finished, but the row event was not emitted");
+                    self.fetch_task(id)?
+                }
+            }
         } else {
             self.fetch_task(id)?
         };

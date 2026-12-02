@@ -420,10 +420,23 @@ impl HubBackend {
                     }))
                 })?
                 .map_err(|e| {
-                    IpcError::new(
+                    let err = IpcError::new(
                         codes::E_HUB_UNREACHABLE,
                         format!("{} did not answer: {}", self.cfg.base_url, self.redact(&e)),
-                    )
+                    );
+                    // Review w49-1: a failure to CONNECT sent nothing. Any
+                    // other transport error came after the request went out
+                    // (a reset while reading, a response cut mid-way), and
+                    // the hub runs the tool to its end whether or not this
+                    // connection lives: the outcome is as unknown as a
+                    // timeout's, and is marked the same way.
+                    if fleet_core::http_client::is_connect_failure(&e) {
+                        err
+                    } else {
+                        err.with_details(json!({
+                            "outcome_unknown": !fleet_core::mcp::guard::is_readonly_tool(tool),
+                        }))
+                    }
                 })?;
         self.read_result(tool, response)
     }

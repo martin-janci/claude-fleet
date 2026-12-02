@@ -67,6 +67,9 @@
   let carry = $state<Set<number>>(new Set());
   let carryTo = $state<number | null>(null);
   let closeLoading = $state(false);
+  /** Why the hub refused the close: shown in the close panel itself, which
+   *  has no list (and so no `notice`) under it (review w26-6). */
+  let closeError = $state<string | null>(null);
 
   let confirmDelete = $state<number | null>(null);
 
@@ -131,6 +134,7 @@
   async function startClose(b: BucketRow) {
     closing = b;
     closeLoading = true;
+    closeError = null;
     unfinished = [];
     const r = await workBucket(b.id);
     closeLoading = false;
@@ -162,12 +166,37 @@
     const b = closing;
     if (!b) return;
     busy = true;
+    closeError = null;
     const r = await closeSprint(b, carryTo, [...carry]);
-    busy = false;
     if (!r.ok) {
-      notice = readErrorText(r.error);
+      // Say why, and read the sprint again: a task finished or removed
+      // meanwhile, or a newer version of the sprint, would refuse every
+      // further press the same way.
+      const why = readErrorText(r.error);
+      const wasListed = new Set(unfinished.map((m) => m.item.id));
+      const wasCarried = carry;
+      const wasTo = carryTo;
+      await load();
+      const fresh = buckets.find((x) => x.id === b.id && x.state !== 'closed');
+      if (!fresh) {
+        busy = false;
+        closing = null;
+        notice = why;
+        return;
+      }
+      await startClose(fresh);
+      busy = false;
+      if (closing) {
+        // The person's own choices stay where they still apply.
+        carry = new Set(unfinished.map((m) => m.item.id).filter((id) => wasCarried.has(id) || !wasListed.has(id)));
+        if (wasTo == null || targets(fresh).some((o) => o.id === wasTo)) carryTo = wasTo;
+        closeError = why;
+      } else {
+        notice = notice ? `${why} ${notice}` : why;
+      }
       return;
     }
+    busy = false;
     closing = null;
     if (closeId != null) {
       onchanged?.();
@@ -227,6 +256,9 @@
           {:else}
             <p class="muted">{unfinished.length} unfinished task{unfinished.length === 1 ? '' : 's'} will have no sprint. The closed sprint still records them.</p>
           {/if}
+        {/if}
+        {#if closeError}
+          <p class="err" role="alert" data-testid="bucket-close-error">{closeError}</p>
         {/if}
         <div class="actions">
           <button class="btn btn--primary" type="button" data-testid="bucket-close-confirm" disabled={busy || closeLoading} onclick={() => void confirmClose()}

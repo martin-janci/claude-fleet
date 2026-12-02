@@ -154,20 +154,43 @@ pub fn ingest(
 /// The hub's own errors: drain the process ring into the table, exempt from
 /// the rate limit. Returns how many were stored.
 pub fn drain_own_ring(store: &Mutex<Store>, now: i64) -> usize {
-    let mut batch = logging::report_ring().drain(HTTP_BATCH_MAX);
+    drain_ring(logging::report_ring(), store, now)
+}
+
+/// [`drain_own_ring`] over a given ring. A batch that could not be stored
+/// (the store lock is poisoned, the insert failed) goes back into the ring
+/// for the next tick, and a count the ring dropped is logged: both at warn,
+/// which the ring does not copy (review w45-6).
+fn drain_ring(ring: &fleet_proto::report::ReportRing, store: &Mutex<Store>, now: i64) -> usize {
+    let mut batch = ring.drain(HTTP_BATCH_MAX);
+    if batch.dropped > 0 {
+        tracing::warn!(target: "fleet_core::report", origin = "hub", dropped = batch.dropped, "reports dropped: the hub logged errors faster than they are stored");
+    }
     if batch.reports.is_empty() {
         return 0;
     }
     for r in &mut batch.reports {
         sanitise(r);
     }
-    let Ok(s) = lock(store) else { return 0 };
-    let n = s.insert_reports("hub", &batch.reports, now).unwrap_or(0);
-    let max_rows = settings::get_string(&s, settings::REPORTS_MAX_ROWS)
-        .parse()
-        .unwrap_or(5000);
-    let _ = s.prune_reports_to(max_rows);
-    n
+    let stored = lock(store).and_then(|s| {
+        let n = s.insert_reports("hub", &batch.reports, now)?;
+        let max_rows = settings::get_string(&s, settings::REPORTS_MAX_ROWS)
+            .parse()
+            .unwrap_or(5000);
+        let _ = s.prune_reports_to(max_rows);
+        Ok(n)
+    });
+    match stored {
+        Ok(n) => n,
+        Err(e) => {
+            let kept = batch.reports.len();
+            for r in batch.reports {
+                ring.push(r);
+            }
+            tracing::warn!(target: "fleet_core::report", origin = "hub", kept, code = %e.code, "the hub's own error reports could not be stored; kept for the next pass");
+            0
+        }
+    }
 }
 
 /// Delete rows older than `reports.max_age_secs`; `0` means never.
@@ -314,6 +337,29 @@ mod tests {
         assert_eq!(e.code, codes::E_RATE_LIMITED);
         // The next minute admits again.
         ingest(&s, &w, "host:box", only_dropped(), HTTP_BATCH_MAX, 60).unwrap();
+    }
+
+    /// Review w45-6: a batch the store would not take stays in the ring.
+    #[test]
+    fn a_batch_that_cannot_be_stored_goes_back_into_the_ring() {
+        let s = std::sync::Arc::new(store());
+        let ring = fleet_proto::report::ReportRing::new();
+        ring.push(Report::error("fleet_core::tick", "one"));
+        ring.push(Report::error("fleet_core::tick", "two"));
+        // Poison the store's lock.
+        let p = std::sync::Arc::clone(&s);
+        let _ = std::thread::spawn(move || {
+            let _g = p.lock().unwrap();
+            panic!("poison the store lock");
+        })
+        .join();
+        assert!(s.is_poisoned());
+        assert_eq!(drain_ring(&ring, &s, 5), 0);
+        assert_eq!(ring.len(), 2, "kept for the next pass");
+        // A healthy store takes them.
+        let ok = store();
+        assert_eq!(drain_ring(&ring, &ok, 6), 2);
+        assert!(ring.is_empty());
     }
 
     #[test]

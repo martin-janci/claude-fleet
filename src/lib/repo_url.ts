@@ -33,20 +33,45 @@ export function parseRepoUrl(input: string): RepoRef | null {
   const s = input.trim();
   if (s.length === 0) return null;
 
+  // The scheme and host match case-insensitively (ASCII only, as Rust's
+  // `to_ascii_lowercase`, so every offset is kept).
+  const lower = s.replace(/[A-Z]/g, (c) => c.toLowerCase());
+  const strip = (prefixes: string[]): string | null => {
+    const p = prefixes.find((x) => lower.startsWith(x));
+    return p === undefined ? null : s.slice(p.length);
+  };
+
   let rest: string;
-  if (s.startsWith('git@github.com:')) {
-    rest = s.slice('git@github.com:'.length);
-  } else if (s.startsWith('ssh://git@github.com/')) {
-    rest = s.slice('ssh://git@github.com/'.length);
-  } else if (s.startsWith('https://github.com/')) {
-    rest = s.slice('https://github.com/'.length);
-  } else if (s.startsWith('http://github.com/')) {
-    rest = s.slice('http://github.com/'.length);
+  let web = false;
+  let r: string | null;
+  if ((r = strip(['git@github.com:'])) !== null) {
+    rest = r.startsWith('/') ? r.slice(1) : r;
+  } else if ((r = strip(['ssh://git@github.com/', 'ssh://git@github.com:22/'])) !== null) {
+    rest = r;
+  } else if (
+    (r = strip([
+      'https://github.com/',
+      'http://github.com/',
+      'https://www.github.com/',
+      'http://www.github.com/',
+      'github.com/',
+      'www.github.com/',
+    ])) !== null
+  ) {
+    rest = r;
+    web = true;
   } else if (s.includes('://') || s.includes('@')) {
     // Some other host, or an SSH form we do not accept.
     return null;
   } else {
     rest = s;
+  }
+
+  if (web) {
+    // A page of the repository: keep `owner/repo`.
+    const page = rest.split(/[?#]/)[0];
+    const segs = page.split('/');
+    rest = segs.length >= 2 ? `${segs[0]}/${segs[1]}` : page;
   }
 
   rest = rest.replace(/\/+$/, '');

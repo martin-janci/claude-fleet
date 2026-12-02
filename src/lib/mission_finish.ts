@@ -30,7 +30,9 @@ export function finishSessions(detail: Pick<MissionDetail, 'finish'>): FinishSes
 
 /** A span of days and hours: "3 d 4 h", "5 h", "45 min". */
 export function spanWords(secs: number): string {
-  if (secs < 86_400) return durationWords(secs);
+  // An elapsed span, to the minute ("45 min"); `durationWords` itself keeps
+  // seconds, for the limits it words.
+  if (secs < 86_400) return durationWords(Math.max(1, Math.round(secs / 60)) * 60);
   const d = Math.floor(secs / 86_400);
   const h = Math.floor((secs % 86_400) / 3600);
   return h ? `${d} d ${h} h` : `${d} d`;

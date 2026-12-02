@@ -274,6 +274,8 @@ export type RemovedHost = HostRow & {
   credentials?: { deleted: boolean; error?: string };
   /** Present when fleet's login profiles there were asked to go. */
   login_profiles?: { removed: string[]; error?: string };
+  /** Present when fleet's session env files there had not been swept yet. */
+  env_files?: { deleted: boolean; error?: string };
   /** Made-up accounts no login uses any more, now deleted. */
   accounts_removed?: string[];
 };

@@ -420,6 +420,14 @@ pub async fn tune_for_session(
         let s = crate::ipc_error::lock(store)?;
         settings::require_writing_help(&s, settings::WORK_PROMPT_TUNE)?;
         let (_, _, profile) = s.session_launch(row.id)?;
+        // The account rules (review w14-2), as the routine tuner below.
+        crate::service::run_login::refuse(
+            &s,
+            row.project_id,
+            &row.host_alias,
+            profile.as_deref(),
+            crate::store::now_unix(),
+        )?;
         (
             profile,
             settings::get_string_for(&s, settings::WORK_HELP_MODEL, row.org_id),

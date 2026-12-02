@@ -252,7 +252,10 @@ pub fn restore_db(data: &Path, backup: &Path, failed_version: &str) -> Result<()
     Ok(())
 }
 
-/// Keep the newest `keep` `pre-*.db` backups (and always `just_made`).
+/// Keep the newest `keep` `pre-*.db` backups (and always `just_made`). The
+/// hub's own `pre-migrate-*.db` copies sit in the same folder and have their
+/// own retention (`hub_storage`): they are neither counted nor removed here
+/// (review w03-3).
 pub fn prune_backups(dir: &Path, keep: usize, just_made: &Path) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
@@ -261,9 +264,9 @@ pub fn prune_backups(dir: &Path, keep: usize, just_made: &Path) {
         .flatten()
         .map(|e| e.path())
         .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("pre-") && n.ends_with(".db"))
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.starts_with("pre-") && !n.starts_with("pre-migrate-") && n.ends_with(".db")
+            })
         })
         .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p)))
         .collect();

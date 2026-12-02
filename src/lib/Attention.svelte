@@ -1,5 +1,6 @@
 <script lang="ts">
-  // Stuck-transition watcher (PROD-3). Mounted once in the Sidebar header:
+  // Stuck-transition watcher (PROD-3). Mounted once by App, outside the
+  // sidebar, which a collapsed rail unmounts (review w04-1):
   // diffs consecutive `sessions` snapshots (the backend records the same
   // transitions as `stuck` session_events, so no extra wire event is needed),
   // and on every newly-stuck row announces it through an `aria-live` region,
@@ -20,7 +21,7 @@
   //
   // What quiet hours keep off the Desktop column is held (review w11-12):
   // at the first look after they end, one notification says how many
-  // sessions still wait ("3 sessions need you"). One answered meanwhile is
+  // still wait ("3 waiting since quiet hours"). One answered meanwhile is
   // not counted, and nothing is replayed one by one.
   //
   // Multi-hub Phase 2: an extra fleet's sessions notify the same way, by
@@ -97,6 +98,8 @@
   function releaseQuiet() {
     const out = quietHold.release(get(fleetSettings));
     if (!out || out.count === 0) return;
+    // As every other post (`desktop()`): not with OS notifications off (w04-5).
+    if (!get(notifyStuckOs)) return;
     if (typeof document !== 'undefined' && document.hasFocus()) return;
     const { title, body } = quietSummary(out.count, out.names);
     showOsNotification(title, body, 'quiet-summary', () => sidebarView.set('inbox'));
@@ -252,7 +255,10 @@
         // a host fact and needs no usage reading (review r5-06-2).
         const hostsFirst = hostsKnown && !hostsWas;
         const usageFirst = usageKnown && !usageWas;
-        if (cause.kind === 'host_down' ? hostsFirst : cause.kind === 'account_limit' ? usageFirst : hostsFirst || usageFirst) continue;
+        // A signed-out login is a host fact too: the look at which usage
+        // first answers (minutes after launch) must not swallow one that
+        // happened meanwhile (review w02-6).
+        if (cause.kind === 'account_limit' ? usageFirst : hostsFirst) continue;
         const names = held.map((r) => (friendly && r.friendly_name ? r.friendly_name : r.tmux_name));
         const body = names.length > 3 ? `${names.slice(0, 3).join(', ')} and ${names.length - 3} more` : names.join(', ');
         const title = causeTitle(cause, held.length, accountName);

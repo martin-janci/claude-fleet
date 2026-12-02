@@ -21,7 +21,8 @@
 //!   operator move (`operator::move_operator_to`). Either way Control is
 //!   told with a `[fleet]` note, and the row's timeline gets
 //!   `account_switched` / `account_switch_failed`. A switch is tried at
-//!   most every [`RETRY_AFTER_SECS`].
+//!   most every [`RETRY_AFTER_SECS`], and one that keeps failing less and
+//!   less often, up to once a day (the count is read from the timeline).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -387,6 +388,50 @@ fn plan(s: &Store, now: i64) -> Option<Planned> {
     })
 }
 
+/// PURE: the wait after `failures` failed tries in a row:
+/// [`RETRY_AFTER_SECS`], doubled per failure after the first, a day at most
+/// (`account_switch::Recent::retry_after`'s rule).
+fn wait_after(failures: u32) -> i64 {
+    let doublings = failures.saturating_sub(1).min(16);
+    (RETRY_AFTER_SECS << doublings).min(crate::service::account_switch::MAX_RETRY_AFTER_SECS)
+}
+
+/// Control's failed switches in a row on row `row_id`'s timeline, and until
+/// when the next try waits for them (`None`: no wait). A switch that went
+/// through, or a repair / recreate since the newest failure, starts over.
+fn backoff(s: &Store, row_id: i64, now: i64) -> Result<(u32, Option<i64>), IpcError> {
+    use crate::service::account_switch::{
+        EVENT_SWITCHED, EVENT_SWITCH_FAILED, FAILED_KEPT_SECS, FIXED_KINDS,
+    };
+    let events = s.session_events_of_kinds_since(
+        &[EVENT_SWITCHED, EVENT_SWITCH_FAILED],
+        now - FAILED_KEPT_SECS,
+    )?;
+    // Newest first within a session.
+    let mine: Vec<_> = events
+        .iter()
+        .filter(|e| e.session_id == row_id)
+        .take_while(|e| e.kind == EVENT_SWITCH_FAILED)
+        .collect();
+    let Some(newest) = mine.first() else {
+        return Ok((0, None));
+    };
+    let fixed = s
+        .newest_session_event_of(row_id, FIXED_KINDS)?
+        .is_some_and(|e| e.at > newest.at);
+    if fixed {
+        return Ok((0, None));
+    }
+    let said = newest
+        .detail
+        .as_deref()
+        .and_then(|d| serde_json::from_str::<serde_json::Value>(d).ok())
+        .and_then(|d| d.get("failures").and_then(serde_json::Value::as_u64))
+        .map_or(0, |n| n.min(u64::from(u32::MAX)) as u32);
+    let failures = (mine.len() as u32).max(said);
+    Ok((failures, Some(newest.at + wait_after(failures))))
+}
+
 /// When the last switch was tried (unix seconds).
 static LAST_TRY: Mutex<Option<i64>> = Mutex::new(None);
 
@@ -407,6 +452,14 @@ pub async fn run_with(
     let Some(p) = plan(&*lock(store)?, now) else {
         return Ok(false);
     };
+    // The failures in a row on Control's timeline set the wait, as for any
+    // session (review w07-5): read from the store, so a hub restart does
+    // not try at once, and a switch only a person can unblock is tried
+    // once a day rather than 48 times.
+    let (failures, wait_until) = backoff(&*lock(store)?, p.row.id, now)?;
+    if wait_until.is_some_and(|until| now < until) {
+        return Ok(false);
+    }
     *last_try.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
     let (result, to_host, to_profile, moved) = match &p.switch {
         Switch::SameHost { profile } => (
@@ -432,7 +485,7 @@ pub async fn run_with(
             true,
         ),
     };
-    let detail = serde_json::json!({
+    let mut detail = serde_json::json!({
         "operator": true,
         "from_account": p.account.account_uuid,
         "from_profile": p.account.profile,
@@ -440,8 +493,12 @@ pub async fn run_with(
         "profile": to_profile,
         "moved": moved,
         "error": result.as_ref().err().map(|e| e.code.as_str()),
-    })
-    .to_string();
+    });
+    if result.is_err() {
+        detail["failures"] = (failures + 1).into();
+        detail["next_try_at"] = (now + wait_after(failures + 1)).into();
+    }
+    let detail = detail.to_string();
     let kind = if result.is_ok() {
         crate::service::account_switch::EVENT_SWITCHED
     } else {

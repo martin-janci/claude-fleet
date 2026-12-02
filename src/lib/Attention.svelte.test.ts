@@ -17,6 +17,7 @@ import { failing, type FailingRoutine } from './routines';
 import { PRIMARY, fleetSelection, _resetFleetsForTest, _setFleetRowsForTest, _setFleetsForTest, emptyRows, type FleetInfo } from './fleets';
 import { fleetInfo } from './fleets_fixture';
 import { hosts, type HostRow } from './hosts';
+import { accountUsage, type AccountUsageSnapshot } from './account_usage_store';
 
 let nextId = 1;
 function row(over: Partial<SessionRow> = {}): SessionRow {
@@ -239,9 +240,9 @@ describe('Attention: the notifications matrix (11.9)', () => {
       expect(shown).toEqual([]);
       vi.setSystemTime(new Date(2026, 10, 25, 7, 0, 5));
       vi.advanceTimersByTime(30_000);
-      expect(shown).toEqual(['2 sessions need you']);
+      expect(shown).toEqual(['2 waiting since quiet hours']);
       vi.advanceTimersByTime(60_000);
-      expect(shown).toEqual(['2 sessions need you']);
+      expect(shown).toEqual(['2 waiting since quiet hours']);
     } finally {
       vi.useRealTimers();
     }
@@ -305,6 +306,34 @@ describe('Attention: the notifications matrix (11.9)', () => {
       hosts.set([{ ...up, signed_out_logins: [{ profile: null }] } as unknown as HostRow]);
       sessions.set([{ ...a }]);
       await tick();
+      expect(shown).toEqual(['A login is signed out · 1 session']);
+    });
+
+    it('w02-6: a login signed out in the same look as the first usage reading is still announced', async () => {
+      const up = hostRow('trn', true);
+      hosts.set([up]);
+      const a = row({ tmux_name: 'dev-so', host_alias: 'trn', claude_status: 'idle', last_viewed_at: 9_999_999_999 } as Partial<SessionRow>);
+      sessions.set([a]);
+      render(Attention);
+      await tick();
+      sessions.set([{ ...a }]);
+      await tick();
+      hosts.set([{ ...up, signed_out_logins: [{ profile: null }] } as unknown as HostRow]);
+      accountUsage.set({
+        other: {
+          account_uuid: 'other',
+          usage: null,
+          subscription: null,
+          fetched_at: null,
+          source_host: null,
+          status: 'ok',
+          detail: null,
+          next_try_at: 0,
+        } as AccountUsageSnapshot,
+      });
+      sessions.set([{ ...a }]);
+      await tick();
+      accountUsage.set({});
       expect(shown).toEqual(['A login is signed out · 1 session']);
     });
 

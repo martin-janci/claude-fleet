@@ -80,7 +80,11 @@ pub fn valid_name(s: &str) -> bool {
 /// `owner/repo`, both halves [`valid_name`], lower-cased.
 pub fn normalize_repo(s: &str) -> Option<String> {
     let (o, r) = s.trim().split_once('/')?;
-    (valid_name(o) && valid_name(r)).then(|| format!("{o}/{r}").to_ascii_lowercase())
+    // A repository may start with a dot (`acme/.github`); it only ever
+    // travels as a GraphQL variable or after `repo:`, where that is
+    // harmless. A leading dash still is not, and neither are `.` and `..`.
+    let repo_ok = valid_name(r.trim_start_matches('.')) && r != "." && r != "..";
+    (valid_name(o) && repo_ok).then(|| format!("{o}/{r}").to_ascii_lowercase())
 }
 
 /// The key of issue `n` in `repo`.
@@ -226,6 +230,36 @@ impl GitHub {
         Ok(v["data"].clone())
     }
 
+    /// The answer's `viewer { login }` against the login the tracker was
+    /// connected as: `gh` on the host follows whichever account is active
+    /// there (`gh auth switch`, another `GH_TOKEN`), and a tracker must not
+    /// read `assignee:@me` or write as someone else (w16-6). Passes when
+    /// either side is unknown.
+    fn check_viewer(&self, data: &Value) -> Result<(), TrackerError> {
+        let (Some(now), Some(was)) = (
+            data["viewer"]["login"].as_str(),
+            self.config.account_id.as_deref(),
+        ) else {
+            return Ok(());
+        };
+        if now.eq_ignore_ascii_case(was) {
+            Ok(())
+        } else {
+            Err(TrackerError::Auth(format!(
+                "GitHub answers as {now}; this tracker was connected as {was} \
+                 (switch the account back, or connect the tracker again)"
+            )))
+        }
+    }
+
+    /// Before a write: the account that would write is the connected one.
+    async fn ensure_viewer(&self) -> Result<(), TrackerError> {
+        let data = self
+            .gql("query { viewer { login } }", json!({}), CallKind::Identity)
+            .await?;
+        self.check_viewer(&data)
+    }
+
     /// Normalise one issue node.
     pub fn snapshot(&self, n: &Value) -> Option<WorkItemSnapshot> {
         let id = n["id"].as_str()?.to_string();
@@ -367,14 +401,20 @@ impl GitHub {
                     Some(id) => ItemRef::Id(id.clone()),
                     None => ItemRef::parse(&p.key),
                 };
-                let id = self.issue_node_id(&r).await?;
+                let id = self
+                    .issue_node_id(&r)
+                    .await
+                    .map_err(TrackerError::not_sent)?;
                 let d = self
                     .gql(
-                        "query($id: ID!) { node(id: $id) { ... on Issue { id repository { id } } } }",
+                        "query($id: ID!) { viewer { login } node(id: $id) { ... on Issue { id \
+                         repository { id } } } }",
                         json!({ "id": id }),
                         CallKind::Other,
                     )
-                    .await?;
+                    .await
+                    .map_err(TrackerError::not_sent)?;
+                self.check_viewer(&d)?;
                 let repo = d["node"]["repository"]["id"]
                     .as_str()
                     .filter(|id| node_id_ok(id))
@@ -406,11 +446,14 @@ impl GitHub {
                     .ok_or_else(|| TrackerError::Invalid("not a repository".into()))?;
                 let d = self
                     .gql(
-                        "query($o: String!, $r: String!) { repository(owner: $o, name: $r) { id } }",
+                        "query($o: String!, $r: String!) { viewer { login } \
+                         repository(owner: $o, name: $r) { id } }",
                         json!({ "o": o, "r": name }),
                         CallKind::Other,
                     )
-                    .await?;
+                    .await
+                    .map_err(TrackerError::not_sent)?;
+                self.check_viewer(&d)?;
                 let id = d["repository"]["id"]
                     .as_str()
                     .filter(|id| node_id_ok(id))
@@ -526,11 +569,12 @@ impl GitHub {
         let id = self.issue_node_id(&r).await?;
         let data = self
             .gql(
-                "query($id: ID!) { node(id: $id) { ... on Issue { state } } }",
+                "query($id: ID!) { viewer { login } node(id: $id) { ... on Issue { state } } }",
                 json!({ "id": id }),
                 CallKind::Other,
             )
             .await?;
+        self.check_viewer(&data)?;
         let closed = match data["node"]["state"].as_str() {
             Some("CLOSED") => true,
             Some("OPEN") => false,
@@ -695,12 +739,14 @@ impl TrackerProvider for GitHub {
         }
         q.push_str(" sort:updated-desc");
         let query = format!(
-            "query($q: String!, $after: String) {{ search(query: $q, type: ISSUE, first: {PAGE_SIZE}, \
-             after: $after) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ ...I }} }} }} {ISSUE_FIELDS}"
+            "query($q: String!, $after: String) {{ viewer {{ login }} search(query: $q, type: ISSUE, \
+             first: {PAGE_SIZE}, after: $after) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ ...I }} }} }} \
+             {ISSUE_FIELDS}"
         );
         let data = self
             .gql(&query, json!({ "q": q, "after": cursor }), CallKind::View)
             .await?;
+        self.check_viewer(&data)?;
         let s = &data["search"];
         let next = s["pageInfo"]["endCursor"]
             .as_str()
@@ -972,7 +1018,15 @@ impl TrackerProvider for GitHub {
             Some(id) => ItemRef::Id(id.clone()),
             None => ItemRef::parse(key),
         };
-        let subject = self.issue_node_id(&r).await?;
+        // Nothing was sent yet: a comment under another account is one
+        // that does not go.
+        if self.config.account_id.is_some() {
+            self.ensure_viewer().await.map_err(TrackerError::not_sent)?;
+        }
+        let subject = self
+            .issue_node_id(&r)
+            .await
+            .map_err(TrackerError::not_sent)?;
         let data = self
             .gql(
                 "mutation($id: ID!, $body: String!) { addComment(input: { subjectId: $id, \

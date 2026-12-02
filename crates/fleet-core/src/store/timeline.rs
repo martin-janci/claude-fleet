@@ -416,6 +416,26 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// [`Self::session_event_details_since`] with each event's time:
+    /// `(at, detail)`, oldest first. The auto-restore tick reads when a
+    /// deferral Jev asked for began (review w50-3).
+    pub fn session_event_times_since(
+        &self,
+        session_id: i64,
+        kind: &str,
+        since: i64,
+    ) -> Result<Vec<(i64, String)>, crate::ipc_error::IpcError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT at, detail FROM session_events \
+             WHERE session_id = ?1 AND at >= ?2 AND kind = ?3 AND detail IS NOT NULL \
+             ORDER BY at, id",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![session_id, since, kind], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// The id of the latest conversation boundary for `session_id`. A
     /// transcript cursor stores it: `turn_seq` keeps counting across a
     /// /clear while the transcript FILE changes, so a moved generation means
@@ -928,6 +948,71 @@ mod tests {
                 ("other".to_string(), 1)
             ])
         );
+    }
+
+    /// w34-1 (migration 231): an event id is never handed out twice, so a
+    /// cursor on the newest id still sees what is written after the session
+    /// that held it is deleted.
+    #[test]
+    fn an_event_id_is_not_reused_after_its_session_is_deleted() {
+        let s = Store::open_in_memory().unwrap();
+        let a = seed(&s, "a");
+        let b = seed(&s, "b");
+        s.insert_session_event_quietly(b, None, "turn_done", None)
+            .unwrap();
+        s.insert_session_event_quietly(a, None, "turn_done", None)
+            .unwrap();
+        let max = |s: &Store| -> i64 {
+            s.conn
+                .query_row("SELECT COALESCE(MAX(id), 0) FROM session_events", [], |r| {
+                    r.get(0)
+                })
+                .unwrap()
+        };
+        let cursor = max(&s);
+        s.delete_session(a).unwrap();
+        assert!(max(&s) < cursor, "the newest events went with the session");
+        s.insert_session_event_quietly(b, None, "turn_done", None)
+            .unwrap();
+        assert!(
+            max(&s) > cursor,
+            "a cursor at {cursor} must see the new event"
+        );
+    }
+
+    /// w13-3 / w34-2 (migration 231): what names a session by id without a
+    /// foreign key lets go of it on delete, so a session that takes the id
+    /// next inherits none of it.
+    #[test]
+    fn deleting_a_session_releases_what_named_it_by_id() {
+        let s = Store::open_in_memory().unwrap();
+        let a = seed(&s, "a");
+        s.conn
+            .execute("UPDATE sessions SET owner_person_id = 7 WHERE id = ?1", [a])
+            .unwrap();
+        let item = s
+            .insert_library_item(&crate::store::NewLibraryItem {
+                kind: "upload",
+                host_alias: "local",
+                session_id: Some(a),
+                session_name: Some("a"),
+                org_id: None,
+                path: "/tmp/contract.pdf",
+                name: "contract.pdf",
+                size: None,
+            })
+            .unwrap();
+        assert_eq!(item.session_id, Some(a));
+        s.delete_session(a).unwrap();
+        let (sid, owner): (Option<i64>, Option<i64>) = s
+            .conn
+            .query_row(
+                "SELECT session_id, owner_person_id FROM library_items WHERE id = ?1",
+                [item.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((sid, owner), (None, Some(7)), "the snapshot stays");
     }
 
     fn seed(s: &Store, name: &str) -> i64 {

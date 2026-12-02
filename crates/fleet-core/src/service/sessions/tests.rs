@@ -2337,6 +2337,43 @@ async fn the_exited_agent_guard_refuses_only_a_bare_shell() {
     );
 }
 
+/// Review w01-4: the guard's reading of the pane's first process, over
+/// stubbed `tmux` and `ps` (pane pid 42): a shell with only flags and no
+/// `-c` is bare; `-c` alone, or with a first word that starts with a dash,
+/// is a launcher.
+#[cfg(unix)]
+#[test]
+fn the_guard_reads_a_bare_dash_c_as_a_launcher() {
+    let verdict = |ps_line: &str| {
+        let script = format!(
+            "tmux() {{ echo 42; }}; ps() {{ echo {}; }}; t=x; {}exit 0",
+            crate::shell::quote(ps_line),
+            prompt::agent_exited_guard()
+        );
+        std::process::Command::new("bash")
+            .args(["-c", &script])
+            .output()
+            .expect("spawn bash")
+            .status
+            .code()
+    };
+    for (line, want) in [
+        ("42 bash -l", 97),
+        ("42 -zsh", 97),
+        ("42 /bin/zsh -l -i", 97),
+        ("42 bash -c", 0),
+        ("42 zsh -c -flagfirst --more", 0),
+        ("42 bash -c -- cl --resume", 0),
+        ("42 sh -lc cl", 0),
+        ("42 bash run-agent.sh", 0),
+        ("43 bash -l", 0),
+        ("42 node agent.js", 0),
+    ] {
+        assert_eq!(verdict(line), Some(want), "{line}");
+    }
+    assert!(prompt::agent_exited_guard().contains("ps -ww -o tpgid= -o args="));
+}
+
 /// Review w09-4: a typing script run twice types once. The paste leaves the
 /// buffer's name on the session, and a second run stops on it before loading
 /// anything; a failed marker write never stops the Enter.
@@ -9256,12 +9293,15 @@ mod env_launch {
                 std::fs::create_dir_all(d).unwrap();
             }
             let d = dir.path().display().to_string();
+            // Every remote tmux call is `tmux -u …` (`tmux::TMUX_UTF8`): the
+            // fake drops the flag before it reads the subcommand.
             write_exec(
                 &bin,
                 "tmux",
                 &format!(
                     "#!/bin/sh\n{PROBE_GUARD}\
                      d='{d}'\n\
+                     if [ \"$1\" = -u ]; then shift; fi\n\
                      printf '%s\\n' \"$*\" >> \"$d/tmux-calls.log\"\n\
                      last=''; name=''; prev=''\n\
                      for a in \"$@\"; do if [ \"$prev\" = -s ]; then name=\"$a\"; fi; prev=\"$a\"; last=\"$a\"; done\n\
@@ -9475,6 +9515,40 @@ mod env_launch {
         assert_ne!(created, restarted, "a restart writes a fresh file");
         let body = std::fs::read_to_string(&restarted).unwrap();
         assert!(body.contains("export A='2'"), "{body}");
+    }
+
+    /// Review w10-1: a restart of a row lost to a reboot brings the row
+    /// back itself. The reconcile pass will not: the tmux session a restart
+    /// starts is never the one the row tracked.
+    #[tokio::test]
+    async fn a_restart_revives_a_row_lost_to_a_reboot() {
+        for reason in ["host_reboot", "tmux_server_gone"] {
+            let h = Harness::new();
+            let name = "dev-env-reboot";
+            let row = new_session(h.args(name, None), &h.store, &h.ssh, &h.reg)
+                .await
+                .expect("create");
+            h.store
+                .lock()
+                .unwrap()
+                .conn_ref()
+                .execute(
+                    "UPDATE sessions SET status = 'ghost', lost_at = ?2, lost_reason = ?3, \
+                     created_at = 777 WHERE id = ?1",
+                    rusqlite::params![row.id, crate::store::now_unix() - 600, reason],
+                )
+                .unwrap();
+            let restart = serde_json::from_value(serde_json::json!({
+                "host_alias": "h", "name": name
+            }))
+            .unwrap();
+            let back = restart_session(restart, &h.store, &h.ssh)
+                .await
+                .expect("restart");
+            assert_eq!(back.status, "running", "{reason}");
+            assert_eq!(back.lost_at, None, "{reason}");
+            assert_eq!(back.lost_reason, None, "{reason}");
+        }
     }
 
     #[tokio::test]

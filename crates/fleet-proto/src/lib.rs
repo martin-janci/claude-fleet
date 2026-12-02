@@ -483,6 +483,14 @@ pub enum AgentFrame {
         /// `PROTO_VERSION` does not move for it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hook_port: Option<u16>,
+        /// An id of this agent PROCESS: the same on every dial it makes,
+        /// different for any other process. The hub tells an agent redialling
+        /// over its own stale connection from a second agent on the same
+        /// token by it (review w32-5). Absent from an older agent, which the
+        /// hub judges as before. An optional field: an older hub ignores it,
+        /// so `PROTO_VERSION` does not move for it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instance: Option<String>,
     },
     /// One per request, carrying that request's `id`.
     Result {
@@ -607,10 +615,16 @@ pub fn result_frames(
 
 /// The pieces of chunked payloads still being received, by request id —
 /// one per connection, at either end. Bounded: each id by the caller's
-/// `limit`, all of them together by [`Assembly::MAX_IDS`] ids.
+/// `limit`, all of them together by [`Assembly::MAX_IDS`] ids and, for one
+/// made with [`Assembly::bounded`], by a total of raw bytes.
 #[derive(Debug, Default)]
 pub struct Assembly {
     pending: std::collections::HashMap<String, Pieces>,
+    /// Raw bytes held across every id.
+    held: usize,
+    /// The most `held` may reach; `None` is no total (each id's `limit` and
+    /// [`Assembly::MAX_IDS`] only).
+    total_cap: Option<usize>,
 }
 
 /// The pieces received so far for one id.
@@ -637,10 +651,17 @@ impl Assembly {
         if !self.pending.contains_key(id) && self.pending.len() >= Self::MAX_IDS {
             return Err(ProtoError::malformed("too many chunked payloads in flight"));
         }
+        let adding = first.len() + second.len();
+        if let Some(cap) = self.total_cap {
+            let size = self.held.saturating_add(adding);
+            if size > cap {
+                return Err(ProtoError::TooLarge { size, cap });
+            }
+        }
         let p = self.pending.entry(id.to_string()).or_default();
-        let total = p.first.len() + p.second.len() + first.len() + second.len();
+        let total = p.first.len() + p.second.len() + adding;
         if total > limit {
-            self.pending.remove(id);
+            self.forget(id);
             return Err(ProtoError::TooLarge {
                 size: total,
                 cap: limit,
@@ -649,14 +670,31 @@ impl Assembly {
         p.first.extend_from_slice(first);
         p.second.extend_from_slice(second);
         p.count += 1;
+        self.held += adding;
         Ok(())
+    }
+
+    /// An assembly that also refuses past `total` raw bytes across all its
+    /// ids (review w32-4). Without it the bound is [`Self::MAX_IDS`] times
+    /// the largest `limit`: one peer that fills id after id and never sends
+    /// a final frame could make its reader hold 64 payload ceilings.
+    pub fn bounded(total: usize) -> Self {
+        Self {
+            total_cap: Some(total),
+            ..Self::default()
+        }
+    }
+
+    /// Raw bytes held across every id.
+    pub fn held(&self) -> usize {
+        self.held
     }
 
     /// Take `id`'s pieces for its final frame, which said `chunks` came
     /// before it. `None` when nothing is pending and `chunks` is 0 — the
     /// unchunked case. An error when the counts disagree: a lost chunk.
     pub fn finish(&mut self, id: &str, chunks: u32) -> Result<Option<Pieces>, ProtoError> {
-        let got = self.pending.remove(id);
+        let got = self.take(id);
         let have = got.as_ref().map_or(0, |p| p.count);
         if have != chunks {
             return Err(ProtoError::malformed(format!(
@@ -668,7 +706,13 @@ impl Assembly {
 
     /// Forget `id`'s pieces (its caller gave up).
     pub fn forget(&mut self, id: &str) {
-        self.pending.remove(id);
+        self.take(id);
+    }
+
+    fn take(&mut self, id: &str) -> Option<Pieces> {
+        let got = self.pending.remove(id)?;
+        self.held = self.held.saturating_sub(got.first.len() + got.second.len());
+        Some(got)
     }
 }
 

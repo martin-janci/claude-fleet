@@ -81,14 +81,22 @@ describe('invokeCmd', () => {
       expect(await dispatchesFor({ code: 'E_HUB_TIMEOUT', message: 'no answer within 40s' })).toBe(0);
     });
 
-    it('stays silent for E_HUB_UNREACHABLE', async () => {
+    it('stays silent for an E_HUB_UNREACHABLE that never connected', async () => {
+      expect(await dispatchesFor({ code: 'E_HUB_UNREACHABLE', message: 'refused' })).toBe(0);
+      expect(
+        await dispatchesFor({ code: 'E_HUB_UNREACHABLE', message: 'reset', details: { outcome_unknown: false } }),
+      ).toBe(0);
+    });
+
+    // Review w49-1: the connection dropped after the request went out.
+    it('fires for a write whose connection dropped mid-call', async () => {
       expect(
         await dispatchesFor({
           code: 'E_HUB_UNREACHABLE',
-          message: 'refused',
+          message: 'read from hub:443: connection reset',
           details: { outcome_unknown: true },
         }),
-      ).toBe(0);
+      ).toBe(1);
     });
   });
 });

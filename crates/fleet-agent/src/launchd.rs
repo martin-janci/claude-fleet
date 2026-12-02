@@ -27,6 +27,12 @@ pub struct Layout {
     pub log_path: PathBuf,
 }
 
+/// Where the job's stdout and stderr go. launchd appends and never rotates;
+/// the running agent caps the file itself (`log_cap`).
+pub fn log_path(home: &Path) -> PathBuf {
+    home.join("Library/Logs/fleet-agent.log")
+}
+
 impl Layout {
     pub fn user(home: &Path, config_home: &Path) -> Self {
         Self {
@@ -34,7 +40,7 @@ impl Layout {
                 .join("Library/LaunchAgents")
                 .join(format!("{LABEL}.plist")),
             config_path: config_home.join("fleet-agent/config.json"),
-            log_path: home.join("Library/Logs/fleet-agent.log"),
+            log_path: log_path(home),
         }
     }
 }

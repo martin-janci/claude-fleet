@@ -22,7 +22,7 @@ describe('context_help', () => {
     vi.mocked(invoke).mockResolvedValue({ answer: 'ok', model: 'haiku', host_alias: 'mercury', history_items: 1, at: 1 });
     const history = Array.from({ length: HELP_HISTORY_MAX + 5 }, (_, i) => `p${i}`);
     const r = await askContextHelp(
-      { host_alias: 'mercury', session_name: 'dev-1', profile: '' },
+      { host_alias: 'mercury', session_name: 'dev-1', profile: '', project_id: 7 },
       { surface: 'composer', line: '/pl', history, commands: ['/plan #KEY'] },
       '  how?  ',
       'sonnet',
@@ -37,6 +37,7 @@ describe('context_help', () => {
       session_name: 'dev-1',
       terminal: null,
       profile: null,
+      project_id: 7,
       model: 'sonnet',
       question: 'how?',
       line: '/pl',

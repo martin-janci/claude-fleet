@@ -5207,7 +5207,9 @@ mod tests {
         let failing = ssh_with_home_running(
             bin2.path(),
             home.path(),
-            "case \"$*\" in *fleet-tmp*) exit 7;; esac",
+            // The write (`$p.fleet-tmp`), not the scan, which names
+            // `*.fleet-tmp` to leave it out.
+            "case \"$*\" in *'p.fleet-tmp'*) exit 7;; esac",
         );
         let runs = last_run(&f);
         assert_eq!(auto_additive(&f.store, &failing).await.unwrap(), 0);
@@ -5608,7 +5610,9 @@ mod tests {
         let ssh = ssh_with_home_running(
             bin.path(),
             home.path(),
-            "case \"$*\" in *'-- trn '*fleet-tmp*) exit 7;; esac",
+            // The write (`$p.fleet-tmp`), not the scan, which names
+            // `*.fleet-tmp` to leave it out.
+            "case \"$*\" in *'-- trn '*'p.fleet-tmp'*) exit 7;; esac",
         );
         let id = rollout_card(
             &f,

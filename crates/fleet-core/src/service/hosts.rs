@@ -481,6 +481,10 @@ pub struct RemovedHost {
     /// there, and why the rest were not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login_profiles: Option<LoginProfilesCleanup>,
+    /// Present when fleet had noted session env files on the host that its
+    /// sweep had not deleted yet: whether they went (review w46-4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_files: Option<CredentialsCleanup>,
     /// The accounts fleet made up for a key or a token on this host that no
     /// login uses any more, now deleted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -576,6 +580,26 @@ pub async fn remove_host_with(
     } else {
         None
     };
+    // Session env files (0600, every secret of a launch) the sweep has not
+    // reached yet: once the alias is gone nothing reaches them (review
+    // w46-4). Best effort and bounded, reported like the cleanups above.
+    let noted = args.alias != "local" && crate::service::env::is_noted(&*lock(store)?, &args.alias);
+    let env_files = if noted {
+        Some(
+            match crate::service::env::delete_env_files_on_removal(tmux).await {
+                Ok(()) => CredentialsCleanup {
+                    deleted: true,
+                    error: None,
+                },
+                Err(e) => CredentialsCleanup {
+                    deleted: false,
+                    error: Some(e.message),
+                },
+            },
+        )
+    } else {
+        None
+    };
     let accounts_removed = {
         let s = lock(store)?;
         s.delete_host(&args.alias)?;
@@ -587,6 +611,7 @@ pub async fn remove_host_with(
         row,
         credentials,
         login_profiles,
+        env_files,
         accounts_removed,
     })
 }
@@ -635,6 +660,14 @@ fn rehome_host_settings(s: &Store, from: &str, into: Option<&str>) {
             error = %e.message,
             "[hosts] a setting that names the host could not follow it"
         );
+    }
+    // The env files noted for `from` are on the machine `into` names now
+    // (review w46-4). After a removal there is no alias left to reach them
+    // by; the sweep forgets the record.
+    if let Some(into) = into {
+        if let Err(e) = crate::service::env::rehome_noted_host(s, from, into) {
+            tracing::warn!(host = %from, error = %e, "[hosts] the env file record could not follow the merge");
+        }
     }
 }
 
@@ -2785,6 +2818,59 @@ mod tests {
             "{scripts:?}"
         );
         assert!(store.lock().unwrap().get_host_row("mac").unwrap().is_none());
+    }
+
+    /// Review w46-4: a host with session env files the sweep has not reached
+    /// yet has them deleted on removal, reported; one with none is not asked.
+    #[tokio::test]
+    async fn remove_host_deletes_the_env_files_the_sweep_has_not_reached() {
+        use crate::ssh_fake::{FakeSsh, Match, Reply};
+        let tunnels = TunnelSupervisor::with_spawner(
+            Arc::new(|_argv| Box::pin(std::future::pending())),
+            Duration::from_secs(3600),
+        );
+        let store = Mutex::new(Store::open_in_memory().unwrap());
+        {
+            let s = store.lock().unwrap();
+            s.upsert_host("box").unwrap();
+            s.upsert_host("quiet").unwrap();
+            s.set_setting(crate::service::env::ENV_FILES_HOSTS_KEY, r#"{"box": 100}"#)
+                .unwrap();
+        }
+        let ssh = Arc::new(FakeSsh::new());
+        ssh.on_host(
+            "box",
+            Match::script_contains(".claude-fleet/env"),
+            Reply::ok("__fleet_env_ok__\n"),
+        );
+        let args = |alias: &str| RemoveHostArgs {
+            alias: alias.into(),
+            delete_credentials: false,
+            delete_login_profiles: false,
+        };
+        let tmux = |host: &str| crate::tmux::RemoteTmux {
+            client: Arc::clone(&ssh),
+            host: host.into(),
+        };
+        let out = remove_host_with(args("box"), &store, &tunnels, &tmux("box"))
+            .await
+            .unwrap();
+        let env = out.env_files.expect("reported");
+        assert!(env.deleted, "{env:?}");
+        let scripts: Vec<String> = ssh
+            .calls_for("box")
+            .iter()
+            .filter_map(|c| c.script())
+            .collect();
+        assert!(
+            scripts.iter().any(|s| s.contains("-mmin +0")),
+            "{scripts:?}"
+        );
+        let out = remove_host_with(args("quiet"), &store, &tunnels, &tmux("quiet"))
+            .await
+            .unwrap();
+        assert!(out.env_files.is_none());
+        assert!(ssh.calls_for("quiet").is_empty());
     }
 
     /// w01-5: a profile a live session still runs under is not removed with

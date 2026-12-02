@@ -124,3 +124,16 @@ describe('helpers', () => {
     expect(tmuxNameSuffix('other', 'o', 'r')).toBeNull();
   });
 });
+
+// Review w16-5: the hub counts bytes, an input's maxlength UTF-16 units.
+describe('the tmux name limit', () => {
+  it('flags a name over 240 bytes at fewer than 240 characters', async () => {
+    const { TMUX_NAME_MAX, tmuxNameTooLong, tmuxNameTooLongText } = await import('./names');
+    expect(tmuxNameTooLong('a'.repeat(TMUX_NAME_MAX))).toBe(false);
+    expect(tmuxNameTooLong('a'.repeat(TMUX_NAME_MAX + 1))).toBe(true);
+    const name = 'a'.repeat(239) + 'é';
+    expect(name.length).toBe(240);
+    expect(tmuxNameTooLong(name)).toBe(true);
+    expect(tmuxNameTooLongText(name)).toBe('session name is 241 bytes; the limit is 240');
+  });
+});

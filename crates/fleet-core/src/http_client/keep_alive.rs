@@ -120,6 +120,15 @@ where
     let mut chunk = vec![0u8; 16 * 1024];
     // The head.
     let split = loop {
+        // A chunked response's last `\r\n` (the end of its empty trailer
+        // section) can arrive after the read that ended it: `Dechunker`
+        // stops at the zero-size chunk's line, and the connection went back
+        // to the pool with those two bytes still to come (review w19-5).
+        // They are then the first bytes read here, and the status line read
+        // as empty: one spurious failed call, not retried. Skip them.
+        while buf.starts_with(b"\r\n") {
+            buf.drain(..2);
+        }
         if let Some(i) = http1::find(&buf, b"\r\n\r\n") {
             break i;
         }
@@ -197,8 +206,9 @@ where
         // `Dechunker` stops at the zero-size chunk's line; what follows it
         // is the trailer section and its blank line, which nothing here
         // sends. Anything left unread would be read as the NEXT response's
-        // head, so a connection that may hold some is not kept.
-        reusable = !closes && !http10;
+        // head, so a connection that may hold some is not kept: only one
+        // whose closing blank line arrived with the last chunk is.
+        reusable = chunks.ended_clean() && !closes && !http10;
     } else if let Some(len) = header("content-length") {
         let len: u64 = len.trim().parse().map_err(|_| {
             Failure::Other(format!("{at} sent an unreadable Content-Length {len:?}"))

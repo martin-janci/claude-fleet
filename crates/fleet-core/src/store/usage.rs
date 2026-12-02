@@ -327,12 +327,7 @@ impl Store {
         )?;
         // Redesign 4.2: and again keyed by the session's account and the
         // slice's model, for cost per account and per model.
-        let account: Option<String> = self.conn.query_row(
-            "SELECT account_uuid FROM sessions WHERE id = ?1",
-            rusqlite::params![session_id],
-            |r| r.get(0),
-        )?;
-        let account = account.unwrap_or_default();
+        let account = self.booking_account(session_id)?;
         let book = |day: i64,
                     backfill: bool,
                     slice_model: Option<&str>,
@@ -400,6 +395,31 @@ impl Store {
             ],
         )?;
         Ok(())
+    }
+
+    /// The account a session's spend is booked to (`''`: none known): its
+    /// own link, else, for a Claude session whose link is not filled yet
+    /// (`set_session_profile` and a relaunch drop it until a later
+    /// reconcile), the account of the login it runs under as the host row
+    /// lists it. Booked to `''`, that spend never counted toward the
+    /// account's daily limit and nothing moved it later (review w08-6).
+    pub(crate) fn booking_account(&self, session_id: i64) -> Result<String, rusqlite::Error> {
+        let account: Option<String> = self.conn.query_row(
+            "SELECT COALESCE(s.account_uuid, CASE \
+               WHEN s.agent != 'claude' OR s.kind = 'shell' THEN NULL \
+               WHEN s.claude_profile IS NULL \
+                 THEN (SELECT h.account_uuid FROM hosts h WHERE h.alias = s.host_alias) \
+               ELSE (SELECT json_extract(p.value, '$.account_uuid') FROM hosts h, \
+                       json_each(CASE WHEN json_valid(h.claude_profiles) \
+                                 THEN h.claude_profiles ELSE '[]' END) p \
+                     WHERE h.alias = s.host_alias \
+                       AND json_extract(p.value, '$.name') = s.claude_profile LIMIT 1) \
+               END) \
+             FROM sessions s WHERE s.id = ?1",
+            rusqlite::params![session_id],
+            |r| r.get(0),
+        )?;
+        Ok(account.unwrap_or_default())
     }
 
     /// Add `t` to one `usage_daily_account` row (migration 130), keyed
@@ -537,12 +557,31 @@ impl Store {
         let rows = stmt.query_map(rusqlite::params![org, since_day], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
         })?;
-        rows.collect()
+        let mut out: std::collections::BTreeMap<i64, i64> = rows.collect::<Result<_, _>>()?;
+        // Fleet's own `claude -p` runs for the org are nobody's (w43-3).
+        let aux: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(cost_micros), 0) FROM aux_usage \
+             WHERE org_id = ?1 AND at >= ?2 * 86400",
+            rusqlite::params![org, since_day],
+            |r| r.get(0),
+        )?;
+        if aux > 0 {
+            *out.entry(0).or_default() += aux;
+        }
+        Ok(out)
     }
 
     /// Each org's LIVE spend (backfill rows left out: that is history a
     /// first read booked, not spend in the window) in micro-USD, summed over
     /// `since_day..` (UTC day numbers): `org id → cost_micros`.
+    ///
+    /// With the `claude -p` runs fleet starts on its own for the org
+    /// (`aux_usage`: a mission's planner, headless checks, drafts and
+    /// summaries). They are real spend with an `org_id`, and without them
+    /// the org page, both budgets and the pace day left them out while the
+    /// Runs page listed their cost (review w43-3). An aux row's org is the
+    /// TICKET's (`item_org`) where it has one; a session row's is the
+    /// session's.
     pub fn org_live_cost_since(
         &self,
         since_day: i64,
@@ -554,11 +593,25 @@ impl Store {
         let rows = stmt.query_map(rusqlite::params![since_day], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
         })?;
-        rows.collect()
+        let mut out: std::collections::BTreeMap<i64, i64> = rows.collect::<Result<_, _>>()?;
+        let mut aux = self.conn.prepare_cached(
+            "SELECT org_id, SUM(cost_micros) FROM aux_usage \
+             WHERE org_id IS NOT NULL AND at >= ?1 * 86400 \
+             GROUP BY org_id HAVING SUM(cost_micros) > 0",
+        )?;
+        let rows = aux.query_map(rusqlite::params![since_day], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (org, micros) = row?;
+            *out.entry(org).or_default() += micros;
+        }
+        Ok(out)
     }
 
     /// One org's LIVE spend per UTC day over `since_day..`, in micro-USD:
-    /// `day → cost_micros`, days with no row left out.
+    /// `day → cost_micros`, days with no row left out. Fleet's own runs for
+    /// the org included ([`Self::org_live_cost_since`]).
     pub fn org_live_cost_by_day(
         &self,
         org: i64,
@@ -571,7 +624,20 @@ impl Store {
         let rows = stmt.query_map(rusqlite::params![org, since_day], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
         })?;
-        rows.collect()
+        let mut out: std::collections::BTreeMap<i64, i64> = rows.collect::<Result<_, _>>()?;
+        let mut aux = self.conn.prepare_cached(
+            "SELECT at / 86400, SUM(cost_micros) FROM aux_usage \
+             WHERE org_id = ?1 AND at >= ?2 * 86400 \
+             GROUP BY at / 86400 HAVING SUM(cost_micros) > 0",
+        )?;
+        let rows = aux.query_map(rusqlite::params![org, since_day], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (day, micros) = row?;
+            *out.entry(day).or_default() += micros;
+        }
+        Ok(out)
     }
 
     /// Add `t` to one `usage_daily` row, keyed `(day, host_alias, backfill)`.
@@ -1166,6 +1232,55 @@ mod tests {
             Some(&(3, false, Some("opus"), t(2))),
             "a remainder past every slice books live today, under the last model"
         );
+    }
+
+    /// Review w08-6: a profile-started session whose account link is not
+    /// filled yet books to its login's account, not to `''`.
+    #[test]
+    fn spend_of_a_session_with_no_link_yet_books_to_its_logins_account() {
+        let s = Store::open_in_memory().unwrap();
+        s.upsert_host("h1").unwrap();
+        s.set_host_profiles(
+            "h1",
+            &[crate::store::HostProfileRow {
+                name: "api".into(),
+                account_uuid: Some("apikey-0123456789abcdef".into()),
+                email: None,
+                credential: None,
+            }],
+        )
+        .unwrap();
+        let id = s
+            .upsert_session("a", "h1", None, None, 1, 1, "running", None)
+            .unwrap();
+        // The host lists no account of its own: nothing to book to.
+        assert_eq!(s.booking_account(id).unwrap(), "");
+        // Started under `api`; the account has no row yet, so the link is
+        // NULL until a reconcile fills it.
+        s.set_session_profile(id, Some("api")).unwrap();
+        assert_eq!(s.get_session_by_id(id).unwrap().unwrap().account_uuid, None);
+        assert_eq!(s.booking_account(id).unwrap(), "apikey-0123456789abcdef");
+        // A profile the host does not list, a shell, another agent: `''`.
+        s.set_session_profile(id, Some("gone")).unwrap();
+        assert_eq!(s.booking_account(id).unwrap(), "");
+        s.set_session_profile(id, Some("api")).unwrap();
+        s.conn
+            .execute("UPDATE sessions SET agent = 'codex' WHERE id = ?1", [id])
+            .unwrap();
+        assert_eq!(s.booking_account(id).unwrap(), "");
+        // The row's own link wins.
+        s.upsert_account(&AccountRow {
+            uuid: "acc-x".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        s.conn
+            .execute(
+                "UPDATE sessions SET agent = 'claude', account_uuid = 'acc-x' WHERE id = ?1",
+                [id],
+            )
+            .unwrap();
+        assert_eq!(s.booking_account(id).unwrap(), "acc-x");
     }
 
     /// Redesign 4.2: every pass books `usage_daily_account` beside

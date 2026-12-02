@@ -137,6 +137,27 @@ fn a_summary_needs_no_jev_consent_while_its_check_is_off() {
     assert_eq!(plan(&s, &row).unwrap().org_id, Some(org));
 }
 
+/// Review w14-2: the excerpt goes to the session's stored login (the
+/// host's own for a Codex row), so the summary is held to the account
+/// rules like a run: a project that forbids that account gets none.
+#[test]
+fn a_summary_is_held_to_the_projects_account_rules() {
+    let (store, mut row) = world(None, false);
+    let s = lock(&store).unwrap();
+    let project = s.upsert_project("acme", "api", "/srv/acme/api").unwrap();
+    row.project_id = Some(project);
+    row.agent = "codex".into();
+    let now = crate::store::now_unix();
+    crate::service::account_limits::seed_usage(&s, "mercury", None, "acct-own", 20.0, now);
+    assert!(plan(&s, &row).is_ok());
+    s.set_account_forbidden_projects("acct-own", &[project])
+        .unwrap();
+    assert_eq!(plan(&s, &row).unwrap_err().code, codes::E_ACCOUNT_FORBIDDEN);
+    // No project, no rule.
+    row.project_id = None;
+    assert!(plan(&s, &row).is_ok());
+}
+
 /// Review 23b w12-4: with the summary check at assist, a session whose
 /// check the gate refuses for a policy reason is refused before the run,
 /// naming why, rather than run, paid for and hidden.
@@ -277,4 +298,37 @@ fn the_script_refuses_a_bad_model_or_profile_and_caps_the_excerpt() {
     let s = since_script("haiku", None, &long).unwrap();
     assert!(s.len() < EXCERPT_MAX_BYTES * 2, "capped: {}", s.len());
     assert!(s.contains("--model 'haiku'"));
+}
+
+/// Review w14-8: a window larger than the byte budget keeps its newest
+/// whole turns and says that older ones were left out.
+#[test]
+fn a_window_over_the_budget_keeps_the_newest_turns_and_says_so() {
+    let turns = vec![
+        turn("2026-10-08T13:25:00Z", "first ask", "first reply"),
+        turn("2026-10-08T13:30:00Z", "second ask", "second reply"),
+        turn("2026-10-08T13:35:00Z", "third ask", "third reply"),
+    ];
+    let (all, n) = excerpt_since(&turns, T1320);
+    assert_eq!(n, 3);
+    assert_eq!(
+        excerpt_within(&turns, T1320, all.len()),
+        (all.clone(), 3, false),
+        "it fits: the same text, nothing left out"
+    );
+    let (text, kept, left_out) = excerpt_within(&turns, T1320, all.len() - 1);
+    assert_eq!((kept, left_out), (2, true));
+    assert!(!text.contains("first ask"), "{text}");
+    assert!(
+        text.contains("second ask") && text.contains("third ask"),
+        "{text}"
+    );
+    // The newest turn is kept even when it alone is over the budget.
+    let (text, kept, left_out) = excerpt_within(&turns, T1320, 1);
+    assert_eq!((kept, left_out), (1, true));
+    assert!(text.contains("third ask"), "{text}");
+    assert_eq!(
+        excerpt_within(&turns, T1320 + 3_600, 100),
+        (String::new(), 0, false)
+    );
 }

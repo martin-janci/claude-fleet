@@ -1026,6 +1026,11 @@ pub struct PtyDrainResult {
     /// bytes include mode switches tmux sends only once), so the frontend
     /// must re-attach.
     pub overflowed: bool,
+    /// The reader is done, whether or not bytes are still being handed over.
+    /// `eof` waits for the last byte; this comes WITH it, so the frontend can
+    /// tell a dying attach's last words (ssh's connect timeout, 10 s in)
+    /// from a healthy attach's output (review w28-2).
+    pub exited: bool,
 }
 
 /// The argument of `pty_close`: the id, and optionally the generation
@@ -1088,8 +1093,9 @@ fn drain_open(
         bytes: 0,
         eof: false,
         overflowed: false,
+        exited: false,
     };
-    let (raw, overflowed, eof) = {
+    let (raw, overflowed, eof, exited) = {
         let mut map = state
             .lock()
             .map_err(|_| IpcError::new(codes::E_LOCK, "pty mutex poisoned"))?;
@@ -1100,6 +1106,7 @@ fn drain_open(
         // w12-3). The pane that replaced it drains with its own generation.
         let ended = || PtyDrainResult {
             eof: true,
+            exited: true,
             ..nothing()
         };
         let Some(s) = map.entries.get_mut(id) else {
@@ -1133,13 +1140,14 @@ fn drain_open(
         // EOF only after the last byte has been delivered, so the `[cf]`
         // line is on screen before the frontend reacts to it.
         let eof = exited && raw.is_empty();
-        (raw, overflowed, eof)
+        (raw, overflowed, eof, exited)
     };
     Ok(PtyDrainResult {
         bytes: raw.len(),
         data: String::from_utf8_lossy(&raw).into_owned(),
         eof,
         overflowed,
+        exited,
     })
 }
 
@@ -1616,6 +1624,7 @@ mod tests {
         let first = drain_from(&state, ID).unwrap();
         assert!(first.data.contains("[cf] PTY EOF"));
         assert!(!first.eof, "output text is not a signal");
+        assert!(!first.exited);
 
         // The reader flags the real thing after writing its display line.
         shared.note("bye");
@@ -1623,6 +1632,10 @@ mod tests {
         let second = drain_from(&state, ID).unwrap();
         assert_eq!(second.data, "bye");
         assert!(!second.eof, "remaining bytes are delivered first");
+        assert!(
+            second.exited,
+            "the last bytes say the reader is done (w28-2)"
+        );
         let third = drain_from(&state, ID).unwrap();
         assert_eq!((third.data.as_str(), third.bytes), ("", 0));
         assert!(third.eof, "reported with zero new bytes");

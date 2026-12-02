@@ -2137,9 +2137,12 @@ pub const VERDICTS: &[(&str, Verdict)] = &[
         Verdict::SameInBoth {
             why: "the shell terminal's helper takes the terminal's path: one claude -p over \
                   this machine's own ssh to the alias passed in, with the shell's scrollback \
-                  read over that same ssh; it reads no state.db and the hub is not in the \
-                  path. The strip offers it only where it offers the attach (a session this \
-                  client owns); the composer asks session_context_help",
+                  read over that same ssh; it reads no state.db. Paired, it first asks the \
+                  hub's check_account_headroom whether the project's account rules refuse \
+                  the login (review w19-4); booking its cost on the hub stays open, as that \
+                  needs the strip routed. The strip offers it only where it offers the \
+                  attach (a session this client owns); the composer asks \
+                  session_context_help",
         },
     ),
     (

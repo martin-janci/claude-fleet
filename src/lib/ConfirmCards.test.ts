@@ -244,6 +244,13 @@ describe('ConfirmCards: accessibility', () => {
 
 // G4.9 (the fleet agent board): a plan of two or more steps is one card,
 // "Confirm 2 · Cancel", answered step by step in the order asked.
+/** The plan's answers hold still for a beat after a step joins (w27-6). */
+async function settled() {
+  await waitFor(() => expect((screen.getByTestId('confirm-plan-approve') as HTMLButtonElement).disabled).toBe(false), {
+    timeout: 2_000,
+  });
+}
+
 describe('a multi-step plan is one card', () => {
   const MOVE = { ...KILL, nonce: 'n-move', tool: 'new_session', summary: 'host=mercury name=review', asked_at: KILL.asked_at + 5 };
 
@@ -267,6 +274,7 @@ describe('a multi-step plan is one card', () => {
     await emit('mcp:confirm-required', KILL);
     await emit('mcp:confirm-required', MOVE);
     await tick();
+    await settled();
     await fireEvent.click(screen.getByTestId('confirm-plan-approve'));
     await vi.waitFor(() => expect(get(confirmQueue)).toEqual([]));
     const answers = inv.mock.calls.filter((c) => c[0] === 'mcp_confirm').map((c) => c[1]);
@@ -282,10 +290,48 @@ describe('a multi-step plan is one card', () => {
     await emit('mcp:confirm-required', KILL);
     await emit('mcp:confirm-required', MOVE);
     await tick();
+    await settled();
     await fireEvent.click(screen.getByTestId('confirm-plan-cancel'));
     await vi.waitFor(() => expect(get(confirmQueue)).toEqual([]));
     const answers = inv.mock.calls.filter((c) => c[0] === 'mcp_confirm').map((c) => c[1]);
     expect(answers.every((a) => a.approved === false)).toBe(true);
+  });
+
+  // Review w27-5: "a step is never approved ahead of one asked before it".
+  it('Confirm stops at the first step whose approval did not reach the hub', async () => {
+    await mountBoth();
+    await emit('mcp:confirm-required', KILL);
+    await emit('mcp:confirm-required', MOVE);
+    await tick();
+    const base = inv.getMockImplementation() as (cmd: string, raw?: unknown) => Promise<unknown>;
+    inv.mockImplementation(async (cmd: string, raw?: { nonce?: string }) => {
+      if (cmd === 'mcp_confirm' && raw?.nonce === 'n-op') throw { code: 'E_TIMEOUT', message: 'timed out' };
+      if (cmd === 'mcp_pending_confirms') return [KILL, MOVE];
+      return base(cmd, raw);
+    });
+    await settled();
+    await fireEvent.click(screen.getByTestId('confirm-plan-approve'));
+    await screen.findByTestId('confirm-plan-failed');
+    await tick();
+    expect(inv.mock.calls.filter((c) => c[0] === 'mcp_confirm').map((c) => c[1])).toEqual([{ nonce: 'n-op', approved: true }]);
+    expect(get(confirmQueue).map((r) => r.nonce)).toEqual(['n-op', 'n-move']);
+  });
+
+  // Review w27-6: a second request swaps the card for the plan card.
+  it('a request that joins one on screen does not take the focus, and the answers hold for a beat', async () => {
+    await mountBoth();
+    await emit('mcp:confirm-required', KILL);
+    await tick();
+    const approve = screen.getByTestId('confirm-card-approve');
+    expect(document.activeElement).toBe(approve);
+    await emit('mcp:confirm-required', MOVE);
+    await tick();
+    const plan = screen.getByTestId('confirm-plan-approve') as HTMLButtonElement;
+    expect(document.activeElement).not.toBe(plan);
+    expect(plan.disabled).toBe(true);
+    await fireEvent.click(plan);
+    expect(inv.mock.calls.filter((c) => c[0] === 'mcp_confirm')).toHaveLength(0);
+    await waitFor(() => expect(plan.disabled).toBe(false), { timeout: 2_000 });
   });
 
   it('the card that arrives takes focus on its first answer, unless the person is typing', async () => {

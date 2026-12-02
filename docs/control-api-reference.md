@@ -293,7 +293,7 @@ Parameters (* required): `confirm_nonce`, `new_worker`, `prompt`*, `raw`, `reque
 
 Ensure the UX agent's operator session exists on a reachable host; returns its row.
 
-Access: the master, a paired device or a per-host token · deadline 300 s.
+Access: the master or a paired device; not a per-host token · deadline 300 s.
 
 ### `env_vars`
 
@@ -577,7 +577,7 @@ Parameters (* required): `base_branch`, `confirm_nonce`, `host_alias`*, `name`*,
 
 Whether the UX agent can work, and why not: absent|lost|no_mcp|token_revoked|no_host|host_down; fallback: where ensure_operator moves it.
 
-Access: the master, a paired device or a per-host token · readonly tokens too · deadline 60 s.
+Access: the master or a paired device; not a per-host token · readonly tokens too · deadline 60 s.
 
 ### `org_admin`
 
@@ -991,7 +991,7 @@ Parameters (* required): `host_alias`
 
 ### `search`
 
-Search everything the hub indexes: tasks and tickets (key, title, brief, description), sessions (name, host, branch, tags, last prompt, notes), conversations (first prompt), pull requests, the work journal, and conversation text when the hub indexes transcripts (setting search.index_transcripts, off by default). Every word must match, in any order; case and accents are ignored and each word matches as a prefix. Only what you may see is returned. Returns { hits: [{ kind, ref, title, title_marks?, snippet, snippet_marks?, at, session_id?, session_name?, host_alias?, claude_session_id?, task_id?, key? }], transcripts_indexed }; marks are [start, end) in UTF-16 units.
+Search everything the hub indexes: tasks and tickets (key, title, brief, description), sessions (name, host, branch, tags, last prompt, notes), conversations (first prompt), pull requests, the work journal, and conversation text when the hub indexes transcripts (setting search.index_transcripts, off by default). Every word must match, in any order; case and accents are ignored (except a letter with a stroke, such as ł, đ or ø: type it as written) and each word matches as a prefix. Only what you may see is returned. Returns { hits: [{ kind, ref, title, title_marks?, snippet, snippet_marks?, at, session_id?, session_name?, host_alias?, claude_session_id?, task_id?, key? }], transcripts_indexed }; marks are [start, end) in UTF-16 units.
 
 Access: the master, a paired device or a per-host token · readonly tokens too · deadline 60 s.
 
@@ -1277,11 +1277,11 @@ Parameters (* required): `action`*, `rule`, `rule_id`
 
 ### `suggest_placement`
 
-Where new work should run: every host and Claude login that can take it, best first, and what was left out and why. Filters hosts that answer, have claude and are under the recovery thresholds (memory, pressure, CPU), and, with project_id, have run that project; logins that are signed in, under accounts.pause_at and within their daily limit. Ranks by account headroom, then idle CPU and free memory. hosts limits it to those (a mission's grant), profile to one login ("" = each host's own). Returns {pause_at_pct, candidates:[{host_alias, profile?, account_uuid, email?, used_pct?, cpu_pct?, mem_avail_pct?, score, reasons}], excluded:[{host_alias, profile?, host, why}], note?}. Read-only; never fetches. Errors: E_INVALID.
+Where new work should run: every host and Claude login that can take it, best first, and what was left out and why. Filters hosts that answer, have claude and are under the recovery thresholds (memory, pressure, CPU), and, with project_id, have run that project; logins that are signed in, under accounts.pause_at and within their daily limit. Ranks by account headroom, then idle CPU and free memory. hosts limits it to those (a mission's grant), profile to one login ("" = each host's own). item_id (with project_id) leaves out a host that would file the session under another org than the item's. Returns {pause_at_pct, candidates:[{host_alias, profile?, account_uuid, email?, used_pct?, cpu_pct?, mem_avail_pct?, score, reasons}], excluded:[{host_alias, profile?, host, why}], note?}. Read-only; never fetches. Errors: E_INVALID.
 
 Access: the master, a paired device or a per-host token · readonly tokens too · deadline 60 s.
 
-Parameters (* required): `hosts`, `profile`, `project_id`
+Parameters (* required): `hosts`, `item_id`, `profile`, `project_id`
 
 ### `task_report`
 

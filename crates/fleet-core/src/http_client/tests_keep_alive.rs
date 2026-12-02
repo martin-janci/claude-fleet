@@ -268,3 +268,17 @@ async fn the_real_mcp_endpoint_answers_on_a_kept_connection() {
     shutdown.cancel();
     let _ = task.await;
 }
+
+/// w19-5: the blank line that ends a chunked response can arrive after the
+/// read that finished it; it is then the first thing the NEXT response's
+/// read sees on the kept connection, and must not be its status line.
+#[tokio::test]
+async fn a_leftover_chunk_terminator_is_not_the_next_status_line() {
+    let mut wire: &[u8] = b"\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    let (resp, reusable) = keep_alive::read_response(&mut wire, "h:1", 1024)
+        .await
+        .map_err(|_| "refused")
+        .unwrap();
+    assert_eq!((resp.status, resp.body.as_str()), (200, "ok"));
+    assert!(reusable);
+}

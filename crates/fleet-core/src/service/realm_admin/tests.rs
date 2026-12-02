@@ -232,7 +232,15 @@ fn an_org_admin_is_fenced_to_their_org() {
     assert!(users.contains("\"mo\"") && !users.contains("\"oz\"") && !users.contains("\"root\""));
     let mut get = args("get_user");
     get.user = Some("oz".into());
-    assert_eq!(code(run(&get, &store, me)), codes::E_FORBIDDEN);
+    // w18-8: a person of another org answers exactly as a name nobody has.
+    let outside = run(&get, &store, me).unwrap_err();
+    get.user = Some("nobody-at-all".into());
+    let unknown = run(&get, &store, me).unwrap_err();
+    assert_eq!(outside.code, codes::E_NOTFOUND);
+    assert_eq!(
+        outside.message.replace("\"oz\"", "X"),
+        unknown.message.replace("\"nobody-at-all\"", "X")
+    );
     for a in ["list_roles", "create_role", "disable_user", "update_user"] {
         let mut x = args(a);
         x.user = Some("mo".into());
@@ -479,5 +487,5 @@ fn an_org_admins_fence_follows_ancestry_not_a_path_prefix() {
     assert!(!roles.contains("/orgs/acme/eu"), "{roles}");
     let mut get = args("get_user");
     get.user = Some("zed".into());
-    assert_eq!(code(run(&get, &store, me)), codes::E_FORBIDDEN);
+    assert_eq!(code(run(&get, &store, me)), codes::E_NOTFOUND);
 }

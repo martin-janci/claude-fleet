@@ -107,6 +107,23 @@ describe('phaseRail', () => {
     expect(skipped.some((c) => c.state === 'live')).toBe(false);
   });
 
+  it('a failed tool call is counted, not a failed Working phase', () => {
+    const steps = [step(1, 'trigger'), step(2, 'prompt'), step(3, 'working', 'error'), step(4, 'working', 'tool_call')];
+    const live = phaseRail(steps, 'running').find((c) => c.phase === 'working');
+    expect(live?.state).toBe('live');
+    expect(live?.meta).toBe('2 steps so far, 1 failed');
+    const done = phaseRail([...steps, step(5, 'settle')], 'ok').find((c) => c.phase === 'working');
+    expect(done?.state).toBe('done');
+    // The run failed in Working: that is a failed phase.
+    const failed = phaseRail([step(1, 'trigger'), step(2, 'working', 'error')], 'failed');
+    expect(failed.find((c) => c.phase === 'working')?.state).toBe('failed');
+  });
+
+  it('a phase reads by its newest step: a second try that passed is not failed', () => {
+    const rail = phaseRail([step(1, 'trigger'), step(2, 'settle', 'error'), step(3, 'settle', 'settle')], 'ok');
+    expect(rail.find((c) => c.phase === 'settle')?.state).toBe('done');
+  });
+
   it("sums a phase's step times", () => {
     const rail = phaseRail([step(1, 'spawn', 'spawn', { duration_ms: 3000 }), step(2, 'spawn', 'spawn', { duration_ms: 1200 })], 'ok');
     expect(rail.find((c) => c.phase === 'spawn')?.ms).toBe(4200);

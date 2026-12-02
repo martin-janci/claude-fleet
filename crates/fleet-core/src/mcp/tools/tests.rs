@@ -772,6 +772,116 @@ async fn register_self_refuses_the_operator_session() {
     );
 }
 
+/// Review w44-1: the controller is one fleet-wide record, so a second
+/// person who can drive (here: owns) a session may not make it the fleet's
+/// controller, and the record stays as it was.
+#[tokio::test]
+async fn register_self_is_refused_to_a_second_person() {
+    let (t, store, sid) = keys_test_tools();
+    let bo = {
+        let s = store.lock().unwrap();
+        let bo = s.create_person("bo", None).unwrap().id;
+        s.conn_for_test()
+            .execute(
+                "UPDATE sessions SET owner_person_id = ?1, visibility = 'private' WHERE id = ?2",
+                rusqlite::params![bo, sid],
+            )
+            .unwrap();
+        bo
+    };
+    let mut caller = another_person(client_caller("bo-phone", TokenMode::Full));
+    caller.client.as_mut().unwrap().person_id = Some(bo);
+    let err = t
+        .register_self(
+            Extension(caller.clone()),
+            Parameters(RegisterSelfParams {
+                session_id: Some(sid),
+                host_alias: None,
+                tmux_name: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("E_FORBIDDEN"), "{}", err.message);
+    assert!(err.message.contains("one controller"), "{}", err.message);
+    assert_eq!(store.lock().unwrap().get_controller().unwrap(), None);
+
+    // The predicate's other rows, on the same two-person hub.
+    let s = store.lock().unwrap();
+    let row = s.get_session_by_id(sid).unwrap().unwrap();
+    assert!(!may_register_controller(&s, &caller, &row).unwrap());
+    // Bo's session is not the hub owner's: its own agent may not either.
+    let agent = host_caller("local", TokenMode::Full);
+    assert!(!may_register_controller(&s, &agent, &row).unwrap());
+    // The master and the admin's device may.
+    assert!(may_register_controller(&s, &Caller::master(), &row).unwrap());
+    let admin = client_caller("desk", TokenMode::Full);
+    assert!(may_register_controller(&s, &admin, &row).unwrap());
+    // The hub owner's session: its agent may.
+    let owner = s.personal_owner_id().unwrap().unwrap();
+    s.conn_for_test()
+        .execute(
+            "UPDATE sessions SET owner_person_id = ?1 WHERE id = ?2",
+            rusqlite::params![owner, sid],
+        )
+        .unwrap();
+    let row = s.get_session_by_id(sid).unwrap().unwrap();
+    assert!(may_register_controller(&s, &agent, &row).unwrap());
+    assert!(!may_register_controller(&s, &caller, &row).unwrap());
+}
+
+/// Review w44-1 and w44-2: a caller's audit row lands only on a session the
+/// caller can see, and a second person's session-less call does not reach
+/// the controller's timeline.
+#[test]
+fn a_strangers_call_leaves_no_audit_row_on_a_session_it_cannot_see() {
+    let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+    let (ctl, private, bo) = {
+        let s = store.lock().unwrap();
+        s.upsert_host("local").unwrap();
+        let ctl = s
+            .upsert_session("ctl", "local", None, None, 0, 0, "running", None)
+            .unwrap();
+        s.set_controller("local", "ctl").unwrap();
+        let private = s
+            .upsert_session("anns", "local", None, None, 0, 0, "running", None)
+            .unwrap();
+        let owner = s.personal_owner_id().unwrap().unwrap();
+        let bo = s.create_person("bo", None).unwrap().id;
+        s.conn_for_test()
+            .execute(
+                "UPDATE sessions SET owner_person_id = ?1, visibility = 'private'",
+                rusqlite::params![owner],
+            )
+            .unwrap();
+        (ctl, private, bo)
+    };
+    let count = |id: i64| {
+        let s = store.lock().unwrap();
+        s.list_session_events(id, 50)
+            .unwrap()
+            .iter()
+            .filter(|e| e.kind == "mcp_call")
+            .count()
+    };
+    let mut stranger = another_person(client_caller("bo-phone", TokenMode::Full));
+    stranger.client.as_mut().unwrap().person_id = Some(bo);
+    assert!(!guard::is_readonly_tool("pin_session"));
+    let named = serde_json::json!({ "session_id": private, "pinned": true });
+    persist_audit(&store, "pin_session", named.as_object(), &stranger);
+    let by_name = serde_json::json!({ "host_alias": "local", "tmux_name": "anns" });
+    persist_audit(&store, "restart_session", by_name.as_object(), &stranger);
+    // Session-less: the controller fallback is not a stranger's either.
+    persist_audit(&store, "kill_session", None, &stranger);
+    assert_eq!((count(private), count(ctl)), (0, 0));
+
+    // The owner's device is on both, as before.
+    let owner = client_caller("desk", TokenMode::Full);
+    persist_audit(&store, "pin_session", named.as_object(), &owner);
+    persist_audit(&store, "kill_session", None, &owner);
+    assert_eq!((count(private), count(ctl)), (1, 1));
+}
+
 /// Host identity & health, task 7: `forget_project` over the tool surface.
 #[tokio::test]
 async fn forget_project_refuses_a_live_project_then_drops_it() {
@@ -1108,7 +1218,9 @@ fn audit_row_lands_on_target_session_with_redacted_args() {
         &store,
         "send_prompt",
         args.as_object(),
-        &host_caller("turanga", TokenMode::Full),
+        // The session's own host: a row the caller cannot see takes no
+        // audit row (review w44-2).
+        &host_caller("mefistos", TokenMode::Full),
     );
     {
         let s = store.lock().unwrap();
@@ -1119,7 +1231,7 @@ fn audit_row_lands_on_target_session_with_redacted_args() {
             .expect("mcp_call event");
         let detail = row.detail.as_deref().unwrap();
         assert!(
-            detail.starts_with("send_prompt by host:turanga:"),
+            detail.starts_with("send_prompt by host:mefistos:"),
             "{detail}"
         );
         assert!(!detail.contains("secret prompt body"), "{detail}");
@@ -1332,7 +1444,9 @@ fn a_client_name_cannot_forge_a_second_audit_line() {
         mode: TokenMode::Full,
         pane: None,
         is_personal_owner: false,
-        is_fleet_admin: false,
+        // A fleet admin's device: anyone else's session-less call no longer
+        // reaches the controller's timeline at all (review w44-1).
+        is_fleet_admin: true,
     };
     // Both shapes of the detail string: with a summary and without one. Both
     // tool names here must be MUTATING (not in `guard::READONLY_TOOLS`) — a
@@ -1344,12 +1458,13 @@ fn a_client_name_cannot_forge_a_second_audit_line() {
     let args = serde_json::json!({ "host_alias": "local" });
     persist_audit(&store, "restart_session", args.as_object(), &sneaky);
     let s = store.lock().unwrap();
-    for row in s
-        .list_session_events(id, 10)
-        .unwrap()
-        .iter()
-        .filter(|e| e.kind == "mcp_call")
-    {
+    let events = s.list_session_events(id, 10).unwrap();
+    assert_eq!(
+        events.iter().filter(|e| e.kind == "mcp_call").count(),
+        2,
+        "{events:?}"
+    );
+    for row in events.iter().filter(|e| e.kind == "mcp_call") {
         let detail = row.detail.as_deref().unwrap();
         assert!(
             !detail.chars().any(crate::store::breaks_a_line),

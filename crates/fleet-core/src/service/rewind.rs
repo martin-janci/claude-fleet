@@ -260,7 +260,7 @@ if ! git check-ref-format --branch "$name" >/dev/null 2>&1 || [ "$name" = @ ]; t
 fi
 src=''
 if [ -n {tmux_q} ]; then
-  src=$(tmux display-message -p -t {target_q} '#{{pane_current_path}}' 2>/dev/null) || src=''
+  src=$(tmux -u display-message -p -t {target_q} '#{{pane_current_path}}' 2>/dev/null) || src=''
 fi
 if [ -z "$src" ] || [ ! -d "$src" ]; then src={dir_q}; fi
 if [ -z "$src" ]; then echo "no checkout to fork from" >&2; exit 1; fi

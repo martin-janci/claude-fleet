@@ -73,7 +73,14 @@ pub fn reach(s: &Store, scope: &ViewScope) -> Result<RunsReach, IpcError> {
     // bound to an org never sees the runs that belong to no session or
     // mission. The person half is the session count beside it — every
     // session there is passed `sees_session_row` above.
-    let spend = scope.org.is_all() && sessions.len() == all.len();
+    //
+    // "Every session there is" is vacuously true with no session rows, and
+    // true by accident while the only rows are the caller's own (w22-10):
+    // that opened every Jev run, agent job and planner run to any device.
+    // With no rows to judge by, only the one person of a one-person hub is
+    // served.
+    let spend = scope.org.is_all()
+        && (scope.is_sole_person() || (!all.is_empty() && sessions.len() == all.len()));
     let mut missions = Vec::new();
     for m in s.list_missions()? {
         if crate::service::work::missions::sees_mission(s, scope, &m)? {

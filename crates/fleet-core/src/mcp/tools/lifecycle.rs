@@ -729,10 +729,25 @@ impl FleetTools {
                 &caller,
             )?;
         }
-        let outcome =
-            crate::service::move_session::move_session(p.into_args(row.id), &self.store, &self.ssh)
-                .await
-                .map_err(to_mcp_err)?;
+        // The move runs as its own task and this call awaits it (review
+        // w09-1). The tool deadline drops THIS future on elapse, and a move
+        // dropped mid-flight ran none of what it promises on the way out:
+        // the carry cleanup on both hosts, the progress end, and the
+        // `session_move_partial` record `resolve_move` needs once the
+        // target runs. The deadline now bounds the answer, not the work.
+        let (store, ssh) = (Arc::clone(&self.store), Arc::clone(&self.ssh));
+        let args = p.into_args(row.id);
+        let outcome = crate::rt::spawn(async move {
+            crate::service::move_session::move_session(args, &store, &ssh).await
+        })
+        .await
+        .map_err(|e| {
+            to_mcp_err(IpcError::new(
+                codes::E_INTERNAL,
+                format!("the move's task ended abnormally: {e}"),
+            ))
+        })?
+        .map_err(to_mcp_err)?;
         ok_json(&outcome)
     }
 

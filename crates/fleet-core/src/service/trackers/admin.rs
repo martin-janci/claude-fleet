@@ -734,6 +734,44 @@ pub(crate) fn update_locked(
             );
         }
     }
+    // Turned off (review w50-4): what is queued under the setting is given
+    // up with the reason, so the task or comment says why, a person can
+    // promote again, and nothing is sent months later when it is turned on
+    // again. Both writes are visible at the tracker and not idempotent; a
+    // PR link is, and `on_enabled` queues those afresh. Never fails the
+    // update.
+    let (was, now) = (&row.settings.write_back, &updated.settings.write_back);
+    for (op, label, off) in [
+        (
+            crate::store::WRITE_OP_CREATE_ITEM,
+            "Create tickets",
+            was.create_tickets && !now.create_tickets,
+        ),
+        (
+            crate::store::WRITE_OP_COMMENT,
+            "Post comments",
+            was.comments && !now.comments,
+        ),
+    ] {
+        if !off {
+            continue;
+        }
+        let why = format!("{label} was turned off for {}", updated.name);
+        match s.fail_pending_writes(id, op, &why) {
+            Ok(urls) => {
+                for url in urls {
+                    if let Err(e) = s.emit_comment_write(&url) {
+                        tracing::debug!(tracker_id = id, "[write-back] {}", e.message);
+                    }
+                }
+            }
+            Err(e) => tracing::debug!(
+                tracker_id = id,
+                "[write-back] queued writes not given up: {}",
+                e.message
+            ),
+        }
+    }
     if changed_settings {
         // J3: a person's section map is the reference the
         // `status_map` proposals are measured against. Never fails

@@ -466,6 +466,30 @@ impl ViewScope {
         owner.is_none() && self.sole_person
     }
 
+    /// May this scope act as the owner of a row that is a PERSON's and has
+    /// no org at all — a wizard draft, a pinned dashboard, a dashboard feed?
+    ///
+    /// [`Self::may_own_person_row`] without its org clause (review w44-5):
+    /// asked of such a row it opened with `sees_org(None)`, which is false on
+    /// a device bound to an org whose `bound_sees_unassigned` is off, so the
+    /// person's own rows were written there and never read back. The row is
+    /// the person's on every device of theirs; the org boundary has nothing
+    /// to say about it.
+    pub fn owns_personal_row(&self, owner: Option<i64>) -> bool {
+        if self.internal || self.owns_person(owner) {
+            return true;
+        }
+        owner.is_none() && self.sole_person
+    }
+
+    /// May this scope WRITE a personal row of its own: a caller that proves
+    /// a person, or the hub's own (the standalone desktop). A device no
+    /// pairing bound to a person would write fleet's own (person NULL) row,
+    /// which a one-person hub then shows its owner.
+    pub fn may_write_personal_row(&self) -> bool {
+        self.internal || self.person.is_some()
+    }
+
     /// [`Self::owns`] over the column alone, so the kill frame's carried
     /// facts ([`SessionFacts`]) go through the same comparison a live row
     /// does. Private: a caller with an `Option<i64>` in hand and no row is

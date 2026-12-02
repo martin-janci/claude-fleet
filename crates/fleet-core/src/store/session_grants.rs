@@ -699,7 +699,7 @@ impl Store {
     /// person's Inbox pointing at a session they can no longer open.
     pub fn revoke_all_grants_on_session(&self, session_id: i64) -> Result<usize, IpcError> {
         let now = now_unix();
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.immediate_transaction()?;
         let people: Vec<Option<i64>> = {
             let mut stmt = tx.prepare(
                 "UPDATE session_grants SET revoked_at = ?2 \
@@ -755,7 +755,7 @@ impl Store {
         let mut sessions: Vec<i64> = changes.iter().map(|c| c.session_id).collect();
         sessions.sort_unstable();
         sessions.dedup();
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.immediate_transaction()?;
         {
             let mut bump =
                 tx.prepare("UPDATE sessions SET row_version = row_version + 1 WHERE id = ?1")?;

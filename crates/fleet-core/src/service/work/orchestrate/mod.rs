@@ -789,8 +789,15 @@ async fn apply_step_inner(
             {
                 return Err(e);
             }
+            // A root that is a tracker's ticket keeps the status its
+            // tracker gives it (`set_item_status` refuses one, which failed
+            // this step before the mission was completed, w23-3).
             if let Some(root) = m.root_item_id {
-                s.set_item_status(root, "done")?;
+                if s.get_work_item(root)?
+                    .is_some_and(|i| i.tracker_id.is_none())
+                {
+                    s.set_item_status(root, "done")?;
+                }
             }
             s.set_mission_state(m.id, None, "completed", &actor.name())?;
             Ok(("the mission is complete".into(), None))
@@ -1992,6 +1999,10 @@ pub async fn plan_now(
     .await
 }
 
+/// The largest budget a grant takes, in cents: 1 000 000 USD, the ceiling
+/// the settings give a fleet day. Above it is a unit slip (review w47-3).
+pub const GRANT_MAX_BUDGET_CENTS: i64 = 100_000_000;
+
 /// `work_link { action: mission_grant, mission_id, level, hours?, budget_cents?,
 /// until_done?, hosts?, max_parallel?, profile? }`: a person signs what the
 /// loop may do by itself, for this plan, until it expires: after `hours`, or
@@ -2040,6 +2051,20 @@ pub fn grant(
     if args.budget_cents.is_some_and(|b| b <= 0) {
         return Err(IpcError::new(codes::E_INVALID, "a budget is more than 0"));
     }
+    // Cents, not micro-USD: a figure past the ceiling is a unit slip, and
+    // unbounded it wrapped the micro-USD product negative (review w47-3).
+    if args
+        .budget_cents
+        .is_some_and(|b| b > GRANT_MAX_BUDGET_CENTS)
+    {
+        return Err(IpcError::new(
+            codes::E_INVALID,
+            format!(
+                "budget_cents is in cents, at most {GRANT_MAX_BUDGET_CENTS} (${})",
+                GRANT_MAX_BUDGET_CENTS / 100
+            ),
+        ));
+    }
     let hosts = args.hosts.clone().map(|h| {
         h.into_iter()
             .map(|x| x.trim().to_string())
@@ -2081,7 +2106,7 @@ pub fn grant(
             level,
             granted_by: &who,
             hosts,
-            budget_micros: args.budget_cents.map(|c| c * 10_000),
+            budget_micros: args.budget_cents.map(|c| c.saturating_mul(10_000)),
             max_parallel: args.max_parallel.map(|p| p as i64),
             profile: profile.clone(),
             expires_at: if until_done {
@@ -2317,11 +2342,19 @@ fn run_over_limit(
         return Ok(None);
     };
     let mut project = start.project_id;
+    // The login a start rule or a placement rule names, as the start takes
+    // it on the landing host (`tickets::landing_login`): `Some` when a rule
+    // names one and the grant does not (review w01-3: the hold judged the
+    // host's own login while the start billed the rule's, both ways).
+    let mut ruled_profile: Option<Option<String>> = None;
     let (host, placed_profile) = match start.host_alias {
         Some(h) => (Some(h), None),
         None => {
             // A work item with no key cannot be started: nothing to hold.
-            let Some(key) = s.get_work_item(item_id)?.and_then(|i| i.key) else {
+            let Some(item) = s.get_work_item(item_id)? else {
+                return Ok(None);
+            };
+            let Some(key) = item.key.clone() else {
                 return Ok(None);
             };
             let item_org = s.item_org(item_id)?;
@@ -2338,15 +2371,71 @@ fn run_over_limit(
                     // (review r5-01-1).
                     let rule_names_host = rule.is_some()
                         && seen.as_ref().is_some_and(|x| x.0 == p && !x.1.is_empty());
-                    let seen = crate::service::trackers::tickets::seen_host(s, seen, p)?;
-                    if rule_names_host {
-                        (seen, None)
-                    } else {
-                        match crate::service::trackers::tickets::placed_host(s, p, seen) {
-                            Some((h, profile)) => (Some(h), profile),
-                            None => (None, None),
+                    // The placement rule's "its sessions start here", read
+                    // as the start reads it (`plan_resolved`).
+                    let placement =
+                        if rule_names_host && rule.as_ref().is_some_and(|r| r.profile.is_some()) {
+                            None
+                        } else {
+                            let repo = s.get_project(p)?.map(|x| format!("{}/{}", x.owner, x.repo));
+                            crate::service::start_rules::placement_start(
+                                s,
+                                Some(item_id),
+                                &key,
+                                &item.title,
+                                repo.as_deref(),
+                            )?
+                        };
+                    let fell_back_from = match (&rule, &seen) {
+                        (Some(r), Some(x))
+                            if x.0 == p && r.fallback_host.as_deref() == Some(&x.1) =>
+                        {
+                            r.host_alias
+                                .clone()
+                                .or(s.last_host_for_project(p)?)
+                                .filter(|h| h != &x.1)
                         }
+                        _ => None,
+                    };
+                    let placement_host = placement
+                        .as_ref()
+                        .and_then(|w| w.host_alias.clone())
+                        .filter(|_| !rule_names_host);
+                    let (host, placed) = match placement_host {
+                        Some(h) => (Some(h), None),
+                        None => {
+                            let seen = crate::service::trackers::tickets::seen_host(s, seen, p)?;
+                            if rule_names_host {
+                                (seen, None)
+                            } else {
+                                match crate::service::trackers::tickets::placed_host(
+                                    s, p, seen, item_org,
+                                ) {
+                                    Some((h, profile)) => (Some(h), profile),
+                                    None => (None, None),
+                                }
+                            }
+                        }
+                    };
+                    let rule_names_login = rule.as_ref().is_some_and(|r| r.profile.is_some())
+                        || placement.as_ref().is_some_and(|w| w.profile.is_some());
+                    if let (true, None, Some(h)) = (rule_names_login, &start.profile, &host) {
+                        ruled_profile = Some(crate::service::trackers::tickets::landing_login(
+                            s,
+                            p,
+                            h,
+                            &crate::service::trackers::tickets::LoginChoice {
+                                caller: None,
+                                rule: rule.as_ref(),
+                                placement: placement.as_ref(),
+                                fell_back_from: fell_back_from.as_deref(),
+                                placed_profile: placed.as_deref(),
+                                own_login: false,
+                            },
+                            now,
+                        )?);
                     }
+                    (host, placed)
                 }
                 None => (None, None),
             }
@@ -2367,10 +2456,15 @@ fn run_over_limit(
     // check's (`checks::plan` chose it) or one the grant names (the start
     // passes it by name). Otherwise the start steps off a forbidden or
     // spent login (`tickets` → `login_with_headroom_for`).
-    let named = headless.is_some() || start.profile.is_some();
+    let named = headless.is_some() || start.profile.is_some() || ruled_profile.is_some();
     let (host, profile) = match headless {
         Some(p) => (Some(p.at.host), p.profile),
-        None => (host, start.profile.or(placed_profile)),
+        None => (
+            host,
+            start
+                .profile
+                .or_else(|| ruled_profile.unwrap_or(placed_profile)),
+        ),
     };
     let Some(host) = host else {
         return Ok(None);

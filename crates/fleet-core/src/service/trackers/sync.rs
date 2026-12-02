@@ -35,7 +35,7 @@
 //! `fleet_health` can say "sync skipping items" instead of staying `ok`.
 
 use super::{
-    list_all, needs_credential, provider_for, Fetched, Incremental, ItemRef, TrackerError,
+    list_all_complete, needs_credential, provider_for, Fetched, Incremental, ItemRef, TrackerError,
     TrackerNet, TrackerProvider, ViewDef, WorkItemSnapshot,
 };
 use crate::ipc_error::{lock, IpcError};
@@ -56,6 +56,8 @@ pub const OVERLAP_SECS: i64 = 120;
 pub const FULL_EVERY_SECS: i64 = 3600;
 /// Most linked items refreshed by id per pass.
 pub const LINKED_MAX: i64 = 500;
+/// Most unlisted "mine" items re-read by id per pass.
+pub const STALE_MINE_MAX: i64 = 100;
 /// Most bare keys looked up per pass.
 pub const UNBOUND_MAX: usize = 100;
 /// A key the tracker did not know is not asked again for this long.
@@ -83,6 +85,10 @@ pub struct TrackerPass {
     pub unavailable: usize,
     pub bound_sessions: usize,
     pub disabled_views: Vec<String>,
+    /// Views whose listing failed with an error that is not the tracker's
+    /// state (a deleted filter's 400, an answer over the size cap), each as
+    /// a sentence. The pass still ends ok, and says so on the row (w16-3).
+    pub failed_views: Vec<String>,
     pub error: Option<String>,
     pub skipped: bool,
     /// Items a batch's own `Store::upsert_tracker_item_or_skip` rolled back
@@ -415,7 +421,16 @@ impl TrackerSync {
                 }
                 if let Ok(s) = self.lock(store) {
                     let _ = s.set_tracker_not_before(t.id, None);
-                    let changed = s.set_tracker_state(t.id, "ok", None).unwrap_or(false);
+                    // A view that could not be read is not the tracker's
+                    // state, but it must not be silent: the view is frozen
+                    // until someone fixes or removes it.
+                    let changed = s
+                        .set_tracker_state(
+                            t.id,
+                            "ok",
+                            pass.failed_views.first().map(String::as_str),
+                        )
+                        .unwrap_or(false);
                     let first = s.set_tracker_synced(t.id, now).unwrap_or(false);
                     if changed || first {
                         let _ = s.emit_tracker(t.id);
@@ -593,8 +608,8 @@ impl TrackerSync {
                 v.sync_mark.as_deref(),
             )
             .await;
-            let (items, full, mark) = match listed {
-                Ok(r) => r,
+            let (items, full, whole, mark) = match listed {
+                Ok(r) => (r.items, r.full, r.whole, r.mark),
                 Err(TrackerError::Forbidden(_)) => {
                     // C28 / plan: a 403 on one view disables that view only.
                     if let Ok(s) = self.lock(store) {
@@ -610,6 +625,11 @@ impl TrackerSync {
                 Err(e) if e.state().is_some() => return Err(e),
                 Err(e) => {
                     tracing::warn!(tracker_id = t.id, view = %v.view_id, "view listing failed: {}", e.explain());
+                    pass.failed_views.push(format!(
+                        "view {} could not be read: {}",
+                        v.label,
+                        e.explain()
+                    ));
                     continue;
                 }
             };
@@ -644,7 +664,9 @@ impl TrackerSync {
                 // batch failure elsewhere in the listing does not stop the
                 // good items' membership from being recorded now.
                 if v.view_id.starts_with("filter:") || v.view_id.starts_with("project:") {
-                    let _ = s.set_view_members(t.id, &v.view_id, &ids, full);
+                    // Membership is replaced only by a listing that reached
+                    // its end; a cut one adds what it read and removes none.
+                    let _ = s.set_view_members(t.id, &v.view_id, &ids, whole);
                 }
             }
             if full && failed == 0 {
@@ -654,13 +676,33 @@ impl TrackerSync {
             }
         }
 
-        // 2. linked items, by id.
+        // 2. linked items, by id; and the open items cached as mine that no
+        // listing has returned for two whole-listing periods (w16-1): they
+        // left every view (reassigned, completed elsewhere), and only a
+        // read by id can say so.
         let linked = {
             let s = self
                 .lock(store)
                 .map_err(|e| TrackerError::Invalid(e.message))?;
-            s.linked_tracker_item_ids(t.id, LINKED_MAX)
-                .map_err(|e| TrackerError::Invalid(e.message))?
+            let mut ids = s
+                .linked_tracker_item_ids(t.id, LINKED_MAX)
+                .map_err(|e| TrackerError::Invalid(e.message))?;
+            if let Some(me) = t.config.account_id.as_deref() {
+                let stale = s
+                    .stale_assigned_item_ids(
+                        t.id,
+                        me,
+                        crate::store::now_unix() - 2 * FULL_EVERY_SECS,
+                        STALE_MINE_MAX,
+                    )
+                    .map_err(|e| TrackerError::Invalid(e.message))?;
+                for id in stale {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+            }
+            ids
         };
         if !linked.is_empty() {
             let refs: Vec<ItemRef> = linked.into_iter().map(ItemRef::Id).collect();
@@ -870,18 +912,24 @@ async fn read_view(
     full: bool,
     watermark: Option<i64>,
     mark: Option<&str>,
-) -> Result<(Vec<WorkItemSnapshot>, bool, Option<String>), TrackerError> {
+) -> Result<ViewRead, TrackerError> {
+    let read = |(items, complete): (Vec<WorkItemSnapshot>, bool), full, mark| ViewRead {
+        items,
+        full,
+        whole: full && complete,
+        mark,
+    };
     match incremental {
         Incremental::SyncToken if !full && mark.is_some() => {
             let ch = p.changes(def, mark).await?;
             if !ch.expired {
-                return Ok((ch.items, false, ch.mark));
+                return Ok(read((ch.items, true), false, ch.mark));
             }
-            let items = list_all(p, def, None).await?;
-            Ok((items, true, ch.mark))
+            let listed = list_all_complete(p, def, None).await?;
+            Ok(read(listed, true, ch.mark))
         }
         Incremental::SyncToken => {
-            let items = list_all(p, def, None).await?;
+            let listed = list_all_complete(p, def, None).await?;
             let fresh = if mark.is_none() {
                 // The token names "now": taken after the listing, a change
                 // in between is read twice (deduped), never missed.
@@ -889,18 +937,29 @@ async fn read_view(
             } else {
                 None
             };
-            Ok((items, true, fresh))
+            Ok(read(listed, true, fresh))
         }
-        Incremental::None => Ok((list_all(p, def, None).await?, true, None)),
+        Incremental::None => Ok(read(list_all_complete(p, def, None).await?, true, None)),
         Incremental::Watermark => {
             let since = if full {
                 None
             } else {
                 watermark.map(|w| w - OVERLAP_SECS)
             };
-            Ok((list_all(p, def, since).await?, full, None))
+            Ok(read(list_all_complete(p, def, since).await?, full, None))
         }
     }
+}
+
+/// What [`read_view`] read.
+struct ViewRead {
+    items: Vec<WorkItemSnapshot>,
+    /// The view was listed from its start (not only what changed).
+    full: bool,
+    /// ... and to its end: the items are the view's whole membership. A
+    /// listing cut at the page cap is `full` and not `whole` (w16-4).
+    whole: bool,
+    mark: Option<String>,
 }
 
 /// Longest title a tracker item keeps (a person's own titles are held to

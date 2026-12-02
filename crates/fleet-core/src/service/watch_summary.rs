@@ -116,6 +116,15 @@ pub fn plan(s: &Store, row: &SessionRow) -> Result<Plan, IpcError> {
     refuse_unshowable(s, row.org_id)?;
     crate::validate::host_alias(&row.host_alias)?;
     let (_, _, profile) = s.session_launch(row.id)?;
+    // The account rules (review w14-2): the transcript excerpt goes to
+    // this login (the host's own for a Codex or Hermes row).
+    crate::service::run_login::refuse(
+        s,
+        row.project_id,
+        &row.host_alias,
+        profile.as_deref(),
+        crate::store::now_unix(),
+    )?;
     Ok(Plan {
         session_id: row.id,
         host: row.host_alias.clone(),
@@ -181,6 +190,36 @@ fn cut(text: &str, max: usize) -> String {
 /// PURE: the turns that ended at or after `since`, as plain text, and how
 /// many there were. A turn with no time is left out.
 pub fn excerpt_since(turns: &[ConvTurn], since: i64) -> (String, u32) {
+    let (out, n) = excerpt_parts(turns, since);
+    (out.join("\n\n"), n)
+}
+
+/// PURE: [`excerpt_since`] held to `max_bytes`, whole turns, newest first
+/// (review w14-8): the text, how many turns it holds, and whether older
+/// turns of the window were left out. The window used to be cut to its
+/// newest bytes without a word, so the label said "from 25 turns" over a
+/// summary of the last few, and the check compared it against text the
+/// model never saw. The newest turn is always kept, whatever its size (the
+/// script cuts that one to its tail).
+pub fn excerpt_within(turns: &[ConvTurn], since: i64, max_bytes: usize) -> (String, u32, bool) {
+    let (parts, n) = excerpt_parts(turns, since);
+    let mut kept = 0usize;
+    let mut bytes = 0usize;
+    for p in parts.iter().rev() {
+        let add = p.len() + if kept == 0 { 0 } else { 2 };
+        if kept > 0 && bytes + add > max_bytes {
+            break;
+        }
+        bytes += add;
+        kept += 1;
+    }
+    let text = parts[parts.len() - kept..].join("\n\n");
+    (text, kept as u32, (kept as u32) < n)
+}
+
+/// PURE: one text per turn that ended at or after `since`, oldest first,
+/// and how many there were.
+fn excerpt_parts(turns: &[ConvTurn], since: i64) -> (Vec<String>, u32) {
     let mut out = Vec::new();
     let mut n = 0;
     for t in turns
@@ -216,7 +255,7 @@ pub fn excerpt_since(turns: &[ConvTurn], since: i64) -> (String, u32) {
         }
         out.push(lines.join("\n"));
     }
-    (out.join("\n\n"), n)
+    (out, n)
 }
 
 /// PURE: the script: the excerpt (its newest [`EXCERPT_MAX_BYTES`], as
@@ -385,10 +424,10 @@ pub async fn summarize_since(
         0,
     )
     .await?;
-    let (excerpt, turns) = excerpt_since(&conv.turns, since);
+    let (excerpt, turns, left_out) = excerpt_within(&conv.turns, since, EXCERPT_MAX_BYTES);
     let mut out =
         summarize_excerpt(store, ssh.as_ref(), decide, &p, since, &excerpt, turns).await?;
-    out.turns_capped = window_capped(&conv.turns, conv.truncated, since);
+    out.turns_capped = left_out || window_capped(&conv.turns, conv.truncated, since);
     Ok(out)
 }
 

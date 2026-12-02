@@ -234,7 +234,7 @@ pub(crate) fn limiter_key(
 /// its /64 — one host is routinely handed a whole /64, so per-address
 /// buckets would let it mint a fresh one per request. An IPv4-mapped IPv6
 /// address is its IPv4 address; loopback stays itself.
-fn bucket_of(ip: std::net::IpAddr) -> String {
+pub(crate) fn bucket_of(ip: std::net::IpAddr) -> String {
     use std::net::IpAddr;
     match ip {
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
@@ -296,7 +296,7 @@ fn forwarded_last_hop(headers: &axum::http::HeaderMap) -> Option<std::net::IpAdd
 /// compose topology puts the reverse proxy. Deliberately NOT a configurable
 /// allowlist: the only thing this decides is which bucket an attempt is
 /// counted against, and a wrong answer costs a shared bucket, not access.
-fn is_trusted_front_end(ip: std::net::IpAddr) -> bool {
+pub(crate) fn is_trusted_front_end(ip: std::net::IpAddr) -> bool {
     use std::net::IpAddr;
     // `::ffff:10.0.0.1` is the same machine as `10.0.0.1`.
     let ip = match ip {
@@ -600,6 +600,9 @@ fn invalid_code() -> Response {
         .into_response()
 }
 
+/// How long `POST /pair` waits for its (tiny) body.
+const BODY_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// `POST /pair` — redeem a pairing code for a client token. **Unauthenticated
 /// by design**: this is how a client obtains its first credential, so it
 /// cannot be asked for one. See `mcp::build_app` for where it is mounted
@@ -644,9 +647,18 @@ pub async fn handle_pair(
         )
             .into_response();
     }
-    let bytes = match axum::body::to_bytes(request.into_body(), MAX_BODY).await {
-        Ok(b) => b,
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+    // Bounded in time too (review w18-4): headers with a `Content-Length`
+    // and no body would otherwise hold the connection for as long as the
+    // peer likes.
+    let bytes = match tokio::time::timeout(
+        BODY_TIMEOUT,
+        axum::body::to_bytes(request.into_body(), MAX_BODY),
+    )
+    .await
+    {
+        Ok(Ok(b)) => b,
+        Ok(Err(_)) => return StatusCode::BAD_REQUEST.into_response(),
+        Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
     };
     let Ok(body) = serde_json::from_slice::<PairBody>(&bytes) else {
         return StatusCode::BAD_REQUEST.into_response();
@@ -670,6 +682,7 @@ pub async fn handle_pair(
         // row behind that nobody holds the token for and that keeps the
         // name taken. The code is spent either way.
         s.atomically(|s| {
+            require_minter_still_may(s, &req)?;
             let row = s.insert_client_token(&req.name, &hash, &req.mode)?;
             // The org binding rides on the code too (work graph M14).
             let row = match req.org_id {
@@ -906,6 +919,53 @@ pub async fn handle_pair(
                 .into_response()
         }
     }
+}
+
+/// Refuse a code whose MINTER has lost, since the mint, what let them mint
+/// it (review w18-1). Pending codes live in this process's memory for up to
+/// an hour, and `revoke_client` / `disable_person` (the CLI's among them, in
+/// another process) only write the store: without this a revoked or stolen
+/// device's code still became a new device, and a disabled admin's code
+/// brought them back.
+///
+/// The operator's code (`pair_client` with the master token: no person, no
+/// device) has nothing to re-check.
+fn require_minter_still_may(
+    s: &crate::store::Store,
+    req: &PairingRequest,
+) -> Result<(), crate::ipc_error::IpcError> {
+    let refuse = |why: &str| {
+        Err(crate::ipc_error::IpcError::new(
+            crate::ipc_error::codes::E_FORBIDDEN,
+            format!("{why} since this code was minted; mint a new code"),
+        ))
+    };
+    if let Some(device) = req.minted_by_device {
+        if !s.client_token_is_live(device)? {
+            return refuse("the device that minted it was revoked");
+        }
+    }
+    let Some(minter) = req.minted_by_person else {
+        return Ok(());
+    };
+    if s.get_person(minter)?
+        .is_none_or(|p| p.disabled_at.is_some())
+    {
+        return refuse("the person who minted it was disabled");
+    }
+    // A sign-in's code (`oidc`) is the person's own and needs no role.
+    if req.minted_via != "org_admin" {
+        return Ok(());
+    }
+    let fleet = s.personal_owner_id()? == Some(minter) || s.is_fleet_admin(minter)?;
+    let still = match req.fenced_org {
+        Some(org) => fleet || s.org_role(org, minter)?.as_deref() == Some(crate::store::ROLE_ADMIN),
+        None => fleet,
+    };
+    if !still {
+        return refuse("the person who minted it stopped being an admin");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

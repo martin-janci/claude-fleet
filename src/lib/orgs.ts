@@ -252,14 +252,42 @@ export function projectOrgId(
   p: { owner: string; repo: string; base_path: string },
   list: readonly Pick<OrgDetail, 'rules'>[],
 ): number | null {
+  return bestRuleOrg(p, list, null);
+}
+
+/**
+ * The org a session of project `p` would have on `hostAlias`
+ * (`Store::org_for_new_session`): the best matching rule over EVERY rule, a
+ * host-qualified one counting on that host only and winning a tie, else the
+ * host's own org (`hostOrg`). Not "the project's org plus the host's": a
+ * rule that matches the project wins over the host's org, and a rule
+ * `{owner, host}` files it there with no host org at all (review w43-4).
+ */
+export function sessionOrgOn(
+  p: { owner: string; repo: string; base_path: string },
+  hostAlias: string,
+  hostOrg: number | null,
+  list: readonly Pick<OrgDetail, 'rules'>[],
+): number | null {
+  return bestRuleOrg(p, list, hostAlias) ?? hostOrg;
+}
+
+/** `rank` / `rule_matches` of `store/orgs.rs`. With no `host`, the rules
+ *  that name a host are left out (they name a host, not the project). */
+function bestRuleOrg(
+  p: { owner: string; repo: string; base_path: string },
+  list: readonly Pick<OrgDetail, 'rules'>[],
+  host: string | null,
+): number | null {
   const eq = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
   let best: { rank: number; id: number; org: number } | null = null;
   for (const r of list.flatMap((o) => o.rules ?? [])) {
-    if (r.host_alias) continue;
+    if (r.host_alias && r.host_alias !== host) continue;
     if (r.owner && (p.owner === 'local' || !eq(p.owner, r.owner))) continue;
     if (r.repo && !eq(p.repo, r.repo)) continue;
     if (r.path_prefix && p.base_path !== r.path_prefix && !p.base_path.startsWith(`${r.path_prefix}/`)) continue;
-    const rank = r.path_prefix ? 3000 + [...r.path_prefix].length : r.repo ? 2000 : r.owner ? 1000 : 0;
+    const rank =
+      (r.path_prefix ? 3000 + [...r.path_prefix].length : r.repo ? 2000 : r.owner ? 1000 : 0) + (r.host_alias ? 1 : 0);
     // A tie goes to the older rule, as in Rust.
     if (!best || rank > best.rank || (rank === best.rank && r.id < best.id)) best = { rank, id: r.id, org: r.org_id };
   }

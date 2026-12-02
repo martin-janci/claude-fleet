@@ -34,8 +34,12 @@ pub const PR_EVIDENCE_STALE_SECS: i64 = 3 * PR_PROBE_TTL.as_secs() as i64;
 const RESULT_PREFIX: &str = "__FLEET_PR__\t";
 /// Sentinel the script prints (and exits with) when `gh` is not on PATH.
 const NO_GH_MARKER: &str = "__FLEET_NO_GH__";
-/// Sentinel for `gh` present but not authenticated (`gh auth status` failed):
-/// every `gh pr view` would fail, so the host is skipped for one TTL window.
+/// Sentinel for `gh` present but not authenticated: every `gh pr view` would
+/// fail, so the host is skipped for one TTL window. The script no longer
+/// prints it (a host-wide `gh auth status` failed for one bad token among
+/// several, and for a host whose sessions carry their own `GH_TOKEN`, w17-1);
+/// [`parse_pr_probe_output`] answers `NoAuth` when every target's `gh` said
+/// it is not logged in. Still parsed, for a script of an older build.
 const NO_AUTH_MARKER: &str = "__FLEET_NO_AUTH__";
 /// Exit code the script reports when the session's cwd no longer exists.
 const RC_NO_CWD: &str = "97";
@@ -58,7 +62,13 @@ const PR_FIELDS: &str =
      headRefOid,reviewDecision,mergeStateStatus,isDraft,mergedAt,additions,deletions";
 /// The fields an older `gh` without `closingIssuesReferences` (or `--jq`)
 /// still answers: the probe falls back to them.
-const PR_FIELDS_BASIC: &str = "url,statusCheckRollup";
+/// An older `gh` answers everything else too; only
+/// `closingIssuesReferences` (and the diffstat) are new. Asking for the
+/// url and checks alone threw the evidence away: no `state`, no head, so a
+/// host with a distribution `gh` never saw a PR merge and the shepherd had
+/// no reading (w17-6).
+const PR_FIELDS_BASIC: &str = "url,statusCheckRollup,headRefName,title,state,\
+     headRefOid,reviewDecision,mergeStateStatus,isDraft,mergedAt";
 
 /// One session's probe result. `pr_url == None` means "no open PR for this
 /// branch" (gh exited non-zero) — the caller clears a stale link.
@@ -179,8 +189,7 @@ pub const FAILING_CHECKS_MAX: usize = 5;
 pub fn build_pr_probe_script(targets: &[(String, String)]) -> String {
     let mut script = String::new();
     script.push_str(&format!(
-        "command -v gh >/dev/null 2>&1 || {{ echo {NO_GH_MARKER}; exit 0; }}\n\
-         gh auth status >/dev/null 2>&1 || {{ echo {NO_AUTH_MARKER}; exit 0; }}\n"
+        "command -v gh >/dev/null 2>&1 || {{ echo {NO_GH_MARKER}; exit 0; }}\n"
     ));
     for (name, cwd) in targets {
         // printf (builtin and /usr/bin) expands `\t` in the FORMAT string on
@@ -242,6 +251,7 @@ pub fn parse_pr_probe_output(stdout: &str) -> ProbeOutput {
     let mut out = HashMap::new();
     let mut trailers: HashMap<String, String> = HashMap::new();
     let mut git: HashMap<String, GitState> = HashMap::new();
+    let (mut records, mut not_logged_in) = (0usize, 0usize);
     for line in stdout.lines() {
         match line.trim() {
             NO_GH_MARKER => return ProbeOutput::NoGh,
@@ -274,6 +284,10 @@ pub fn parse_pr_probe_output(stdout: &str) -> ProbeOutput {
             continue;
         };
         let payload = payload.unwrap_or("");
+        records += 1;
+        if rc.trim() != "0" && is_not_logged_in(payload) {
+            not_logged_in += 1;
+        }
         if let Some(info) = classify_probe_record(rc, payload) {
             out.insert(name.to_string(), info);
         }
@@ -295,7 +309,18 @@ pub fn parse_pr_probe_output(stdout: &str) -> ProbeOutput {
             ev.dirty = st.dirty;
         }
     }
+    // Every target's `gh` said it has no login: the host's `gh` is not set
+    // up (and no session's checkout supplied one), so back off as before.
+    if records > 0 && not_logged_in == records {
+        return ProbeOutput::NoAuth;
+    }
     ProbeOutput::Results(out)
+}
+
+/// `gh`'s answer when it has no credentials for the host it would call.
+fn is_not_logged_in(payload: &str) -> bool {
+    let lower = payload.to_ascii_lowercase();
+    lower.contains("gh auth login") || lower.contains("not logged into any")
 }
 
 /// One `__FLEET_GIT__` record, each field `None` when git did not answer.
@@ -364,7 +389,7 @@ pub fn pr_info_from_json(json: &str) -> PrInfo {
     // Only a `gh` that answered the detection fields gives signals; the
     // basic fallback's answer leaves the stored ones alone.
     let signals = v
-        .get("headRefName")
+        .get("closingIssuesReferences")
         .is_some()
         .then(|| crate::service::work::detect::PrSignals::from_gh_json(&v));
     let evidence = v
@@ -608,8 +633,13 @@ mod tests {
         )]);
         assert!(script.starts_with("command -v gh >/dev/null"));
         assert!(script.contains("__FLEET_NO_GH__"));
-        assert!(script.contains("gh auth status"));
-        assert!(script.contains("__FLEET_NO_AUTH__"));
+        assert!(
+            !script.contains("gh auth status"),
+            "no host-wide auth gate: one bad token must not blank the host (w17-1)"
+        );
+        // NoAuth is read from every target's own answer now, not printed by
+        // the script (w17-1).
+        assert!(!script.contains("__FLEET_NO_AUTH__"));
         assert!(script.contains("'dev-x'"));
         // The single quote in the path is escaped by `quote`.
         assert!(script.contains("it'\\''s"));
@@ -660,6 +690,27 @@ mod tests {
         assert_eq!(
             parse_pr_probe_output("__FLEET_NO_AUTH__\n"),
             ProbeOutput::NoAuth
+        );
+    }
+
+    #[test]
+    fn no_auth_only_when_every_target_says_it_is_not_logged_in() {
+        let login = "To get started with GitHub CLI, please run:  gh auth login";
+        let all = format!("__FLEET_PR__\ta\t4\t{login}\n__FLEET_PR__\tb\t4\t{login}\n");
+        assert_eq!(parse_pr_probe_output(&all), ProbeOutput::NoAuth);
+        // One target whose checkout answers (its own token, a good login)
+        // keeps the host probed: the other is simply not observed (w17-1).
+        let mixed = format!(
+            "__FLEET_PR__\ta\t4\t{login}\n__FLEET_PR__\tb\t0\t{{\"url\":\"https://github.com/o/r/pull/2\"}}\n"
+        );
+        let ProbeOutput::Results(map) = parse_pr_probe_output(&mixed) else {
+            panic!("results");
+        };
+        assert!(!map.contains_key("a"));
+        assert!(map["b"].pr_url.is_some());
+        assert_eq!(
+            parse_pr_probe_output(""),
+            ProbeOutput::Results(HashMap::new())
         );
     }
 
@@ -853,10 +904,25 @@ mod tests {
         ] {
             assert!(PR_FIELDS.contains(f), "{f} is asked for");
             assert!(
-                !PR_FIELDS_BASIC.contains(f),
-                "the old-gh fallback stays basic"
+                PR_FIELDS_BASIC.contains(f),
+                "the old-gh fallback keeps the evidence fields (w17-6)"
             );
         }
+        for f in ["closingIssuesReferences", "body", "additions", "deletions"] {
+            assert!(!PR_FIELDS_BASIC.contains(f), "{f} is what an old gh lacks");
+        }
+        assert!(!PR_FIELDS_BASIC.contains(char::is_whitespace));
+        // A basic answer still yields the state and the head, and leaves
+        // the stored detection signals alone.
+        let basic = pr_info_from_json(
+            r#"{"url":"https://github.com/o/r/pull/1","statusCheckRollup":[],
+                "headRefName":"b","state":"MERGED","headRefOid":"abc"}"#,
+        );
+        assert!(basic.signals.is_none());
+        assert_eq!(
+            basic.evidence.as_ref().and_then(|e| e.state.as_deref()),
+            Some("MERGED")
+        );
         assert!(script.contains("git rev-parse HEAD"));
         assert!(script.contains("git rev-list --count '@{u}..HEAD'"));
         assert!(script.contains("git diff --quiet HEAD --"));

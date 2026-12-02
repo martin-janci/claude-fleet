@@ -450,11 +450,15 @@ the same disk does not survive the disk.
 **Before a migration.** When a new image is about to migrate the database
 (its schema is older than the build's), the hub first copies it to
 `<data>/backups/pre-migrate-<schema>-<stamp>.db`, `<schema>` being the
-version it migrates from, and keeps the newest three `pre-migrate-*` files.
+version it migrates from. Once the migration went through it keeps the
+newest three `pre-migrate-*` files; a start that fails part-way removes none,
+and a restart of it does not copy an unchanged database again.
 So `docker compose pull && up -d` always leaves a way back to the database
 the previous version wrote. A start with no migration to run copies nothing.
-If the copy fails, the hub does not migrate and exits with the reason; if
-only free space is short, it migrates without a copy and says so on stderr.
+If the copy fails, the hub does not migrate and exits with the reason: fix it,
+go back to the previous image, or set `FLEET_HUB_NO_PRE_MIGRATE_COPY=1` to
+migrate without a copy. If only free space is short (the database's size plus
+256 MiB), it migrates without a copy and says so on stderr.
 
 Or by hand, or from a scheduler:
 
@@ -708,6 +712,10 @@ that leaves them untracked or ignored is provisioned as usual.
 **tmux 3.0 or newer** (`load-buffer -` reads from stdin only from 3.0). A host
 missing either one fails every send with `E_TMUX` carrying the shell's own
 complaint — `base64: illegal option` or `load-buffer: invalid option`.
+Starting a session (and a shell terminal, and a move onto the host) needs
+**tmux 3.2 or newer** (`new-session -e`): on 3.0 / 3.1 (Ubuntu 20.04,
+Debian 11) reconcile and sends work, and every start fails with `E_TMUX`
+naming the version it needs.
 
 ## A host that cannot be reached
 
@@ -929,7 +937,8 @@ the Mac open the hub's URL.
   whenever it exits. `AbandonProcessGroup` keeps a reload or an upgrade from
   taking the tmux servers it started (systemd's `KillMode=process`), its
   `PATH` adds `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`, and
-  it logs to `~/Library/Logs/fleet-agent.log`. There is no system scope and
+  it logs to `~/Library/Logs/fleet-agent.log` (the agent cuts that file when
+  it passes 10 MiB and keeps its last 1 MiB in `fleet-agent.log.1`). There is no system scope and
   no update timer: the agent updates itself in-process. `fleet-agent status`
   reads launchd's state of the job and the agent's own last status line
   (`~/.local/state/fleet-agent/status`).
@@ -3755,7 +3764,10 @@ local_disabled` on every start (nothing probes `local` on such a hub, so
 they would otherwise stay live and refuse every action); they are ghosted
 on the start that finds them and reaped on the next
 (`retire_local_sessions`), and each reconcile pass reaps that `local` the
-same way. A host you hide yourself is different: Hide is reversible, so its
+same way. A hub started again with `--local-host true` lists the row it
+hid itself (one log line says so); a row hidden before the hub kept that
+record, or by a person, stays hidden until you Unhide `local` in Hosts. A
+host you hide yourself is different: Hide is reversible, so its
 sessions are only frozen at their last-known state, and Unhide finds them
 again. `refresh_projects` has no
 local projects directory to scan there and returns the stored list, after

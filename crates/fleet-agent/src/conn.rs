@@ -455,6 +455,30 @@ impl Agent {
         let _ = running.wait_for(|n| *n == 0).await;
     }
 
+    /// [`Agent::stop`] for a caller that cannot await (the self-update's
+    /// `exec`, review w32-3): at most `wait`. `false` when something was
+    /// still running at the end of it. Call from a thread that may block.
+    pub fn stop_blocking(&self, wait: Duration) -> bool {
+        self.stopping.send_replace(true);
+        let until = std::time::Instant::now() + wait;
+        loop {
+            if *self.running.borrow() == 0 {
+                return true;
+            }
+            if std::time::Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Take requests again after a stop whose restart did not happen (a
+    /// failed `exec`): without it the agent would refuse every command for
+    /// the rest of its life.
+    pub fn resume(&self) {
+        self.stopping.send_replace(false);
+    }
+
     /// `false` for an id this agent has already been sent.
     fn first_sight(&self, id: &str) -> bool {
         self.seen
@@ -559,12 +583,34 @@ pub struct Served {
     pub heard_any: bool,
 }
 
+/// This process's `hello.instance`: the same on every dial of one process,
+/// different for any other. The hub tells a redial of this agent from a
+/// second agent on the same token by it (review w32-5). Start time and pid:
+/// a cloned VM or a second service on the machine differs in one of them.
+fn instance_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("{:x}-{nanos:x}", std::process::id())
+    })
+}
+
 /// What the writer task sends.
 enum Out {
     Frame(String),
-    /// A frame of a chunked answer: always the bulk lane, the final `result`
-    /// included, so no piece overtakes another.
-    Bulk(String),
+    /// A frame of request `id`'s chunked answer: always the bulk lane, the
+    /// final `result` (`last`) included, so no piece overtakes another.
+    Bulk {
+        id: String,
+        text: String,
+        last: bool,
+    },
+    /// The hub gave up on request `id`: what is still queued of its chunked
+    /// answer is not sent ([`Lanes::drop_answer`]).
+    Drop(String),
     /// Close the socket with this code and reason, and stop.
     Close(CloseCode, String),
 }
@@ -574,7 +620,9 @@ enum Out {
 type InFlight = Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>;
 
 /// Say hello and serve one connection until it ends. Children still running
-/// when it ends are killed: their answers have nowhere to go.
+/// when it ends are killed: their answers have nowhere to go. (A stop of the
+/// whole agent drops this future instead; the children it kills then answer
+/// nothing, see the exec task.)
 ///
 /// Reading and writing are separate tasks, like the hub's: a single loop that
 /// did both in turn could deadlock against a hub built the same way the moment
@@ -583,6 +631,24 @@ pub async fn serve<S>(ws: WebSocketStream<S>, agent: &Arc<Agent>, beats: Beats) 
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    serve_with(ws, agent, beats, || {}).await
+}
+
+/// [`serve`], calling `on_welcome` once, when the hub's compatible `welcome`
+/// arrives: only then has the hub registered this agent (review w32-6). The
+/// upgrade alone says nothing: a hub that never welcomes, or one stalled
+/// before it registers the hello, also upgrades.
+pub async fn serve_with<S, W>(
+    ws: WebSocketStream<S>,
+    agent: &Arc<Agent>,
+    beats: Beats,
+    on_welcome: W,
+) -> Served
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    W: FnOnce(),
+{
+    let mut on_welcome = Some(on_welcome);
     let (mut sink, mut stream) = ws.split();
     let hello = AgentFrame::Hello {
         agent_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -590,6 +656,7 @@ where
         os: std::env::consts::OS.to_string(),
         proto: fleet_proto::PROTO_VERSION,
         hook_port: agent.hook_port.get().copied(),
+        instance: Some(instance_id().to_string()),
     };
     let hello = encode_agent_frame(&hello).expect("a hello is three short strings and a number");
     if let Err(e) = sink.send(Message::Text(hello.into())).await {
@@ -666,6 +733,9 @@ where
                                 break SessionEnd::VersionRefused(reason);
                             }
                             welcomed = true;
+                            if let Some(say) = on_welcome.take() {
+                                say();
+                            }
                             link.hub_proto = proto.min(fleet_proto::PROTO_VERSION);
                             let hub_version = sanitized_hub_version(&hub_version);
                             tracing::info!(
@@ -900,15 +970,30 @@ pub(crate) const SMALL_FRAME_BYTES: usize = 64 * 1024;
 #[derive(Default)]
 pub(crate) struct Lanes {
     small: VecDeque<String>,
-    bulk: VecDeque<String>,
+    bulk: VecDeque<BulkFrame>,
+    /// Chunks already handed to the socket, by the id of a chunked answer
+    /// whose final frame is still queued.
+    sent_chunks: HashMap<String, u32>,
     close: Option<(CloseCode, String)>,
+}
+
+/// One frame of the bulk lane; `answer` is `(id, last)` for a frame of a
+/// chunked answer.
+struct BulkFrame {
+    text: String,
+    answer: Option<(String, bool)>,
 }
 
 impl Lanes {
     fn push(&mut self, out: Out) {
         match out {
             Out::Frame(text) if text.len() <= SMALL_FRAME_BYTES => self.small.push_back(text),
-            Out::Frame(text) | Out::Bulk(text) => self.bulk.push_back(text),
+            Out::Frame(text) => self.bulk.push_back(BulkFrame { text, answer: None }),
+            Out::Bulk { id, text, last } => self.bulk.push_back(BulkFrame {
+                text,
+                answer: Some((id, last)),
+            }),
+            Out::Drop(id) => self.drop_answer(&id),
             // Kept for last: the frames queued before it still go out.
             Out::Close(code, reason) => self.close = Some((code, reason)),
         }
@@ -916,7 +1001,44 @@ impl Lanes {
 
     /// The next frame to write: small first.
     fn pop(&mut self) -> Option<String> {
-        self.small.pop_front().or_else(|| self.bulk.pop_front())
+        if let Some(text) = self.small.pop_front() {
+            return Some(text);
+        }
+        let frame = self.bulk.pop_front()?;
+        match frame.answer {
+            Some((id, true)) => {
+                self.sent_chunks.remove(&id);
+            }
+            Some((id, false)) => *self.sent_chunks.entry(id).or_default() += 1,
+            None => {}
+        }
+        Some(frame.text)
+    }
+
+    /// The hub cancelled `id` after its exec had finished: the chunks still
+    /// queued are not shipped (review w32-1). They would cross a slow uplink
+    /// for minutes with nobody waiting, and every later large answer from
+    /// this host would wait behind them in this FIFO lane. One small final
+    /// `result` takes their place, counting the chunks that did go out, so
+    /// the hub's assembly of this id closes cleanly whatever it still holds.
+    fn drop_answer(&mut self, id: &str) {
+        let before = self.bulk.len();
+        self.bulk
+            .retain(|f| f.answer.as_ref().is_none_or(|(of, _)| of != id));
+        if self.bulk.len() == before {
+            return;
+        }
+        let chunks = self.sent_chunks.remove(id).unwrap_or(0);
+        let cut = AgentFrame::Result {
+            id: id.to_string(),
+            exit_code: -9,
+            stdout_b64: String::new(),
+            stderr_b64: encode_b64(b"cancelled"),
+            truncated: true,
+            chunks,
+        };
+        self.small
+            .push_back(encode_agent_frame(&cut).expect("an empty result is small"));
     }
 }
 
@@ -1003,14 +1125,16 @@ fn handle(
             // dropped, not kept for a final frame that will not come
             // (review w10-4).
             link.assembly.forget(&id);
-            // Unknown or finished: nothing to do, as the hub expects.
-            if let Some(cancel) = inflight
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&id)
-            {
+            // Under the lock the exec task queues its answer under
+            // (`send_result_unless_cancelled`), so either that task sees its
+            // entry gone and answers empty, or its chunks are already queued
+            // and the `Drop` below finds them.
+            let mut running = inflight.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cancel) = running.remove(&id) {
                 let _ = cancel.send(());
             }
+            // Finished, its answer still queued: not shipped (review w32-1).
+            let _ = out.send(Out::Drop(id));
         }
         // Judged, and acted on, at the loop level in `serve` — the ONLY
         // frame that can end the connection, which this function has no way
@@ -1090,21 +1214,40 @@ fn handle(
                         truncated: false,
                     },
                 };
-                inflight
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&id);
+                // The agent is stopping: this child was killed with it, and
+                // an answer would read as the command's own failure (exit
+                // -9, half its output). Unanswered, the hub sees the
+                // connection go and says "may have run" (review w32-2).
+                if *agent.stopping.borrow() {
+                    inflight
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&id);
+                    return;
+                }
+                let cancelled = exec::ExecOutcome {
+                    exit_code: outcome.exit_code,
+                    stdout: Vec::new(),
+                    stderr: b"cancelled".to_vec(),
+                    truncated: true,
+                };
                 let outcome = if hub_cancelled.load(std::sync::atomic::Ordering::SeqCst) {
-                    exec::ExecOutcome {
-                        stdout: Vec::new(),
-                        stderr: b"cancelled".to_vec(),
-                        truncated: true,
-                        ..outcome
-                    }
+                    cancelled.clone()
                 } else {
                     outcome
                 };
-                send_result(&out, id, outcome, cap_bytes, hub_proto);
+                // Encoded before the lock: a large answer is megabytes of
+                // base64, and the read loop takes this lock on every cancel.
+                let answer = result_texts(id.clone(), outcome, cap_bytes, hub_proto);
+                let mut running = inflight.lock().unwrap_or_else(|e| e.into_inner());
+                if running.remove(&id).is_some() {
+                    send_texts(&out, &id, answer);
+                } else {
+                    // A `cancel` took the entry after the child had ended:
+                    // nobody waits for this answer either.
+                    drop(answer);
+                    send_result(&out, id, cancelled, cap_bytes, hub_proto);
+                }
             });
         }
         HubFrame::Upload {
@@ -1134,8 +1277,13 @@ fn handle(
                     return;
                 }
             };
+            // Counted like an exec, so a stop waits for a write in flight
+            // instead of cutting it mid-file (review w32-3).
+            agent.running.send_modify(|n| *n += 1);
+            let running = Running(Arc::clone(agent));
             let (agent, out) = (Arc::clone(agent), out.clone());
             tokio::spawn(async move {
+                let _running = running;
                 let _permit = Arc::clone(&agent.slots).acquire_owned().await;
                 let home = agent.home.clone().unwrap_or_default();
                 let written = tokio::task::spawn_blocking(move || {
@@ -1194,11 +1342,21 @@ fn send_result(
     cap_bytes: Option<u64>,
     hub_proto: u32,
 ) {
-    let texts = result_texts(id, outcome, cap_bytes, hub_proto);
+    let texts = result_texts(id.clone(), outcome, cap_bytes, hub_proto);
+    send_texts(out, &id, texts);
+}
+
+/// Queue the frames [`result_texts`] made for `id`.
+fn send_texts(out: &mpsc::UnboundedSender<Out>, id: &str, texts: Vec<String>) {
     let chunked = texts.len() > 1;
-    for text in texts {
+    let n = texts.len();
+    for (i, text) in texts.into_iter().enumerate() {
         let _ = out.send(if chunked {
-            Out::Bulk(text)
+            Out::Bulk {
+                id: id.to_string(),
+                text,
+                last: i + 1 == n,
+            }
         } else {
             Out::Frame(text)
         });
@@ -1301,9 +1459,22 @@ pub struct Notifier {
 pub struct LinkStatus {
     line: std::sync::Mutex<String>,
     pub refused: tokio::sync::Notify,
+    /// The agent this process serves with, once `run` has built it: what a
+    /// restart in place stops first (review w32-3).
+    agent: std::sync::OnceLock<Arc<Agent>>,
 }
 
 impl LinkStatus {
+    /// The serving agent, if `run` has built it.
+    pub fn agent(&self) -> Option<Arc<Agent>> {
+        self.agent.get().cloned()
+    }
+
+    /// Set once by `run`; a second call is ignored.
+    pub fn set_agent(&self, agent: &Arc<Agent>) {
+        let _ = self.agent.set(Arc::clone(agent));
+    }
+
     /// Connected, as `fleet-agent status` reads it: the line starts [`CONNECTED`].
     pub fn connected(&self) -> bool {
         self.line().starts_with(CONNECTED)
@@ -1451,8 +1622,13 @@ where
         let (why, version_refused) = match dialer.dial().await {
             Ok(ws) => {
                 tracing::info!(hub = %url, "[agent] connected");
-                notifier.status(&format!("{CONNECTED} {url} since {}", now_utc()));
-                let served = serve(ws, agent, beats()).await;
+                // "connected" is said at the hub's `welcome`, not here: the
+                // line is what `fleet-agent status`, the service state and
+                // the self-update's readiness read (review w32-6).
+                let served = serve_with(ws, agent, beats(), || {
+                    notifier.status(&format!("{CONNECTED} {url} since {}", now_utc()));
+                })
+                .await;
                 let version_refused = matches!(served.end, SessionEnd::VersionRefused(_));
                 if matches!(served.end, SessionEnd::Superseded(_)) {
                     // Another agent holds this host's connection. Dialling
@@ -1580,6 +1756,7 @@ pub async fn run(
     if let Some(home) = home {
         agent.set_identity_home(home, dialer.endpoint().url().to_string());
     }
+    notifier.link().set_agent(&agent);
     // Bound before the first dial, so the first `hello` already says where
     // the hooks can post. A port that is taken (a second agent on this
     // machine, another service) is logged and left: the hub then keeps this
@@ -1666,6 +1843,50 @@ mod tests {
         assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 3);
     }
 
+    /// Review w32-1: a `cancel` that finds its exec finished drops what is
+    /// still queued of the answer. One small `result` closes it, counting
+    /// the chunks already written; other answers keep their place.
+    #[test]
+    fn a_cancelled_answers_queued_chunks_are_not_shipped() {
+        let big = |c: char| c.to_string().repeat(SMALL_FRAME_BYTES + 1);
+        let bulk = |id: &str, text: String, last| Out::Bulk {
+            id: id.into(),
+            text,
+            last,
+        };
+        let mut lanes = Lanes::default();
+        for c in ['a', 'b', 'c'] {
+            lanes.push(bulk("gone", big(c), false));
+        }
+        lanes.push(bulk("gone", "final-gone".into(), true));
+        lanes.push(bulk("kept", big('k'), false));
+        lanes.push(bulk("kept", "final-kept".into(), true));
+        assert_eq!(lanes.pop(), Some(big('a')), "one chunk is on the wire");
+        lanes.push(Out::Drop("gone".into()));
+        let cut = lanes.pop().expect("the small result that closes it");
+        match decode_agent_frame(&cut).expect("an agent frame") {
+            AgentFrame::Result {
+                id,
+                chunks,
+                truncated,
+                stdout_b64,
+                ..
+            } => {
+                assert_eq!((id.as_str(), chunks, truncated), ("gone", 1, true));
+                assert!(stdout_b64.is_empty());
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(lanes.pop(), Some(big('k')));
+        assert_eq!(lanes.pop().as_deref(), Some("final-kept"));
+        assert_eq!(lanes.pop(), None);
+        // Nothing queued for the id: a cancel of a running or unknown
+        // request adds no frame.
+        lanes.push(Out::Drop("gone".into()));
+        lanes.push(Out::Drop("never".into()));
+        assert_eq!(lanes.pop(), None);
+    }
+
     /// A pong queued behind a big result goes out first; big frames keep
     /// their order; a close waits for what was queued before it.
     #[test]
@@ -1685,8 +1906,13 @@ mod tests {
         // A chunked answer's final `result` is small, and still never
         // overtakes its own chunks.
         let mut lanes = Lanes::default();
-        lanes.push(Out::Bulk(big('c')));
-        lanes.push(Out::Bulk("final".into()));
+        let bulk = |text: String, last| Out::Bulk {
+            id: "r1".into(),
+            text,
+            last,
+        };
+        lanes.push(bulk(big('c'), false));
+        lanes.push(bulk("final".into(), true));
         lanes.push(Out::Frame("pong".into()));
         assert_eq!(lanes.pop().as_deref(), Some("pong"));
         assert_eq!(lanes.pop(), Some(big('c')));
@@ -2181,9 +2407,11 @@ mod tests {
                     os,
                     proto,
                     hook_port,
+                    instance,
                 },
                 _,
             )) => {
+                assert_eq!(instance.as_deref(), Some(instance_id()));
                 assert_eq!(hook_port, None, "no relay bound in this test");
                 assert_eq!(agent_version, env!("CARGO_PKG_VERSION"));
                 assert!(!host_name.is_empty());
@@ -2614,7 +2842,28 @@ mod tests {
         // is spawned, saying why — not spawned and killed at once, which
         // would let a command start to act.
         send(&mut p.hub, &exec("late", &["true"], None)).await;
-        let (code, _, err, ..) = result_for(&mut p.hub, "late").await;
+        // Review w32-2: the child the stop killed answers nothing. A
+        // `result` (exit -9, half its output) would read as the command's
+        // own failure; unanswered, the hub sees the connection go. The
+        // refusal is therefore the first result on the wire.
+        let first = loop {
+            match next_frame(&mut p.hub).await.expect("the socket is open") {
+                (AgentFrame::Result { id, .. }, _) => break id,
+                _ => continue,
+            }
+        };
+        assert_eq!(first, "late", "the killed exec answered");
+
+        // A stop whose restart failed is taken back (w32-3): the agent
+        // serves again, and `stop_blocking` is the same stop for a caller
+        // that cannot await.
+        agent.resume();
+        send(&mut p.hub, &exec("again", &["true"], None)).await;
+        let (code, ..) = result_for(&mut p.hub, "again").await;
+        assert_eq!(code, 0);
+        assert!(agent.stop_blocking(Duration::from_secs(5)));
+        send(&mut p.hub, &exec("later", &["true"], None)).await;
+        let (code, _, err, ..) = result_for(&mut p.hub, "later").await;
         assert_eq!(code, -9);
         assert_eq!(String::from_utf8_lossy(&err), "the agent is stopping");
     }
@@ -2638,6 +2887,45 @@ mod tests {
         assert_eq!(step, BACKOFF_CAP);
         b.reset();
         assert_eq!(b.next(0.0), BACKOFF_BASE / 2);
+    }
+
+    /// Review w32-6: the status line says "connected" at the hub's
+    /// `welcome`, not at the upgrade. A hub that upgrades and never welcomes
+    /// leaves it at "connecting", so `fleet-agent status` and the
+    /// self-update's readiness do not read a registration that never was.
+    #[tokio::test]
+    async fn the_status_says_connected_only_once_the_hub_welcomed() {
+        let fake = FakeHub::new().await;
+        let dialer = fake.dialer();
+        let agent = quiet_agent(None, 1);
+        let notifier = Notifier::at(None);
+        let link = notifier.link();
+        let run = tokio::spawn(async move {
+            run_with(
+                &dialer,
+                &agent,
+                &notifier,
+                || {
+                    let (_tx, rx) = mpsc::unbounded_channel();
+                    std::mem::forget(_tx);
+                    Beats::Manual(rx)
+                },
+                |_| std::future::pending::<()>(),
+            )
+            .await
+        });
+        let (mut ws, _) = fake.accept().await;
+        assert!(matches!(
+            next_frame(&mut ws).await,
+            Some((AgentFrame::Hello { .. }, _))
+        ));
+        assert!(!link.connected(), "upgraded, not welcomed: {}", link.line());
+        assert!(link.line().starts_with("connecting to"), "{}", link.line());
+        send(&mut ws, &compatible_welcome()).await;
+        send(&mut ws, &HubFrame::Ping { id: "x".into() }).await;
+        next_frame(&mut ws).await.expect("pong");
+        assert!(link.connected(), "{}", link.line());
+        run.abort();
     }
 
     /// A lost connection is dialled again, after a recorded (not slept)

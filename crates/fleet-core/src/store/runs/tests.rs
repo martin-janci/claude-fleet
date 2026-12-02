@@ -535,7 +535,11 @@ fn a_scoped_reach_shows_only_what_it_names() {
     let (rows, _) = list(&fx, scoped(vec![fx.w, fx.r], vec![], false));
     assert_eq!(ids(&rows), ["aux:2", "task:2"]);
     let (rows, _) = list(&fx, scoped(vec![fx.w, fx.r], vec![], true));
-    assert_eq!(ids(&rows), ["aux:2", "aux:1", "jev:1", "task:2"]);
+    assert_eq!(ids(&rows), ["aux:2", "jev:1", "task:2"]);
+    // ...but a mission's own planner run (aux:1) stays behind
+    // `sees_mission` even then (w22-10).
+    let (rows, _) = list(&fx, scoped(vec![fx.w, fx.r], vec![fx.mission], true));
+    assert!(ids(&rows).contains(&"aux:1"), "{rows:#?}");
 }
 
 /// The plan of the page query: each branch walks an index on its own time
@@ -978,4 +982,117 @@ fn an_agents_jobs_are_runs_seen_with_whole_fleet_spend() {
         .1,
         3
     );
+}
+
+/// w22-1: a task that ended `done` reads by what its worker reported.
+#[test]
+fn a_done_task_reads_by_its_workers_report() {
+    let fx = fixture();
+    let outcome_of = |report: &str| {
+        fx.s.conn
+            .execute(
+                "UPDATE tasks SET state = 'done', result_json = ?1 WHERE id = 1",
+                [report],
+            )
+            .unwrap();
+        let (rows, _) = list(&fx, RunsFilter::default());
+        let r = rows.into_iter().find(|r| r.id == "task:1").unwrap();
+        (r.outcome, r.error)
+    };
+    assert_eq!(
+        outcome_of(r#"{"outcome":"failed","summary":"tests are red"}"#),
+        ("failed".to_string(), Some("tests are red".to_string()))
+    );
+    assert_eq!(
+        outcome_of(r#"{"outcome":"failed"}"#),
+        (
+            "failed".to_string(),
+            Some("the worker reported failed".to_string())
+        )
+    );
+    assert_eq!(outcome_of(r#"{"outcome":"blocked"}"#).0, "needs_person");
+    assert_eq!(outcome_of(r#"{"outcome":"partial"}"#).0, "needs_person");
+    assert_eq!(
+        outcome_of(r#"{"outcome":"done"}"#),
+        ("ok".to_string(), None)
+    );
+    assert_eq!(outcome_of("not json"), ("ok".to_string(), None));
+}
+
+/// w22-2, w22-3: a Jev answer fleet applies by itself never waits on a
+/// person, and a run about a session's turn is that session's run.
+#[test]
+fn a_turn_outcome_run_belongs_to_its_session() {
+    let fx = fixture();
+    let run = |feature: &str, kind: &str, subject: &str| {
+        fx.s.conn
+            .execute(
+                "INSERT INTO decision_runs (at, feature, subject_kind, subject_id, mode, \
+                   provider, question_version, answer, called) \
+                 VALUES (450, ?1, ?2, ?3, 'assist', 'jev', 'q1', 'defer', 1)",
+                rusqlite::params![feature, kind, subject],
+            )
+            .unwrap();
+        format!("jev:{}", fx.s.conn.last_insert_rowid())
+    };
+    let turn = run("turn_outcome", "session_turn", &format!("{}:4", fx.w));
+    // Another session whose id starts with the same digits is not this one.
+    let other = run("turn_outcome", "session_turn", &format!("{}7:4", fx.w));
+    let timing = run("restore_timing", "session", &fx.w.to_string());
+    let (rows, _) = list(
+        &fx,
+        RunsFilter {
+            session_id: Some(fx.w),
+            kind: Some("jev".into()),
+            ..Default::default()
+        },
+    );
+    let got = ids(&rows);
+    assert!(got.contains(&turn.as_str()), "{got:?}");
+    assert!(got.contains(&timing.as_str()), "{got:?}");
+    assert!(!got.contains(&other.as_str()), "{got:?}");
+    let by = |id: &str| rows.iter().find(|r| r.id == id).unwrap();
+    assert_eq!(
+        by(&timing).outcome,
+        "ok",
+        "nobody follows restore_timing up"
+    );
+}
+
+/// w34-3: every agent kind is a run kind, `fleet` included.
+#[test]
+fn every_agent_kind_is_a_run_kind() {
+    for kind in crate::store::AGENT_KINDS {
+        assert!(RUN_KINDS.contains(&kind), "{kind} is not a run kind");
+        RunsFilter {
+            kind: Some(kind.to_string()),
+            ..Default::default()
+        }
+        .validate()
+        .unwrap();
+    }
+}
+
+/// w34-5: a `claude -p` run about a conversation the session has since
+/// left is still that session's run.
+#[test]
+fn an_aux_run_of_an_earlier_conversation_stays_with_its_session() {
+    let fx = fixture();
+    fx.s.conn
+        .execute_batch(&format!(
+            "INSERT OR IGNORE INTO conversations (session_id, claude_session_id, started_at, start_source) \
+               VALUES ({w}, 'conv-w', 1, 'startup'); \
+             UPDATE sessions SET claude_session_id = 'conv-w2' WHERE id = {w};",
+            w = fx.w
+        ))
+        .unwrap();
+    let (rows, _) = list(
+        &fx,
+        RunsFilter {
+            session_id: Some(fx.w),
+            kind: Some("summary".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(ids(&rows), vec!["aux:2"]);
 }

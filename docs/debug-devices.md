@@ -176,6 +176,11 @@ call can drive the device but not the machine it is attached to:
   `push`, `pull` and `install` read or write paths on the host and are not
   allowed; `install` has its own action. `logcat` streams forever; `logs`
   takes a dump.
+  `wait-for-device` takes no further arguments (adb would run them as a
+  second command). `forward` and `reverse` take `tcp:<port>` pairs,
+  `--list`, `--remove tcp:<port>` and `--remove-all` only, and a session on
+  another host may not `reverse` on a shared device (it opens the device's
+  host's loopback). `emu screenrecord` writes on the host and is refused.
 - `simctl`: `launch`, `terminate`, `openurl`, `uninstall`, `listapps`,
   `appinfo`, `get_app_container`, `privacy`, `ui`, `status_bar`,
   `location`, `erase`. Not `spawn`, which runs any process on the Mac.
@@ -243,6 +248,10 @@ holds puts the caller in the device's line and answers the device with:
 - `queue`: who waits, first in line first (`holder`, `note`, `queued_at`);
 - `waiting`: how many;
 - `queue_place`: the caller's own place (1: next).
+
+Every device also carries `claimed_by_you`: whether the live claim is the
+caller's own. A desktop's mirror reads it to leave a claim it already held
+as it was, and to release at its end only a claim that is still its own.
 
 Asking again keeps the place (and updates its note). On a free device
 `queue` changes nothing: the caller gets the claim at once.

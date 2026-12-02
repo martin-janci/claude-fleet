@@ -187,14 +187,16 @@ const SCOPE_GUARDS: &[Guard] = &[
         file: "crates/fleet-core/src/service/runs.rs",
         func: "reach",
         nth: 0,
-        code: "let spend = scope.org.is_all() && sessions.len() == all.len();",
+        code: "let spend = scope.org.is_all()",
         verdict: Verdict::OrgBoundary,
         why: "whether the runs that belong to no session or mission (Jev, a \
               summary of a conversation no session holds) are listed: never \
               to a reader narrowed to an org. The PERSON half is the \
-              conjunct beside it — every session there is passed \
-              `sees_session_row` — so a person's own device that sees every \
-              session is served them, and one that does not is not",
+              conjunct beside it — the sole person of a one-person hub, or \
+              a non-empty fleet whose every session passed \
+              `sees_session_row` (w22-10: an empty fleet, or one holding \
+              only the caller's own rows, no longer opens them to any \
+              device)",
     },
     // ---- service/messages.rs -------------------------------------------
     Guard {

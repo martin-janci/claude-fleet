@@ -63,6 +63,9 @@ describe('AgentInstallAction (review w14-4)', () => {
     await flush();
     expect(ondone).toHaveBeenCalledTimes(1);
     expect(screen.queryByTestId('agent-install-live')).toBeNull();
+    // Review w25-7: it says so, and does not offer the install again.
+    expect(screen.getByTestId('agent-install-done').textContent).toContain('runs on mercury');
+    expect(screen.queryByTestId('agent-install')).toBeNull();
   });
 
   it('on mount, a job that failed lately shows its line beside Install', async () => {

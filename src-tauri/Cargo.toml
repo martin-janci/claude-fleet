@@ -42,6 +42,9 @@ fleet-proto = { path = "../crates/fleet-proto" }
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
+# The start-up failure box (bootstrap/fatal.rs); the version the dialog
+# plugin already pulls in.
+rfd = { version = "0.16", default-features = false }
 tauri-plugin-clipboard-manager = "2"
 # OS notifications (review w11-11): WKWebView on macOS has no web
 # `Notification`, so the Desktop column of the notify matrix posts through

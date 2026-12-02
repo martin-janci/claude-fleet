@@ -2423,6 +2423,11 @@ describe('the Missions board helpers (gap G3.6)', () => {
     expect(durationWords(600)).toBe('10 min');
     expect(durationWords(3600)).toBe('1 h');
     expect(durationWords(5400)).toBe('1 h 30 min');
+    // Review w30-8: a limit is never worded longer than it is.
+    expect(durationWords(30)).toBe('30 s');
+    expect(durationWords(90)).toBe('1 min 30 s');
+    expect(durationWords(5370)).toBe('1 h 29 min');
+    expect(durationWords(Number.NaN)).toBe('—');
   });
 
   it('words the brakes with and without a budget', () => {

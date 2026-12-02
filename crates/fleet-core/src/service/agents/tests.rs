@@ -442,3 +442,91 @@ async fn status_counts_pending_actions_past_the_list_cap() {
     assert_eq!(status.pending.len(), admin::STATUS_PENDING_MAX);
     assert_eq!(status.pending_total, over as u64);
 }
+
+struct ParkingRunner {
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl AgentRunner for ParkingRunner {
+    async fn run(&self, job: &AgentJobRow, _rule: Option<&AgentRuleRow>) -> RunOutcome {
+        if job.subject.ends_with("#2") {
+            self.release.notified().await;
+        }
+        done()
+    }
+}
+
+/// Review w49-4: a job is recorded when IT ends, not when the slowest job of
+/// its pass has, so a hub stop in between cannot run it a second time.
+#[tokio::test]
+async fn a_finished_job_is_recorded_while_its_sibling_still_runs() {
+    let (st, _) = store_with_rule(None);
+    let (poll_reg, _) = registry(vec![("gh:o/r#1", "a"), ("gh:o/r#2", "b")], done());
+    poll_with(&st, &poll_reg, NOW).await;
+    let release = Arc::new(tokio::sync::Notify::new());
+    let reg = Registry {
+        agents: vec![AgentImpl {
+            name: "review",
+            poller: None,
+            runner: Some(Box::new(ParkingRunner {
+                release: Arc::clone(&release),
+            })),
+            executor: None,
+        }],
+    };
+    let state_of = |subject: &str| {
+        let s = st.lock().unwrap();
+        s.list_agent_jobs(None, 10)
+            .unwrap()
+            .into_iter()
+            .find(|j| j.subject == subject)
+            .map(|j| j.state)
+            .unwrap()
+    };
+    let watch = async {
+        for _ in 0..1000 {
+            if state_of("gh:o/r#1") == "done" {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(state_of("gh:o/r#1"), "done", "recorded as it ended");
+        assert_eq!(state_of("gh:o/r#2"), "running", "its sibling is still out");
+        release.notify_one();
+    };
+    let (ran, ()) = tokio::join!(run_with(&st, &reg, NOW), watch);
+    assert_eq!(ran, 2);
+    assert_eq!(state_of("gh:o/r#2"), "done");
+}
+
+/// Review w49-4: a job that already queued an action is not run again.
+#[tokio::test]
+async fn a_job_that_already_queued_an_action_is_done_not_rerun() {
+    let (st, _) = store_with_rule(None);
+    let (reg, _) = registry(vec![("gh:o/r#1", "a")], done());
+    poll_with(&st, &reg, NOW).await;
+    let job = st
+        .lock()
+        .unwrap()
+        .list_agent_jobs(None, 10)
+        .unwrap()
+        .remove(0);
+    assert!(already_acted(&st, &job).is_none());
+    let id = st
+        .lock()
+        .unwrap()
+        .insert_agent_action(job.id, "ok", "{}", NOW)
+        .unwrap();
+    match already_acted(&st, &job) {
+        Some(RunOutcome::Done {
+            result,
+            cost_micros,
+        }) => {
+            assert_eq!(cost_micros, 0);
+            let v: serde_json::Value = serde_json::from_str(&result.unwrap()).unwrap();
+            assert_eq!(v["action_id"], id);
+        }
+        other => panic!("{other:?}"),
+    }
+}

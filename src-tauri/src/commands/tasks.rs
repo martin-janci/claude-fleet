@@ -82,7 +82,7 @@ pub(crate) mod routed {
             Some(hub) => hub.cancel_task(task_id).await,
             None => {
                 let s = lock(store)?;
-                tasks::cancel_task(&s, task_id, "cancelled from the desktop")
+                tasks::cancel_task_by_person(&s, task_id, "cancelled from the desktop", "desktop")
             }
         }
     }

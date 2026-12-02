@@ -214,6 +214,11 @@ pub fn describe(o: &CheckOutcome) -> DesktopUpdate {
     }
 }
 
+/// Managed state: the app's exit cleanup, for the one exit that passes no
+/// `RunEvent::Exit` (the Windows installer hand-off, see `install_inner`).
+/// Idempotent, as `ExitCleanup::run` is.
+pub struct BeforeInstallerExit(pub Arc<dyn Fn() + Send + Sync>);
+
 /// Managed state: the last verified target, the only thing `update_install`
 /// ever installs (the frontend names no URL and no signature).
 #[derive(Default)]
@@ -410,10 +415,35 @@ impl SelfUpdate {
 
         let endpoint = serve_once(release_json(&to, &url, &signature)).await?;
         let fail = |e: String| IpcError::new(codes::E_HUB_UNREACHABLE, e);
+        // Windows only (the plugin calls it nowhere else): `install` starts
+        // the installer and ends the process itself, so the app's own exit
+        // cleanup (ssh masters, `ssh -R` tunnels, scrcpy mirrors, PTYs) never
+        // ran there and its children outlived it (review w24-4). Setting the
+        // hook replaces the plugin's default, so that is called here too.
+        let before_exit = {
+            use tauri::Manager;
+            let ours = app
+                .try_state::<BeforeInstallerExit>()
+                .map(|s| Arc::clone(&s.0));
+            let handle = app.clone();
+            let (from, to) = (from.clone(), to.clone());
+            move || {
+                tracing::info!(%from, %to, "update installing; the installer restarts the app");
+                if let Some(f) = &ours {
+                    f();
+                }
+                handle.cleanup_before_exit();
+            }
+        };
         let updater = app
             .updater_builder()
             .endpoints(vec![endpoint])
-            .and_then(|b| b.pubkey(pubkey).version_comparator(|_, _| true).build())
+            .and_then(|b| {
+                b.pubkey(pubkey)
+                    .version_comparator(|_, _| true)
+                    .on_before_exit(before_exit)
+                    .build()
+            })
             .map_err(|e| fail(format!("the updater: {e}")))?;
         let update = updater
             .check()

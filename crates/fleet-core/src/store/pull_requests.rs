@@ -281,11 +281,32 @@ impl Store {
         session_ids: &[i64],
     ) -> Result<()> {
         let mut stmt =
-            tx.prepare_cached("UPDATE pull_requests SET session_id = NULL WHERE session_id = ?1")?;
+            // The opener's person stays with the row (migration 231), so
+            // the PR is still theirs once the session is gone (w17-3).
+            tx.prepare_cached(
+                "UPDATE pull_requests \
+                    SET opener_person_id = (SELECT owner_person_id FROM sessions WHERE id = ?1), \
+                        session_id = NULL \
+                  WHERE session_id = ?1",
+            )?;
         for id in session_ids {
             stmt.execute([id])?;
         }
         Ok(())
+    }
+
+    /// The person whose session opened the PR, recorded when that session's
+    /// row was deleted (migration 231). `None`: not known.
+    pub fn pr_opener_person(&self, pr_id: i64) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT opener_person_id FROM pull_requests WHERE id = ?1",
+                [pr_id],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .optional()?
+            .flatten())
     }
 
     /// Write [`pr_events`] of one change on the timeline of the session that

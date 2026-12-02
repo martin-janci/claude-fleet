@@ -398,7 +398,23 @@ pub(crate) fn strip_ansi(s: &str) -> String {
 /// without the context-window size, so we return `None` rather than guess.
 fn parse_context_pct(text: &str) -> Option<f64> {
     let lower = text.to_lowercase();
-    for line in lower.lines() {
+    let lines: Vec<&str> = lower.lines().collect();
+    // Only the footer counts, read bottom-up (review w14-6): a `/usage`
+    // block ("Current week … 97% used") or a feed line that says "92% used"
+    // above the status line is not the context reading. The footer is what
+    // is drawn below the input box; a capture with no box (an older layout,
+    // a bare status line) is read by its last two non-empty lines.
+    let footer: Vec<&str> = match input_box_row(&lines) {
+        Some(b) => lines[b + 1..].iter().rev().copied().collect(),
+        None => lines
+            .iter()
+            .rev()
+            .filter(|l| !l.trim().is_empty())
+            .take(2)
+            .copied()
+            .collect(),
+    };
+    for line in footer {
         // Shape A (live-confirmed): "... N% used ..."
         if let Some(pct) = find_pct_before_keyword(line, "used") {
             return Some(pct.clamp(0.0, 100.0));
@@ -411,6 +427,95 @@ fn parse_context_pct(text: &str) -> Option<f64> {
         }
     }
     None
+}
+
+/// The row of the REPL's input box in a capture split into lines: the last
+/// `❯` row (not a dialog choice, not a focused Submit row) drawn right under
+/// a rule. A past prompt echoed in the scrollback has no rule above it.
+fn input_box_row(lines: &[&str]) -> Option<usize> {
+    let is_rule = |l: &str| {
+        let l = l.trim();
+        !l.is_empty() && l.chars().all(|c| c == '─')
+    };
+    (1..lines.len()).rev().find(|&i| {
+        is_input_row(lines[i])
+            && lines[..i]
+                .iter()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .is_some_and(|l| is_rule(l))
+    })
+}
+
+/// One line that is the REPL's input prompt: `❯ …`, not a numbered dialog
+/// choice and not a multi-select question's focused Submit / Next row.
+fn is_input_row(line: &str) -> bool {
+    let l = clean_line(line);
+    l.starts_with('❯') && parse_choice(l).is_none() && !is_focused_submit_row(l)
+}
+
+/// Whether the interrupt hint is drawn where Claude Code draws it (review
+/// w14-4): on the spinner row (`✻ Thinking… (esc to interrupt)`), or in the
+/// chrome — below the input box, or one of the capture's last three
+/// non-empty lines when it is not the input row itself. The same words in a
+/// reply, a diff or a grep hit further up (a session working on fleet's own
+/// source prints them) say nothing about the turn.
+fn interrupt_hint_live(lower: &str) -> bool {
+    const HINT: &str = "esc to interrupt";
+    if !lower.contains(HINT) {
+        return false;
+    }
+    let lines: Vec<&str> = lower.lines().collect();
+    let spinner_shaped = |l: &str| {
+        let l = l.trim();
+        let mut chars = l.chars();
+        let Some(glyph) = chars.next() else {
+            return false;
+        };
+        if glyph.is_alphanumeric()
+            || glyph.is_whitespace()
+            || matches!(
+                glyph,
+                '❯' | '>'
+                    | '⏺'
+                    | '⎿'
+                    | '⏸'
+                    | '⏵'
+                    | '│'
+                    | '─'
+                    | '●'
+                    | '+'
+                    | '-'
+                    | '"'
+                    | '\''
+                    | '`'
+            )
+        {
+            return false;
+        }
+        // Lower-cased here, so the verb's capital is gone; its ellipsis and
+        // the parenthesis the hint sits in are what is left to ask for.
+        let rest = chars.as_str().trim_start();
+        rest.split_whitespace()
+            .next()
+            .is_some_and(|w| w.ends_with('…'))
+            && rest.contains('(')
+    };
+    if lines.iter().any(|l| l.contains(HINT) && spinner_shaped(l)) {
+        return true;
+    }
+    let hinted = |l: &str| l.contains(HINT) && !is_input_row(l);
+    if let Some(b) = input_box_row(&lines) {
+        if lines[b + 1..].iter().any(|l| hinted(l)) {
+            return true;
+        }
+    }
+    lines
+        .iter()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(3)
+        .any(|l| hinted(l))
 }
 
 /// Find a `N%` that appears immediately before `keyword` on the line, e.g.
@@ -572,7 +677,32 @@ pub(crate) fn detect_stuck(text: &str) -> Option<StuckKind> {
             || l.contains("log in to claude")
             || (login_and_subscription && (l.contains("login") || l.contains("subscription")))
     });
-    if auth_cue.is_some_and(no_live_input_below) {
+    // And, as for the trust prompt, not when a tool call or a permission
+    // question follows the words (review w14-5): a permission dialog under
+    // a reply that discusses a "subscription login" is a permission dialog.
+    // The generic login + subscription pair is the menu's only with one of
+    // the menu's own rows at or after it.
+    let own_auth_screen = |at: usize| {
+        let foreign = lines[at + 1..].iter().any(|l| {
+            let t = l.trim_start();
+            t.starts_with('●') || t.starts_with('⏺') || l.contains("do you want to")
+        });
+        let named = lines[at].contains("select login method")
+            || lines[at].contains("choose an account")
+            || lines[at].contains("select an account")
+            || lines[at].contains("log in to claude");
+        let menu_row = || {
+            lines[at..].iter().any(|l| {
+                l.contains("claude account with subscription")
+                    || l.contains("anthropic console account")
+                    || l.contains("api key")
+                    || l.contains("3rd-party platform")
+                    || l.contains("api usage billing")
+            })
+        };
+        !foreign && (named || menu_row())
+    };
+    if auth_cue.is_some_and(|at| no_live_input_below(at) && own_auth_screen(at)) {
         return Some(StuckKind::AuthMenu);
     }
 
@@ -587,24 +717,20 @@ pub(crate) fn detect_stuck(text: &str) -> Option<StuckKind> {
     // line under the box that prints a branch name. The box is the last `❯`
     // row drawn right under a rule; a past prompt echoed in the scrollback
     // has no rule above it.
-    let is_rule = |l: &str| {
-        let l = l.trim();
-        !l.is_empty() && l.chars().all(|c| c == '─')
-    };
-    let input_row = |l: &str| {
-        let l = clean_line(l);
-        l.starts_with('❯') && parse_choice(l).is_none() && !is_focused_submit_row(l)
-    };
-    let input_box = (1..lines.len()).rev().find(|&i| {
-        input_row(lines[i])
-            && lines[..i]
-                .iter()
-                .rev()
-                .find(|l| !l.trim().is_empty())
-                .is_some_and(|l| is_rule(l))
-    });
+    let input_row = is_input_row;
+    let input_box = input_box_row(&lines);
+    // Nor words inside a permission or question dialog (review w02-1): a
+    // dialog takes the input box's place, so nothing live is below a Bash
+    // command that reads `read -p "Press enter to continue"` or an Edit
+    // diff that adds a "reconnecting…" log line. Read as stuck, the row
+    // lost its Allow / Deny and the Press Enter playbook approved the
+    // dialog's focused `1. Yes` with nobody there.
+    let dialog_up = std::cell::OnceCell::new();
     let own_screen = |at: usize| {
-        no_live_input_below(at) && !input_row(lines[at]) && input_box.is_none_or(|b| at < b)
+        no_live_input_below(at)
+            && !input_row(lines[at])
+            && input_box.is_none_or(|b| at < b)
+            && !*dialog_up.get_or_init(|| detect_dialog(text).is_some())
     };
     let reconnect_cue = lines
         .iter()
@@ -1212,7 +1338,7 @@ fn derive_status(
     // while Claude was thinking. The spinner (`✢ Deliberating… (4s ·
     // thinking)`) stays on screen for the whole turn; a finished turn's
     // summary (`✻ Worked for 30s · done`) never matches it.
-    if lower.contains("esc to interrupt") || spinner_line(stripped).is_some() {
+    if interrupt_hint_live(&lower) || spinner_line(stripped).is_some() {
         return Some(ClaudeStatus::Working);
     }
     // IDLE: the REPL is showing its input chrome — the status bar, the
@@ -2419,6 +2545,110 @@ Enter to select · ↑/↓ to navigate · Esc to cancel
         assert_eq!(intel.stuck, None);
         assert_eq!(intel.waiting_for, Some(WaitingFor::Permission));
         assert!(intel.pending_input.is_some());
+    }
+
+    /// Review w02-1: the words of a stuck screen inside a permission dialog's
+    /// own body (the Bash command, the Edit diff) are the dialog's.
+    #[test]
+    fn a_permission_dialog_that_quotes_a_stuck_cue_is_a_permission_dialog() {
+        let bash = include_str!("testdata/pane_intel/permission_bash.txt");
+        for words in ["Press enter to continue", "reconnecting…"] {
+            let pane = bash.replace("   ls\n", &format!("   read -p \"{words}\"\n"));
+            assert!(pane.contains(words), "{words}: fixture premise");
+            let intel = analyze(&pane);
+            assert_eq!(intel.stuck, None, "{words}: Bash command");
+            assert_eq!(intel.waiting_for, Some(WaitingFor::Permission), "{words}");
+            assert!(intel.pending_input.is_some(), "{words}");
+        }
+        let edit = include_str!("testdata/pane_intel/permission_edit_boxed.txt");
+        for words in ["press enter to continue", "reconnecting"] {
+            let pane = edit.replace("if s.status == \"ghost\" {", &format!("log(\"{words}\");"));
+            assert!(pane.contains(words), "{words}: fixture premise");
+            let intel = analyze(&pane);
+            assert_eq!(intel.stuck, None, "{words}: Edit diff");
+            assert_eq!(intel.waiting_for, Some(WaitingFor::Permission), "{words}");
+        }
+        // The screens themselves still read as before.
+        assert_eq!(
+            analyze("Something failed.\nPress Enter to continue…\n").stuck,
+            Some(StuckKind::PressEnter)
+        );
+    }
+
+    /// Review w14-5: a permission dialog under a reply that discusses a
+    /// subscription login is not the login menu.
+    #[test]
+    fn a_permission_dialog_under_login_words_is_not_the_login_menu() {
+        let pane = include_str!("testdata/pane_intel/permission_bash.txt").replace(
+            "● Bash(ls)",
+            "● Chat na prode beží cez claude-bridge na subscription logine.\n\n● Bash(ls)",
+        );
+        assert!(pane.contains("subscription login"));
+        let intel = analyze(&pane);
+        assert_eq!(intel.stuck, None);
+        assert_eq!(intel.waiting_for, Some(WaitingFor::Permission));
+        assert!(intel.pending_input.is_some());
+        // Nor a reply that only names the two words with no dialog at all.
+        assert_eq!(
+            detect_stuck("● the login runs on a subscription\n  and nothing else\n"),
+            None
+        );
+    }
+
+    /// Review w14-4: the interrupt hint counts where Claude Code draws it,
+    /// not in a reply that quotes it.
+    #[test]
+    fn an_idle_pane_whose_reply_quotes_the_interrupt_hint_is_idle() {
+        let tail = "\
+● The footer says \"esc to interrupt\" while a turn runs:
+      1215 +    if lower.contains(\"esc to interrupt\") {
+  src/service/pane_intel.rs:724: [\"esc to interrupt\", \"? for shortcuts\"]
+  and that is the one cue.
+✻ Baked for 13s · done 7:51 AM
+────────────────────────────────────────
+❯
+────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle)
+";
+        assert_eq!(analyze(tail).derived_status, Some(ClaudeStatus::Idle));
+        // Drawn in the footer or on the spinner row, it still tells.
+        let footer = tail.replace(
+            "(shift+tab to cycle)",
+            "(shift+tab to cycle) · esc to interrupt",
+        );
+        assert_eq!(analyze(&footer).derived_status, Some(ClaudeStatus::Working));
+        let spinner = tail.replace(
+            "✻ Baked for 13s · done 7:51 AM",
+            "✻ Thinking… (esc to interrupt)",
+        );
+        assert_eq!(
+            analyze(&spinner).derived_status,
+            Some(ClaudeStatus::Working)
+        );
+    }
+
+    /// Review w14-6: the context reading is the footer's, not the first
+    /// "N% used" on the screen.
+    #[test]
+    fn the_context_percentage_is_the_footers_not_a_usage_blocks() {
+        let tail = "\
+  Current week (all models)
+  ██████████████████████████████████████████████▌ 97% used
+  Resets Dec 5 at 9am
+● host nas is low on disk (92% used)
+────────────────────────────────────────
+❯
+────────────────────────────────────────
+  [██░░░░░░░░░░░░░░░░░░] 12% used  |  Opus 5 (1M context)  |  /tmp/scratch
+  ⏵⏵ bypass permissions on (shift+tab to cycle)
+";
+        assert_eq!(analyze(tail).context_pct, Some(12.0));
+        // With no status line under the box there is no reading.
+        let bare = tail.replace(
+            "  [██░░░░░░░░░░░░░░░░░░] 12% used  |  Opus 5 (1M context)  |  /tmp/scratch\n",
+            "",
+        );
+        assert_eq!(analyze(&bare).context_pct, None);
     }
 
     #[test]

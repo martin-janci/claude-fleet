@@ -128,6 +128,10 @@ describe('downloads', () => {
     expect(fmtSize(12)).toBe('12 B');
     expect(fmtSize(2048)).toBe('2 KB');
     expect(fmtSize(5 * 1024 * 1024)).toBe('5.0 MB');
+    // Review w30-7.
+    expect(fmtSize(1_048_575)).toBe('1.0 MB');
+    expect(fmtSize(1_073_700_000)).toBe('1.00 GB');
+    expect(fmtSize(Number.NaN)).toBe('');
   });
 });
 

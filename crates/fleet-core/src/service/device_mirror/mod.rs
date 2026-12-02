@@ -61,8 +61,33 @@ pub trait Lease: Send + Sync {
 /// `claimed_by` only while the claim is unexpired. `holder` is the string
 /// the claim command records for this desktop (`you (desktop)` standalone,
 /// `client:<name>` on a hub).
-pub fn held_by(d: &DebugDevice, holder: &str) -> bool {
-    d.claimed_by.as_deref() == Some(holder)
+///
+/// The inventory's own word (`claimed_by_you`) wins where it says one: on a
+/// hub the desktop's holder string is its client name, which this machine
+/// only has a possibly stale copy of. `holder` is `None` there.
+pub fn held_by(d: &DebugDevice, holder: Option<&str>) -> bool {
+    match (d.claimed_by_you, holder) {
+        (Some(mine), _) => mine,
+        (None, Some(holder)) => d.claimed_by.as_deref() == Some(holder),
+        (None, None) => false,
+    }
+}
+
+/// Whether a mirror that ends now may release `d`'s claim: not when the
+/// inventory says the live claim is somebody else's (the mirror's own
+/// lapsed while the laptop slept or the hub was away, and a session took
+/// the device; a person's release would clear THEIR claim, review w15-3),
+/// and not when there is none. An inventory that does not say (an older
+/// hub) keeps the old behaviour: release.
+pub fn may_release(d: &DebugDevice, holder: Option<&str>) -> bool {
+    if d.claimed_by.is_none() {
+        return false;
+    }
+    match (d.claimed_by_you, holder) {
+        (Some(mine), _) => mine,
+        (None, Some(holder)) => d.claimed_by.as_deref() == Some(holder),
+        (None, None) => true,
+    }
 }
 
 /// A mirror's lease that only ever touches a claim the mirror owns.
@@ -226,6 +251,12 @@ fn already_mirrored(d: &DebugDevice) -> Failure {
 #[derive(Default, Clone)]
 pub struct Mirrors {
     inner: Arc<Mutex<HashMap<i64, Running>>>,
+    /// Forward ports picked for a mirror that has not registered yet (it
+    /// registers after the start-up grace), by host; and the lock one pick
+    /// at a time is made under. Without them two starts on one host inside
+    /// that window both read the same free port (review w15-7).
+    pending: Arc<Mutex<std::collections::HashSet<(String, u16)>>>,
+    picking: Arc<tokio::sync::Mutex<()>>,
 }
 
 fn now() -> i64 {
@@ -247,6 +278,7 @@ struct Relays {
 /// excluded on top of what the host's adb server lists.
 async fn prepare_remote(
     host: &str,
+    serial: &str,
     tools: &Tools,
     remote: &Remote,
     taken: &[u16],
@@ -278,7 +310,30 @@ async fn prepare_remote(
     };
     adb::check_versions(adb::local_version(&tools.adb).await?, version)?;
     let mut s = remote.dialer.dial(host, ADB_SERVER_PORT).await?;
-    let mut used = adb::forwarded_ports(&mut s).await?;
+    let list = adb::list_forward(&mut s).await?;
+    // Leftovers of this device's earlier mirrors (review w46-1): the caller
+    // holds its claim and mirrors it nowhere, so a scrcpy forward under its
+    // serial belongs to a mirror that ended without its watcher. Best
+    // effort and bounded; a port that could not be freed stays "used".
+    let mut freed = Vec::new();
+    for port in adb::stale_scrcpy_forwards(&list, serial) {
+        if taken.contains(&port) {
+            continue;
+        }
+        let killed = tokio::time::timeout(CLEANUP_TIMEOUT, async {
+            let mut k = remote.dialer.dial(host, ADB_SERVER_PORT).await?;
+            adb::kill_forward(&mut k, serial, port).await
+        })
+        .await;
+        if matches!(killed, Ok(Ok(()))) {
+            tracing::info!(%host, port, "[mirror] removed a forward an earlier mirror left behind");
+            freed.push(port);
+        }
+    }
+    let mut used: Vec<u16> = adb::ports_of(&list)
+        .into_iter()
+        .filter(|p| !freed.contains(p))
+        .collect();
     used.extend_from_slice(taken);
     let forward = adb::free_forward_port(&used).ok_or_else(|| {
         IpcError::new(
@@ -315,6 +370,38 @@ fn collect_tail(
             t.drain(..cut);
         }
     });
+}
+
+/// One entry of [`Mirrors::pending`], removed on drop.
+struct ReservedForward {
+    set: Arc<Mutex<std::collections::HashSet<(String, u16)>>>,
+    key: (String, u16),
+}
+
+impl ReservedForward {
+    fn new(
+        set: &Arc<Mutex<std::collections::HashSet<(String, u16)>>>,
+        host: &str,
+        port: u16,
+    ) -> Self {
+        let key = (host.to_string(), port);
+        set.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(key.clone());
+        Self {
+            set: Arc::clone(set),
+            key,
+        }
+    }
+}
+
+impl Drop for ReservedForward {
+    fn drop(&mut self) {
+        self.set
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.key);
+    }
 }
 
 impl Mirrors {
@@ -416,11 +503,25 @@ impl Mirrors {
         if self.is_mirrored(d.id) {
             return Err(already_mirrored(d));
         }
+        // Dropped when this start ends either way: by then the mirror is
+        // registered (and `forwards_on` names its port) or it failed.
+        let mut _reserved = None;
         let relays = match route {
             Route::Local => None,
             Route::Ssh => {
-                let taken = self.forwards_on(&d.host);
-                Some(prepare_remote(&d.host, &tools, &remote, &taken).await?)
+                let _one_pick = self.picking.lock().await;
+                let mut taken = self.forwards_on(&d.host);
+                taken.extend(
+                    self.pending
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .iter()
+                        .filter(|(h, _)| *h == d.host)
+                        .map(|(_, p)| *p),
+                );
+                let relays = prepare_remote(&d.host, &serial, &tools, &remote, &taken).await?;
+                _reserved = Some(ReservedForward::new(&self.pending, &d.host, relays.forward));
+                Some(relays)
             }
         };
         let ports = relays.as_ref().map(|r| SpawnPorts {

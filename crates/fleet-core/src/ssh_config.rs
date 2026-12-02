@@ -25,15 +25,55 @@ pub struct SshHost {
 /// value given for a host wins, across repeated blocks too; and a `Match`
 /// block's values belong to no host here. `Include` is resolved by
 /// [`load_user_config`] before this runs.
+///
+/// An `Include` under a `Host` / `Match` block is conditional on that block,
+/// and the block is active again after it (review w20-6; the include's text
+/// arrives between [`INCLUDE_PUSH`] and [`INCLUDE_POP`] lines). A host that
+/// is only ever named inside such an include is not listed: `ssh <alias>`
+/// does not resolve it, since its block is read only when the target
+/// matches the including one. Its values belong to no host here either.
 pub fn parse(input: &str) -> Vec<SshHost> {
     let mut hosts: Vec<SshHost> = Vec::new();
+    // Parallel to `hosts`: named by a `Host` line outside any conditional
+    // include.
+    let mut listed: Vec<bool> = Vec::new();
     // Indices into `hosts` of the block being read.
     let mut current: Vec<usize> = Vec::new();
+    // Whether a `Host` / `Match` line opened a block in the file being read.
+    let mut in_block = false;
+    // How many conditional includes deep the line is, and whether a `Host` /
+    // `Match` line was read since the outermost of them began.
+    let mut conditional = 0usize;
+    let mut nested_block = false;
+    // One frame per open include: what to restore at its end.
+    let mut frames: Vec<(Vec<usize>, bool, bool, bool)> = Vec::new();
     // A byte-order mark is not part of the first keyword: Windows editors
     // (older Notepad) save `.ssh\config` with one, and the first `Host` line
     // would otherwise be lost.
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
     for raw_line in input.lines() {
+        if raw_line == INCLUDE_PUSH {
+            let was_conditional = in_block || conditional > 0;
+            frames.push((current.clone(), in_block, was_conditional, nested_block));
+            if was_conditional {
+                conditional += 1;
+            }
+            // The included file starts with no block of its own: its first
+            // lines belong to the including block.
+            in_block = false;
+            continue;
+        }
+        if raw_line == INCLUDE_POP {
+            if let Some((cur, block, was_conditional, nested)) = frames.pop() {
+                current = cur;
+                in_block = block;
+                if was_conditional {
+                    conditional -= 1;
+                }
+                nested_block = if conditional == 0 { false } else { nested };
+            }
+            continue;
+        }
         let line = strip_comment(raw_line).trim();
         if line.is_empty() {
             continue;
@@ -45,6 +85,8 @@ pub fn parse(input: &str) -> Vec<SshHost> {
         let key_l = key.to_ascii_lowercase();
         if key_l == "host" {
             current.clear();
+            in_block = true;
+            nested_block = conditional > 0;
             for alias in value.split_ascii_whitespace() {
                 if !is_real_alias(alias) {
                     continue;
@@ -58,9 +100,13 @@ pub fn parse(input: &str) -> Vec<SshHost> {
                             user: None,
                             port: None,
                         });
+                        listed.push(false);
                         hosts.len() - 1
                     }
                 };
+                if conditional == 0 {
+                    listed[idx] = true;
+                }
                 if !current.contains(&idx) {
                     current.push(idx);
                 }
@@ -69,6 +115,13 @@ pub fn parse(input: &str) -> Vec<SshHost> {
         }
         if key_l == "match" {
             current.clear();
+            in_block = true;
+            nested_block = conditional > 0;
+            continue;
+        }
+        // Inside a conditional include's own `Host` block: the value holds
+        // only when the target also matches the including block.
+        if nested_block {
             continue;
         }
         let value = value.trim();
@@ -82,8 +135,15 @@ pub fn parse(input: &str) -> Vec<SshHost> {
             }
         }
     }
+    let mut listed = listed.into_iter();
+    hosts.retain(|_| listed.next().unwrap_or(true));
     hosts
 }
+
+/// Lines [`inline_includes`] puts around an include's text, for [`parse`].
+/// A control character no config line starts with.
+const INCLUDE_PUSH: &str = "\u{1}include-begin";
+const INCLUDE_POP: &str = "\u{1}include-end";
 
 /// How deep `Include` may nest, as in `ssh` (a loop stops here too).
 const MAX_INCLUDE_DEPTH: usize = 16;
@@ -109,7 +169,11 @@ fn inline_includes(
                     for pattern in value.split_ascii_whitespace() {
                         for file in include_files(pattern, ssh_dir, home) {
                             if let Ok(t) = std::fs::read_to_string(&file) {
+                                out.push_str(INCLUDE_PUSH);
+                                out.push('\n');
                                 out.push_str(&inline_includes(&t, ssh_dir, home, depth + 1));
+                                out.push('\n');
+                                out.push_str(INCLUDE_POP);
                                 out.push('\n');
                             }
                         }
@@ -371,6 +435,32 @@ Host beta
         let text = inline_includes(top, &ssh, Some(dir.path()), 0);
         let aliases: Vec<String> = parse(&text).into_iter().map(|h| h.alias).collect();
         assert_eq!(aliases, ["a", "b", "c", "d", "z"]);
+    }
+
+    /// w20-6: an include under a `Host` block is conditional on it, and the
+    /// block goes on after it.
+    #[test]
+    fn an_include_under_a_host_block_does_not_take_the_block_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = dir.path().join(".ssh");
+        std::fs::create_dir_all(&ssh).unwrap();
+        std::fs::write(ssh.join("work.conf"), "Host db\n  Port 2200\n").unwrap();
+        std::fs::write(ssh.join("vals.conf"), "User ops\n").unwrap();
+        std::fs::write(ssh.join("top.conf"), "Host web\n  HostName w\n").unwrap();
+        let top = "Include top.conf\nPort 9\nHost bastion\n  Include work.conf vals.conf\n  \
+                   HostName 10.0.0.1\nHost db2\n  HostName d2\n";
+        let hosts = parse(&inline_includes(top, &ssh, Some(dir.path()), 0));
+        let aliases: Vec<&str> = hosts.iter().map(|h| h.alias.as_str()).collect();
+        // `db` is read only when the target matches `bastion`: not a host.
+        assert_eq!(aliases, ["web", "bastion", "db2"]);
+        // A top-level include's last block ends with its file.
+        assert_eq!(hosts[0].port, None);
+        // The including block is active again after the include, and an
+        // included file's own first lines belong to it.
+        assert_eq!(hosts[1].hostname.as_deref(), Some("10.0.0.1"));
+        assert_eq!(hosts[1].user.as_deref(), Some("ops"));
+        assert_eq!(hosts[1].port, None);
+        assert_eq!(hosts[2].hostname.as_deref(), Some("d2"));
     }
 
     #[test]

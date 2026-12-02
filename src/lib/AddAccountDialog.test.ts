@@ -145,6 +145,38 @@ describe('+ Add account', () => {
     expect(calls.filter((c) => c.action === 'login_status').length).toBe(1);
   });
 
+  // Review w25-8.
+  it('says when the sign-in can no longer be read, reads one at a time, and ends the login once', async () => {
+    const onclose = vi.fn();
+    render(AddAccountDialog, { props: { onclose, host: 'mercury', pollMs: 20 } });
+    await fill('subscription', 'work');
+    await waitFor(() => expect(screen.getByTestId('add-account-open-link')).toBeTruthy());
+    const base = invoke.getMockImplementation() as (cmd: string, args?: unknown) => Promise<unknown>;
+    let inFlight = 0;
+    let most = 0;
+    let fail = true;
+    invoke.mockImplementation(async (cmd: string, args?: unknown) => {
+      const a = (args as { args?: Record<string, unknown> } | undefined)?.args ?? {};
+      if (cmd !== 'add_account' || a.action !== 'login_status') return base(cmd, args);
+      inFlight += 1;
+      most = Math.max(most, inFlight);
+      await new Promise((r) => setTimeout(r, 70));
+      inFlight -= 1;
+      if (fail) throw { code: 'E_SSH', message: 'host dropped' };
+      return base(cmd, args);
+    });
+    await waitFor(() => expect(screen.getByTestId('add-account-poll-error').textContent).toContain('Could not read the sign-in on mercury'));
+    expect(most).toBe(1);
+    fail = false;
+    await waitFor(() => expect(screen.queryByTestId('add-account-poll-error')).toBeNull());
+    expect(most).toBe(1);
+    const cancel = screen.getByTestId('add-account-cancel');
+    void fireEvent.click(cancel);
+    void fireEvent.click(cancel);
+    await waitFor(() => expect(onclose).toHaveBeenCalled());
+    expect(calls.filter((c) => c.action === 'end_login')).toHaveLength(1);
+  });
+
   it('checks the answers before sending anything', async () => {
     render(AddAccountDialog, { props: { onclose: () => {}, host: 'mercury' } });
     await fill('api_key', 'bad name', 'nope');

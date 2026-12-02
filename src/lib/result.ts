@@ -23,8 +23,11 @@ export async function invokeCmd<T>(
     // timed-out READ changed nothing on the hub, and broadcasting for one
     // would amplify: the refresh this event triggers is itself two routed
     // reads, each of which can time out and broadcast again.
+    // A connection that dropped after the request went out is marked the
+    // same way (`E_HUB_UNREACHABLE`, review w49-1); a failure to connect is
+    // not, so a hub that is down does not broadcast.
     if (
-      error.code === 'E_HUB_TIMEOUT' &&
+      (error.code === 'E_HUB_TIMEOUT' || error.code === 'E_HUB_UNREACHABLE') &&
       (error.details as { outcome_unknown?: unknown } | null | undefined)?.outcome_unknown ===
         true &&
       typeof window !== 'undefined'

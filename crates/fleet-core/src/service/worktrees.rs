@@ -409,8 +409,11 @@ pub async fn delete_worktree(
             ));
         }
         if !args.force {
-            let occupants = s.alive_sessions_for_worktree(wt.id)?;
-            if !occupants.is_empty() {
+            // Running sessions, and lost ones waiting for a Restore
+            // (review w11-6): after a reboot the tree looked free, the
+            // delete went through, and Restore had nothing to start in.
+            let occupants = s.sessions_holding_worktree(wt.id)?;
+            if occupants > 0 {
                 // A COUNT, never the names (multi-user M1, T7). This message
                 // used to list `host/tmux_name` per occupant, and a tmux name
                 // is a branch or a ticket key — content by spec §4.3 — in an
@@ -421,10 +424,14 @@ pub async fn delete_worktree(
                 // that the tree is busy.
                 return Err(IpcError::new(
                     codes::E_WORKTREE_BUSY,
-                    format!(
-                        "worktree is in use by {} running session(s)",
-                        occupants.len()
-                    ),
+                    if s.alive_sessions_for_worktree(wt.id)?.len() as i64 == occupants {
+                        format!("worktree is in use by {occupants} running session(s)")
+                    } else {
+                        format!(
+                            "worktree is in use by {occupants} running or lost (restorable) \
+                             session(s)"
+                        )
+                    },
                 ));
             }
         }

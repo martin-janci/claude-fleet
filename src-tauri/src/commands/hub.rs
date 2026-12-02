@@ -225,6 +225,21 @@ pub struct ReportClientErrorArgs {
     pub context: Option<serde_json::Value>,
 }
 
+/// A frontend string as one log line: every character that would end the
+/// line or drive a terminal becomes a space (the text is the window's, and
+/// partly a web page's).
+fn one_line(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 pub fn report_client_error_logic(args: ReportClientErrorArgs) -> Result<(), IpcError> {
     use fleet_core::ipc_error::codes;
     if args.level != "error" && args.level != "warn" {
@@ -238,6 +253,19 @@ pub fn report_client_error_logic(args: ReportClientErrorArgs) -> Result<(), IpcE
     r.code = args.code;
     r.context = args.context;
     r.clamp();
+    // Into this desktop's own log as well (review w45-4): Copy diagnostics
+    // and a log upload read the file, not the ring, and in standalone mode
+    // nothing drains the ring at all. At WARN whatever the report's level:
+    // `ReportLayer` copies every ERROR event into the ring, which would
+    // send the same report twice.
+    tracing::warn!(
+        target: "frontend",
+        component = %one_line(&r.component),
+        code = ?r.code.as_deref().map(one_line),
+        level = %r.level,
+        "{}",
+        one_line(&r.message)
+    );
     fleet_core::logging::report_ring().push(r);
     Ok(())
 }

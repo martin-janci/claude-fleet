@@ -1089,6 +1089,7 @@ fn write_reachable_host(
                 &host.alias,
                 row.claude_profile.as_deref(),
                 row.last_stop_at.unwrap_or(sess.last_activity),
+                Some(row.id),
             );
         }
         // PR probe result for this pass (PROD-5). `pr_observed`

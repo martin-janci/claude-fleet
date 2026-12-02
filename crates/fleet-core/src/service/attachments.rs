@@ -73,7 +73,7 @@ pub fn check_budget(files: &[(String, u64)]) -> Result<(), String> {
 pub fn root_script(tmux_name: &str) -> String {
     let target = quote(&crate::tmux::exact_pane(tmux_name));
     format!(
-        "p=$(tmux display-message -t {target} -p '#{{pane_current_path}}') && \
+        "p=$(tmux -u display-message -t {target} -p '#{{pane_current_path}}') && \
          cd \"$p\" && git rev-parse --show-toplevel"
     )
 }

@@ -282,7 +282,7 @@ impl FleetTools {
                 p.session_id, p.host_alias, p.tmux_name
             ),
         );
-        let (host_alias, tmux_name) = self.resolve_target(
+        let row = self.resolve_target_row(
             &caller,
             p.session_id,
             p.host_alias.as_deref(),
@@ -294,8 +294,18 @@ impl FleetTools {
             Reach::Drive,
             "the session to register",
         )?;
+        let (host_alias, tmux_name) = (row.host_alias.clone(), row.tmux_name.clone());
         {
             let s = lock(&self.store).map_err(to_mcp_err)?;
+            // The controller is ONE record for the whole fleet, so reaching
+            // the row is not enough to write it (review w44-1).
+            if !may_register_controller(&s, &caller, &row).map_err(to_mcp_err)? {
+                return Err(to_mcp_err(crate::ipc_error::IpcError::new(
+                    crate::ipc_error::codes::E_FORBIDDEN,
+                    "the fleet has one controller: only its admin, or a session of the \
+                     hub's owner, registers it",
+                )));
+            }
             crate::service::operator::refuse_operator_as_controller(&s, &host_alias, &tmux_name)
                 .map_err(to_mcp_err)?;
             s.set_controller(&host_alias, &tmux_name)
@@ -773,7 +783,7 @@ impl FleetTools {
             "restore_host_sessions",
             &format!("host={} dry_run={}", args.host_alias, args.dry_run),
         );
-        require_host(&caller, &args.host_alias, "the lost sessions")?;
+        self.require_host_reach(&caller, &args.host_alias, "the lost sessions")?;
         let (host_alias, dry_run) = (args.host_alias.clone(), args.dry_run);
         // Multi-user M1 (T7): the batch is gated like the primitive it
         // batches over.
@@ -847,7 +857,7 @@ impl FleetTools {
             "discover_lost_sessions",
             &format!("host={} limit={:?}", args.host_alias, args.limit),
         );
-        require_host(&caller, &args.host_alias, "the lost sessions")?;
+        self.require_host_reach(&caller, &args.host_alias, "the lost sessions")?;
         let candidates = sessions::discover_lost_sessions(args, &self.store, &self.ssh)
             .await
             .map_err(to_mcp_err)?;
@@ -1013,7 +1023,7 @@ impl FleetTools {
                 )?;
             }
             (None, Some(host)) => {
-                require_host(&caller, host, "the lost conversations")?;
+                self.require_host_reach(&caller, host, "the lost conversations")?;
                 self.fence_lost_conversation(&caller, args.claude_session_id.as_deref())?;
             }
             (None, None) => {}
@@ -1040,7 +1050,7 @@ impl FleetTools {
             "place_transcript",
             &format!("host={} project_id={}", args.host_alias, args.project_id),
         );
-        require_host(&caller, &args.host_alias, "the lost conversations")?;
+        self.require_host_reach(&caller, &args.host_alias, "the lost conversations")?;
         self.fence_lost_conversation(&caller, Some(&args.claude_session_id))?;
         let by_person = caller.work_decider() == crate::store::Decider::Person;
         let placed = sessions::place_transcript_over_ssh(args, &self.store, &self.ssh, by_person)
@@ -1145,8 +1155,21 @@ impl FleetTools {
     #[tool(
         description = "Ensure the UX agent's operator session exists on a reachable host; returns its row."
     )]
-    pub(super) async fn ensure_operator(&self) -> Result<CallToolResult, McpError> {
+    pub(super) async fn ensure_operator(
+        &self,
+        Extension(caller): Extension<Caller>,
+    ) -> Result<CallToolResult, McpError> {
         audit("ensure_operator", "");
+        // It starts a session under the owner's login, mints its token and
+        // revokes the previous one: the fleet admin's alone (review w44-3).
+        // A per-host token is refused before this (`NOT_FOR_HOST_TOKENS`);
+        // the hub's own tick calls the service, not this tool.
+        if !caller.is_master_or_fleet_admin_device() {
+            return Err(to_mcp_err(crate::ipc_error::IpcError::new(
+                crate::ipc_error::codes::E_FORBIDDEN,
+                "Control is started by the fleet's admin",
+            )));
+        }
         let row = crate::service::operator::ensure_operator(&self.store, &self.ssh, &self.reg)
             .await
             .map_err(to_mcp_err)?;
@@ -1156,8 +1179,19 @@ impl FleetTools {
     #[tool(
         description = "Whether the UX agent can work, and why not: absent|lost|no_mcp|token_revoked|no_host|host_down; fallback: where ensure_operator moves it."
     )]
-    pub(super) async fn operator_status(&self) -> Result<CallToolResult, McpError> {
+    pub(super) async fn operator_status(
+        &self,
+        Extension(caller): Extension<Caller>,
+    ) -> Result<CallToolResult, McpError> {
         audit("operator_status", "");
+        // Control's host, block reason and account: Control's and its
+        // owner's, as `control_journal` (review w44-3).
+        if !caller.is_control_or_owner() {
+            return Err(to_mcp_err(crate::ipc_error::IpcError::new(
+                crate::ipc_error::codes::E_FORBIDDEN,
+                "Control's status is Control's and its owner's",
+            )));
+        }
         let status = crate::service::operator::operator_status(&self.store).map_err(to_mcp_err)?;
         ok_json(&status)
     }

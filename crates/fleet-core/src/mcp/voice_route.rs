@@ -358,12 +358,18 @@ pub async fn handle_source(
 /// it once; the socket then outlives that check, so every ping re-asks
 /// (review r04 K3). A paired device must still hold the binding it opened
 /// with (a revoke or re-bind ends it), and its scope must still drive the
-/// row (a grant narrowed to watch ends it). Anything but a clear yes ends
+/// row (a grant narrowed to watch ends it); and `voice.enabled` must still
+/// be on. Anything but a clear yes ends
 /// the claim, like `/events`' `client_is_live`.
 fn may_still_supply(store: &Mutex<Store>, caller: &Caller, session_id: i64) -> bool {
     let Ok(s) = store.lock() else {
         return false;
     };
+    // Voice turned off closes a microphone that is open (review w50-6):
+    // the setting was read only when the socket and the capture started.
+    if !settings::get_bool(&s, settings::VOICE_ENABLED) {
+        return false;
+    }
     if let Some(c) = &caller.client {
         let opened_as = crate::store::ClientBinding {
             org_id: c.org_id,

@@ -59,7 +59,9 @@
   import { hintAnchor } from './hints';
   import EditTaskDialog from './EditTaskDialog.svelte';
   import WorkBuckets from './WorkBuckets.svelte';
+  import { push } from './toasts';
   import {
+    addToBucket,
     advanceBucket,
     boardFilters,
     boardScope,
@@ -158,18 +160,19 @@
   let seq = 0;
   /** The scope the tasks shown were read for. */
   let readScope: BoardScope = 'all';
-  async function load() {
+  /** Resolves true when this read is the one now shown. */
+  async function load(): Promise<boolean> {
     const mine = ++seq;
     const want = liveScope(get(boardScope), sprints);
     const filters = boardFilters(get(workViewFilters), want);
     const key = JSON.stringify([filters, want]);
     const r = await workTree({ filters, limit: 200, per_task: 3, with_missions: true });
-    if (mine !== seq) return;
+    if (mine !== seq) return false;
     loaded = true;
     if (!r.ok) {
       if (readKey === key && !error) refreshError = r.error;
       else error = r.error;
-      return;
+      return false;
     }
     error = null;
     refreshError = null;
@@ -181,6 +184,7 @@
     more = !!r.value?.next_cursor;
     // What the hub now says wins over a placement made before it answered.
     overrides = new Map();
+    return true;
   }
 
   let lastFilters = JSON.stringify(get(workViewFilters));
@@ -266,6 +270,12 @@
       const s = await setWorkStatus(r.value.id, BOARD_COLUMN_STATUS[lane.status]);
       if (!s.ok) addError = `Added to To do: ${readErrorText(s.error)}`;
     }
+    // A board scoped to a sprint shows only that sprint's tasks: a task
+    // added on it goes into the sprint (review w26-8).
+    if (r.ok && typeof scope === 'number') {
+      const b = await addToBucket(scope, r.value.id);
+      if (!b.ok) addError = `Added outside the sprint: ${readErrorText(b.error)}`;
+    }
     addBusy = false;
     if (!r.ok) {
       addError = readErrorText(r.error);
@@ -273,7 +283,16 @@
     }
     addTitle = '';
     if (!addError) addingIn = null;
-    void load();
+    const taskId = `item:${r.value.id}`;
+    // A task the filters hide must not vanish without a word, or the
+    // person adds it again.
+    if ((await load()) && !more && !tasks.some((t) => t.task_id === taskId)) {
+      push({
+        kind: 'info',
+        message: 'Task created; hidden by the current filters.',
+        action: { label: 'Open', run: () => openTask(taskId) },
+      });
+    }
   }
 
   // ── Multi-select (G3.5) ──
@@ -325,6 +344,7 @@
 
   function onpointerdown(e: PointerEvent, t: WorkTask) {
     if (e.button !== 0) return;
+    swallowClick = false;
     press = { task: t, x: e.clientX, y: e.clientY };
     window.addEventListener('pointermove', onpointermove);
     window.addEventListener('pointerup', onpointerup);
@@ -342,7 +362,13 @@
   function onpointerup(e: PointerEvent) {
     const t = dragging;
     const to = t ? columnAt(e.clientX, e.clientY) : null;
-    if (t) swallowClick = true;
+    // Only the click this very release produces: a drag that ends over
+    // another column produces none, and the flag must not eat the next
+    // click or Enter on a card (review w26-3).
+    if (t) {
+      swallowClick = true;
+      setTimeout(() => (swallowClick = false), 0);
+    }
     endDrag();
     if (t && to) void move(t, to);
   }

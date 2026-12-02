@@ -302,6 +302,46 @@ fn with_comment_post(on: bool) -> (Fx, i64) {
     (f, c.id)
 }
 
+/// Review w50-4: turning Post comments off settles what is queued, with
+/// the reason, so turning it on again months later posts nothing old.
+#[tokio::test]
+async fn turning_a_write_setting_off_gives_up_what_is_queued() {
+    use crate::service::trackers::admin::{admin_sync, WorkAdminArgs};
+    let (f, comment) = with_comment_post(true);
+    let store = Mutex::new(f.s);
+    let update = |comments: bool| {
+        admin_sync(
+            &WorkAdminArgs {
+                action: "update".into(),
+                tracker_id: Some(f.tracker),
+                settings: Some(serde_json::json!({ "write_back": { "comments": comments } })),
+                ..Default::default()
+            },
+            &store,
+        )
+        .unwrap();
+    };
+    update(false);
+    {
+        let s = store.lock().unwrap();
+        let row = &outbox(&s)[0];
+        assert_eq!(row.state, "failed");
+        let why = row.last_error.as_deref().unwrap_or_default();
+        assert!(
+            why.starts_with("Post comments was turned off for "),
+            "{why}"
+        );
+        let post = s.get_comment(comment).unwrap().unwrap().tracker_post;
+        assert_eq!(post.unwrap().state, "failed");
+    }
+    update(true);
+    let t = store.lock().unwrap().require_tracker(f.tracker).unwrap();
+    let fake = FakeTransport::new();
+    let r = drain(&t, &cloud(&fake), &store, crate::store::now_unix() + 1).await;
+    assert_eq!(r, DrainReport::default());
+    assert!(fake.requests().is_empty());
+}
+
 #[tokio::test]
 async fn a_comment_post_waits_while_the_setting_is_off_and_sends_once_when_on() {
     let (f, comment) = with_comment_post(false);
@@ -1053,4 +1093,30 @@ async fn the_gc_sweep_drops_settled_writes_past_the_journal_window() {
     assert_eq!(left.len(), 1, "{left:?}");
     assert_eq!((left[0].id, left[0].state.as_str()), (ids[1], "pending"));
     assert!(fake.requests().is_empty());
+}
+
+/// w35-2: a comment that was going out when the hub stopped (or whose
+/// `done` could not be stored) may be at the tracker: the next pass says
+/// so and does not post it a second time.
+#[tokio::test]
+async fn a_comment_left_marked_as_sending_is_not_sent_again() {
+    let (f, _comment) = with_comment_post(true);
+    let t = f.s.require_tracker(f.tracker).unwrap();
+    let id = outbox(&f.s)[0].id;
+    assert!(f.s.mark_tracker_write_sending(id).unwrap());
+    let store = Mutex::new(f.s);
+    let fake = FakeTransport::new();
+    let r = drain(&t, &cloud(&fake), &store, crate::store::now_unix() + 1).await;
+    assert_eq!(r.given_up, 1, "{r:?}");
+    assert!(fake.requests().is_empty(), "nothing is sent");
+    let s = store.lock().unwrap();
+    let row = &outbox(&s)[0];
+    assert_eq!(row.state, "failed");
+    assert!(
+        row.last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("may have been posted")),
+        "{:?}",
+        row.last_error
+    );
 }

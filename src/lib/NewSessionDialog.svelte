@@ -13,16 +13,17 @@
   import { readPref, writePref } from './prefs';
   import { MODEL_OPTIONS, LAUNCH_EFFORT_OPTIONS, CODEX_MODEL_OPTIONS, CODEX_EFFORT_OPTIONS } from './conversation';
   import { slugifyBranch, finalizeBranchSlug } from './branch-slug';
-  import { generateName, nameWords, tmuxNameSuffix } from './names';
+  import { generateName, nameWords, tmuxNameSuffix, TMUX_NAME_MAX, tmuxNameTooLong, tmuxNameTooLongText } from './names';
   import Modal from './Modal.svelte';
   import PickerList from './PickerList.svelte';
   import HostChips from './HostChips.svelte';
   import { leftOfUsed } from './account_usage';
   import { refreshAccountUsage } from './account_usage_store';
-  import { accountByUuid, accountLabel, accounts, accountsForbiddenFor } from './accounts';
-  import { orgs, projectOrgId } from './orgs';
+  import { accountByUuid, accountLabel, accounts } from './accounts';
+  import { orgs } from './orgs';
   import {
     checkAccountHeadroom,
+    forbiddenAccountsOn,
     freestLogin,
     loginLabel,
     usedText,
@@ -386,15 +387,11 @@
   });
   // Accounts this project may not run on (docs/accounts.md, *Keep an
   // account off a project*): never the default pick, and shown disabled.
-  // The org the chosen host is filed under counts as well, as the hub's
-  // refusal counts it (`project_forbidden_accounts_on`; `forbiddenOf` in
-  // account_limits.ts does the same for Switch account, review r4 w06-5).
-  const forbiddenHere = $derived.by(() => {
-    const own = accountsForbiddenFor(project.project.id, $accounts, projectOrgId(project.project, $orgs));
-    const hostOrg = $hosts.find((h) => h.alias === chosenHost)?.org_id ?? null;
-    if (hostOrg == null) return own;
-    return [...new Set([...own, ...accountsForbiddenFor(project.project.id, $accounts, hostOrg)])];
-  });
+  // The org a session started on the chosen host would be filed under
+  // counts as well, as the hub's refusal counts it (`forbidden_accounts_on`:
+  // its best rule, host-bound ones included, else the host's org; review
+  // w43-4). `forbiddenOf` does the same for Switch account (r4 w06-5).
+  const forbiddenHere = $derived(forbiddenAccountsOn(project.project, chosenHost, $accounts, $hosts, $orgs));
   function allowedLogins(logins: readonly HostLogin[]): HostLogin[] {
     const forbidden = untrack(() => forbiddenHere);
     return logins.filter((l) => !forbidden.includes(l.account_uuid));
@@ -1502,6 +1499,8 @@
 
   /** Why the start cannot go yet, or null: the Create button's `disabled`
    *  and title, and the keyboard's guard (review w12-2). */
+  /** The typed tmux name is over the hub's 240 bytes: its sentence. */
+  const nameTooLong = $derived(tmuxNameTooLong(name.trim()) ? tmuxNameTooLongText(name.trim()) : null);
   const cannotSubmit = $derived.by((): string | null => {
     if (fleetChoice) return fleetHost ? null : `Pick a host on ${fleetChoice.fleet.label}`;
     if (asBackground) {
@@ -1516,6 +1515,8 @@
       if (crossOrg && !forceCrossOrg) return 'Tick "Start across organisations" to start this ticket here';
       return null;
     }
+    // The hub's limit on a tmux name, said before the call (review w16-5).
+    if (nameTooLong) return nameTooLong;
     return newSessionBlocked;
   });
 
@@ -2218,7 +2219,10 @@
       value={name}
       oninput={(e) => onNameInput((e.target as HTMLInputElement).value)}
       placeholder="empty = let fleet pick one"
+      maxlength={TMUX_NAME_MAX}
+      aria-invalid={nameTooLong !== null}
     />
+    {#if nameTooLong}<p class="err" role="alert" data-testid="new-session-name-error">{nameTooLong}</p>{/if}
     {#if !fleetChoice}
     <p class="preview" data-testid="path-preview" title={pathPreview}>
       <span class="k">cwd</span> <code>{pathPreview}</code>

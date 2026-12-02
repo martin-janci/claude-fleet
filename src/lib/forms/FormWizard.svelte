@@ -201,6 +201,11 @@
   // first and pre-selected while the field is empty, unless the hub's own
   // Jev proposal speaks for the field, AI never decides it, or it is risky.
   let specDismissed = $state<Set<string>>(new Set());
+  // The fields a proposal was already offered for. Each is pre-selected
+  // once: the effects below re-run whenever any proposal is dismissed, and
+  // must not put back a choice the person cleared on another field (review
+  // w29-9: the agent does not decide for the person).
+  const offered = new Set<string>();
   function specProposal(f: FormField): (OptionSpec & { proposed: NonNullable<OptionSpec['proposed']> }) | null {
     if (f.type !== 'select' || specDismissed.has(f.name) || proposed?.field === f.name || f.disabled_reason !== undefined) return null;
     if (neverDecidesField(f)) return null;
@@ -214,7 +219,11 @@
       return o ? [[f.name, o.value] as const] : [];
     });
     untrack(() => {
-      for (const [name, v] of picks) if (values[name] === undefined) set(name, v);
+      for (const [name, v] of picks) {
+        if (offered.has(name)) continue;
+        offered.add(name);
+        if (values[name] === undefined) set(name, v);
+      }
     });
   });
   function dismissSpecProposal(f: FormField) {
@@ -267,6 +276,8 @@
     const p = proposed;
     if (!p) return;
     untrack(() => {
+      if (offered.has(p.field)) return;
+      offered.add(p.field);
       if (values[p.field] === undefined) set(p.field, p.value);
     });
   });

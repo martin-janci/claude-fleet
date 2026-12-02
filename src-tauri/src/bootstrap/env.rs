@@ -160,22 +160,105 @@ pub(crate) fn import_login_shell_env() -> bool {
     // Finder-launched GUI app could not find `cl`, and every tmux pane failed
     // with "cl: command not found". `-c` still runs our script and exits (no
     // interactive prompt loop), so output stays clean.
-    let Ok(output) = fleet_core::proc::std_command(&shell)
-        .args(["-i", "-l", "-c", &script])
-        .output()
-    else {
+    let mut cmd = fleet_core::proc::std_command(&shell);
+    cmd.args(["-i", "-l", "-c", &script]);
+    let Some(stdout) = login_shell_dump(cmd, VARS.len(), LOGIN_SHELL_LIMIT) else {
         return false;
     };
-    if !output.status.success() {
-        return false;
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
     let mut any_set = false;
     for (var, val) in parse_login_env(&stdout, VARS) {
         std::env::set_var(var, val);
         any_set = true;
     }
     any_set
+}
+
+/// How long the login shell may take to print its dump. It runs on the main
+/// thread before the window exists, so past this the app starts without it:
+/// the PATH and locale backfills cover a failed import.
+#[cfg(unix)]
+const LOGIN_SHELL_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Run `cmd` (the login shell) and return what it printed, as soon as the
+/// dump is whole: the sentinel and `values` terminators. `None` when it
+/// cannot start, ends without a whole dump and a failing status, or takes
+/// longer than `limit` (it is then killed).
+///
+/// Not `Command::output()` (review w24-1): that waits for the shell to exit
+/// AND for its stdout to reach EOF, with no limit. A start-up file that
+/// leaves a background process holding the pipe (`some-daemon &`), or a home
+/// on a stalled mount, then kept the app from ever opening a window.
+#[cfg(unix)]
+fn login_shell_dump(
+    mut cmd: std::process::Command,
+    values: usize,
+    limit: std::time::Duration,
+) -> Option<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let started = std::time::Instant::now();
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut out = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut whole = false;
+        while !whole {
+            match out.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+            whole = dump_is_whole(&buf, values);
+        }
+        let _ = tx.send((buf, whole));
+    });
+    let reap = |mut child: std::process::Child| {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    };
+    match rx.recv_timeout(limit) {
+        Ok((buf, true)) => {
+            reap(child);
+            Some(String::from_utf8_lossy(&buf).into_owned())
+        }
+        // EOF without a whole dump: the shell is gone, so its status is at
+        // hand; a failed shell's partial output is not trusted, as before.
+        Ok((buf, false)) => {
+            let ok = child.wait().is_ok_and(|s| s.success());
+            ok.then(|| String::from_utf8_lossy(&buf).into_owned())
+        }
+        Err(_) => {
+            let _ = child.kill();
+            reap(child);
+            tracing::warn!(
+                waited_ms = started.elapsed().as_millis() as u64,
+                "the login shell did not print its environment in time; starting without it"
+            );
+            None
+        }
+    }
+}
+
+/// Whether `buf` holds the sentinel and `values` terminators after it.
+#[cfg(unix)]
+fn dump_is_whole(buf: &[u8], values: usize) -> bool {
+    let sentinel = ENV_DUMP_SENTINEL.as_bytes();
+    buf.windows(sentinel.len())
+        .rposition(|w| w == sentinel)
+        .is_some_and(|at| {
+            buf[at + sentinel.len()..]
+                .iter()
+                .filter(|b| **b == 0x1e)
+                .count()
+                >= values
+        })
 }
 
 /// Marker printed by [`import_login_shell_env`] immediately before the env
@@ -232,6 +315,54 @@ pub(crate) fn backfill_locale_for_gui_launch() {
         return;
     }
     std::env::set_var("LANG", "en_US.UTF-8");
+}
+
+/// Keep this process's own loopback requests off any HTTP proxy.
+///
+/// The in-place update hands the updater plugin its verified decision (and a
+/// mirrored bundle) from a loopback listener, and the plugin fetches it with
+/// a client that honours `HTTP_PROXY` / `ALL_PROXY` and, on macOS, the
+/// system proxy, whose bypass list it does not read: only `NO_PROXY` exempts
+/// a host. With a proxy set, the request for `http://127.0.0.1:<port>/…`
+/// went to the proxy, which cannot reach this machine's loopback, and every
+/// update failed (review w24-2). A value that already exempts everything
+/// (`*`) is left alone.
+pub(crate) fn exempt_loopback_from_proxy() {
+    // The upper-case name wins where both are read, so what the lower-case
+    // one holds must not be lost by setting it.
+    let current = ["NO_PROXY", "no_proxy"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .find(|v| !v.trim().is_empty());
+    if let Some(next) = no_proxy_with_loopback(current.as_deref()) {
+        std::env::set_var("NO_PROXY", &next);
+        std::env::set_var("no_proxy", &next);
+    }
+}
+
+/// `current` with `127.0.0.1` and `localhost` added; `None` when nothing
+/// needs to change.
+fn no_proxy_with_loopback(current: Option<&str>) -> Option<String> {
+    let current = current.unwrap_or("").trim();
+    let has = |host: &str| {
+        current
+            .split(',')
+            .map(str::trim)
+            .any(|e| e == "*" || e.eq_ignore_ascii_case(host))
+    };
+    let missing: Vec<&str> = ["127.0.0.1", "localhost"]
+        .into_iter()
+        .filter(|h| !has(h))
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    if !current.is_empty() {
+        parts.push(current.trim_end_matches(','));
+    }
+    parts.extend(missing);
+    Some(parts.join(","))
 }
 
 /// True when the process already has a Homebrew bin dir on PATH and a UTF-8
@@ -455,6 +586,49 @@ mod path_backfill_tests {
             parse_login_env(&dump, VARS),
             vec![("PATH", "/Users/me/bin:/usr/bin".to_string())]
         );
+    }
+
+    /// w24-1: a start-up file that leaves something holding stdout, or a
+    /// shell that never answers, does not hold the app's start.
+    #[cfg(unix)]
+    #[test]
+    fn the_login_shell_dump_does_not_wait_for_a_held_pipe_or_a_hung_shell() {
+        let sh = |script: &str| {
+            let mut c = fleet_core::proc::std_command("/bin/sh");
+            c.args(["-c", script]);
+            c
+        };
+        let started = std::time::Instant::now();
+        let held = format!("sleep 30 & printf '%s' '{ENV_DUMP_SENTINEL}'; printf 'a\\036b\\036'");
+        let got = login_shell_dump(sh(&held), 2, std::time::Duration::from_secs(20)).unwrap();
+        assert_eq!(
+            parse_login_env(&got, &["PATH", "LANG"]),
+            vec![("PATH", "a".to_string()), ("LANG", "b".to_string())]
+        );
+        assert!(
+            login_shell_dump(sh("sleep 30"), 2, std::time::Duration::from_millis(200)).is_none()
+        );
+        assert!(login_shell_dump(sh("exit 3"), 2, std::time::Duration::from_secs(20)).is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    }
+
+    /// w24-2: loopback is added to `NO_PROXY`, and what is there is kept.
+    #[test]
+    fn loopback_is_exempted_from_a_proxy_once() {
+        assert_eq!(
+            no_proxy_with_loopback(None).as_deref(),
+            Some("127.0.0.1,localhost")
+        );
+        assert_eq!(
+            no_proxy_with_loopback(Some(".corp.example, 10.0.0.0/8")).as_deref(),
+            Some(".corp.example, 10.0.0.0/8,127.0.0.1,localhost")
+        );
+        assert_eq!(
+            no_proxy_with_loopback(Some("LOCALHOST,.x")).as_deref(),
+            Some("LOCALHOST,.x,127.0.0.1")
+        );
+        assert_eq!(no_proxy_with_loopback(Some("localhost, 127.0.0.1")), None);
+        assert_eq!(no_proxy_with_loopback(Some("*")), None);
     }
 
     #[test]

@@ -218,13 +218,14 @@ static PEM_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("pem key regex")
 });
 /// An environment-style assignment of a secret-named variable
-/// (`LINEAR_API_KEY=…`, `export GITHUB_TOKEN="…"`, and in lower case
+/// (`LINEAR_API_KEY=…`, `export GITHUB_TOKEN="…"`, `DB_PASSWORD='…'` as
+/// `shell::quote` and a `set -x` trace write it, and in lower case
 /// `api_key=…`, `client_secret=…`): the value (group 3) is masked when it
 /// is token-shaped ([`is_token_shaped`]) and not a plain number
 /// (`MAX_TOKENS=100000000` is a count, review w03-5).
 static SECRET_ASSIGN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"\b((?:[A-Za-z][A-Za-z0-9_]*)?(?i:TOKEN|SECRET|API_KEY|APIKEY|PASSWORD|PASSWD|ACCESS_KEY|PRIVATE_KEY)[A-Za-z0-9_]*=)("?)([^\s"'&]{8,})"#,
+        r#"\b((?:[A-Za-z][A-Za-z0-9_]*)?(?i:TOKEN|SECRET|API_KEY|APIKEY|PASSWORD|PASSWD|ACCESS_KEY|PRIVATE_KEY)[A-Za-z0-9_]*=)(["']?)([^\s"'&]{8,})"#,
     )
     .expect("secret assignment regex")
 });
@@ -946,6 +947,12 @@ mod tests {
         assert_eq!(
             redact("export LINEAR_API_KEY=\"x9y8z7w6v5u4\" and DB_PASSWORD=hunter2025"),
             "export LINEAR_API_KEY=\"[REDACTED]\" and DB_PASSWORD=[REDACTED]"
+        );
+        // Single quotes too (review w45-3): what `shell::quote`, `env` and a
+        // `set -x` trace write.
+        assert_eq!(
+            redact("export DB_PASSWORD='hunter2-prod-9' API_TOKEN='abc12345xyz'"),
+            "export DB_PASSWORD='[REDACTED]' API_TOKEN='[REDACTED]'"
         );
         // Lower case, and JSON fields (round-2 w18-1 rest).
         assert_eq!(

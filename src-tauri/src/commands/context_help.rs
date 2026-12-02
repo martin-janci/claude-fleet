@@ -42,8 +42,44 @@ pub struct ContextHelpArgs {
     /// `work.help_model`, as the window read it; Haiku when absent.
     #[serde(default)]
     pub model: Option<String>,
+    /// The session's project, as the window's row has it: a paired desktop
+    /// cannot look it up (its state.db is not the fleet's), and the hub's
+    /// account rules are per project.
+    #[serde(default)]
+    pub project_id: Option<i64>,
     #[serde(flatten)]
     pub request: HelpRequest,
+}
+
+/// Paired, the account rules live on the hub (review w19-4): its
+/// `check_account_headroom` says whether a run under this login in this
+/// project is refused, and this refuses with its code and words. An older
+/// hub sends no `refusal`, and a hub that does not answer decides nothing:
+/// the run goes, as before. Booking the run's cost on the hub stays open
+/// (it needs the strip routed). Standalone it does nothing.
+pub(crate) async fn hub_refusal(
+    backend: &FleetBackend,
+    args: &ContextHelpArgs,
+) -> Result<(), IpcError> {
+    let Some(hub) = backend.hub() else {
+        return Ok(());
+    };
+    let asked = fleet_core::service::account_limits::CheckAccountHeadroomArgs {
+        host_alias: args.host_alias.clone(),
+        profile: args.profile.clone(),
+        project_id: args.project_id,
+        model: None,
+    };
+    match hub.check_account_headroom(&asked).await {
+        Ok(h) => match h.refusal {
+            Some(r) => Err(IpcError::new(&r.code, r.message)),
+            None => Ok(()),
+        },
+        Err(e) => {
+            tracing::debug!(error = %e.message, "[context_help] the hub's account rules unread");
+            Ok(())
+        }
+    }
 }
 
 /// Ask about the prompt line, with its history as context. Nothing is run
@@ -81,6 +117,8 @@ pub async fn context_help(
             args.profile.as_deref(),
             fleet_core::store::now_unix(),
         )?;
+    } else {
+        hub_refusal(&backend, &args).await?;
     }
     let exec: &dyn fleet_core::ssh::SshExec = ssh.inner().as_ref();
     let scrollback = match (args.surface, args.terminal) {

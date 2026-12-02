@@ -20,7 +20,9 @@
      *  offers. */
     options?: (param: string) => { value: string; label: string }[];
     busy?: boolean;
-    onrun: (params: Record<string, string>) => void;
+    /** Runs the action. Resolving `false` (refused, or not confirmed) keeps
+     *  what the person typed; anything else clears the form. */
+    onrun: (params: Record<string, string>) => void | boolean | Promise<boolean | void>;
     /** The command's arguments for these values, for an action with a
      *  `preview` (M15 G2.10: an org rule's live impact). */
     argsFor?: (params: Record<string, string>) => Record<string, unknown>;
@@ -51,12 +53,27 @@
     return () => clearTimeout(t);
   });
 
-  function submit(e: SubmitEvent) {
+  let sending = false;
+  async function submit(e: SubmitEvent) {
     e.preventDefault();
-    if (!ready || busy) return;
+    if (!ready || busy || sending) return;
     const sent = formValues(action, values);
-    values = {};
-    onrun(sent);
+    const before = values;
+    // A secret never waits in the form, whatever the answer.
+    const secrets = action.params.filter((p) => p.type === 'secret').map((p) => p.name);
+    if (secrets.length) values = Object.fromEntries(Object.entries(values).filter(([k]) => !secrets.includes(k)));
+    const kept = values;
+    sending = true;
+    let ok: boolean | void;
+    try {
+      ok = await onrun(sent);
+    } finally {
+      sending = false;
+    }
+    // A refusal keeps the person's input (the kit's rule, `form_frame.ts`;
+    // review w29-3): the form empties only once the action went through,
+    // and never over what was typed while it ran.
+    if (ok !== false && (values === kept || values === before)) values = {};
   }
 </script>
 

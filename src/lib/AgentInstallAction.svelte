@@ -41,6 +41,10 @@
 
   let job = $state<AgentInstall | null>(null);
   let starting = $state(false);
+  /** This component followed a job to its end: it says so, and no longer
+   *  offers to install what was just installed (review w25-7; the add-host
+   *  sheets stay open after it, with no `ondone` to take the row away). */
+  let finished = $state(false);
   let timer: ReturnType<typeof setTimeout> | null = null;
   let gone = false;
   /** Polls failed in a row: the next one waits longer (a hub-link blip
@@ -70,6 +74,7 @@
     if (latest.state === 'running') {
       timer = setTimeout(() => void follow(), INSTALL_POLL_MS);
     } else if (was === 'running' && latest.state === 'done') {
+      finished = true;
       push({ kind: 'success', message: `fleet-agent ${latest.version} runs on ${alias}` });
       ondone?.();
     }
@@ -112,6 +117,8 @@
     <Loader name="hex-field" size={48} testid="{testid}-loader" />
     <span class="step" data-testid="{testid}-step" aria-live="polite">{installStepText(job)}</span>
   </span>
+{:else if finished && job?.state === 'done'}
+  <span class="done" role="status" data-testid="{testid}-done">fleet-agent {job.version} runs on {alias}</span>
 {:else}
   <Button
     size="sm"
@@ -128,6 +135,10 @@
 {/if}
 
 <style>
+  .done {
+    font-size: var(--text-2xs);
+    color: var(--fg-muted);
+  }
   .live {
     display: inline-flex;
     align-items: center;

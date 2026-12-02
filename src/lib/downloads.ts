@@ -277,9 +277,12 @@ export async function removeDownload(id: number): Promise<void> {
 
 /** `1.2 MB`, `340 KB`, `12 B`. */
 export function fmtSize(n: number): string {
+  if (!Number.isFinite(n) || n < 0) return '';
   if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${Math.round(n / 1024)} KB`;
-  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  // Each bound is where the ROUNDED value would reach the next unit:
+  // never "1024 KB" or "1024.0 MB" (review w30-7).
+  if (n < 1024 * 1023.5) return `${Math.round(n / 1024)} KB`;
+  if (n < 1024 * 1024 * 1023.95) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
   return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 

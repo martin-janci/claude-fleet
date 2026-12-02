@@ -80,7 +80,8 @@
     shell = undefined,
     popout = undefined,
     session = undefined,
-  }: { shell?: number; popout?: string; session?: SessionRow } = $props();
+    autofocus = 0,
+  }: { shell?: number; popout?: string; session?: SessionRow; autofocus?: number } = $props();
   const isRoot = $derived(shell === undefined && popout === undefined);
   /** The main window's own pane: the one the bar, the shortcuts and the
    *  microphone belong to. A pane mounted for a given `session` is not. */
@@ -309,7 +310,27 @@
     activeShell = n;
     if (n == null) split = false;
     else lastShell = n;
+    claimFocus();
   }
+
+  /** A gesture opened or switched a terminal (a tab, + New, Clear, Split,
+   *  the chord): the keyboard goes to the pane that now shows it, or the
+   *  next keys are lost, or go to the agent in split (review w28-4). Never
+   *  called for an auto-reconnect or a change made elsewhere. The side pane
+   *  takes it through its `autofocus` prop. */
+  let focusSeq = $state(0);
+  function claimFocus() {
+    focusSeq += 1;
+    void tick().then(() => {
+      if (!destroyed && sideShell == null) focusInput();
+    });
+  }
+  $effect(() => {
+    if (!autofocus) return;
+    void tick().then(() => {
+      if (!destroyed) focusInput();
+    });
+  });
 
   /** The session bar's Terminals tab: the terminal last picked, else the
    *  first one, else a new one. */
@@ -403,7 +424,12 @@
     }
     const { text, line } = shellScreen();
     return askContextHelp(
-      { host_alias: sel.host_alias, session_name: sel.tmux_name, profile: sel.claude_profile },
+      {
+        host_alias: sel.host_alias,
+        session_name: sel.tmux_name,
+        profile: sel.claude_profile,
+        project_id: sel.project_id,
+      },
       { surface: 'shell', terminal: n, line, history: screenHistory(text) },
       question,
       helpModel($fleetSettings),
@@ -419,6 +445,7 @@
   /** Clear the picked terminal's screen: Ctrl+L to its shell. */
   function clearTerminal() {
     if (activeShell == null) return;
+    claimFocus();
     void invoke('pty_write', { args: { id: terminalPtyId(activeShell), data: '\x0c' } }).catch((e) => {
       pushError(toIpcError(e), 'Clear failed');
     });
@@ -586,6 +613,8 @@
   let autoReconnecting = $state(false);
   let reconnectAttempts = 0;
   let autoReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  /** A pop-out's first attach has taken the keyboard. */
+  let popoutFocused = false;
   /** When the current attach came up, or null while nothing is attached. */
   let attachedAt: number | null = null;
   const MAX_AUTO_RECONNECT = 3;
@@ -607,6 +636,9 @@
     bytes: number;
     eof: boolean;
     overflowed: boolean;
+    /** The reader is done; set together with the attach's last bytes, one
+     *  drain before `eof`. Absent from an older backend. */
+    exited?: boolean;
   }
 
   /** One terminal-failure toast per attach: a broken chunk usually repeats on
@@ -633,7 +665,9 @@
     screen: () => screen,
     selAnchor: () => selAnchor,
     selFocus: () => selFocus,
-    setOpenError: (message) => (openError = message),
+    // A toast, not `openError`: that slot is the attach's, stays until the
+    // next open and takes rows from the grid (review w28-5).
+    setOpenError: (message) => push({ kind: 'error', message }),
     writePty,
     bumpDrain,
   });
@@ -783,9 +817,8 @@
       }
     } catch (e) {
       // Same rule for the error: it belongs to the pane that asked for it.
-      const message = `Upload failed: ${toIpcError(e).message}`;
-      if (gen === openGeneration) openError = message;
-      else push({ kind: 'error', message });
+      // A toast either way: `openError` is the attach's slot (review w28-5).
+      push({ kind: 'error', message: `Upload failed: ${toIpcError(e).message}` });
     } finally {
       // closeTerm already cleared the overlay for a pane that moved on — and a
       // newer upload may own it by now.
@@ -941,7 +974,9 @@
       mouse.reset();
       screen.onClipboard = (text) => {
         void nativeWriteText(text).then((r) => {
-          if (!r.ok && !openIsStale(gen, target)) openError = `Clipboard write failed: ${errorText(r.error)}`;
+          if (!r.ok && !openIsStale(gen, target)) {
+            push({ kind: 'error', message: `Clipboard write failed: ${errorText(r.error)}` });
+          }
         });
       };
       renderVersion++;
@@ -971,7 +1006,20 @@
       // ask for — attempting it anyway put an E_LOCAL_ONLY toast on every
       // attach of a project-backed session. Repair workspace is unaffected:
       // it passes `explicit: true` and routes.
-      if (!away && shellN == null && sess.project_id != null && !hasNoPane(sess) && ownsTheFleet()) {
+      //
+      // Not on a self-heal either: the attach usually ended because the
+      // session was killed, and the check would start its tmux again and
+      // restore its row while the kill is still doing its bookkeeping (review
+      // w28-1). A self-heal only re-attaches; a click still repairs.
+      if (
+        !isAutoReconnect &&
+        !away &&
+        shellN == null &&
+        sess.project_id != null &&
+        !hasNoPane(sess) &&
+        !(sess.status === 'ghost' && sess.lost_reason === 'killed') &&
+        ownsTheFleet()
+      ) {
         const rep = await repairSession(sess.id);
         if (standDown()) return;
         if (rep.ok) {
@@ -1091,6 +1139,13 @@
         // session and keeps tidy-up off it for an hour. Not an automatic
         // reconnect. Best-effort: an older hub without the action refuses it.
         if (!isAutoReconnect) void unarchiveSession(sess.id).catch(() => {});
+      }
+
+      // A pop-out window holds nothing but this pane: its first attach takes
+      // the keyboard, or typing does nothing until a click (review w28-4).
+      if (popout !== undefined && !popoutFocused) {
+        popoutFocused = true;
+        focusInput();
       }
 
       // Start the adaptive drain loop. 30 ms (~33 Hz) is the floor when output
@@ -1270,8 +1325,11 @@
     // attach also prints (a login profile, `can't find session`), and taking
     // that as healthy reset the count every cycle: the cap was never reached
     // and the pane said "reconnecting…" forever.
+    // Nor on a dying attach's last words: ssh's own connect timeout prints
+    // its error 10 s in, one drain before the EOF (review w28-2).
     if (
       reconnectAttempts > 0 &&
+      !result.exited &&
       attachedAt !== null &&
       Date.now() - attachedAt >= HEALTHY_ATTACH_MS
     ) {
@@ -1290,7 +1348,10 @@
     hostAtSchedule: string | null = currentHost,
   ) {
     if (autoReconnectTimer !== null) return; // one already pending
-    if (reconnectAttempts >= MAX_AUTO_RECONNECT) {
+    // A ghost row's session is gone (killed, or lost): there is nothing to
+    // re-attach, and trying while a kill is in flight is how a killed session
+    // came back (review w28-1). The banner's click still tries.
+    if (reconnectAttempts >= MAX_AUTO_RECONNECT || tsel?.status === 'ghost') {
       autoReconnecting = false;
       disconnected = true; // give up → manual one-click recovery
       return;
@@ -1304,9 +1365,56 @@
       // Bail if the user switched away or detached while we waited.
       const sel = tsel;
       if (!sel || sel.tmux_name !== sessionAtSchedule || sel.host_alias !== hostAtSchedule) return;
+      // The row turned ghost while we waited (the kill marked it).
+      if (sel.status === 'ghost') {
+        disconnected = true;
+        return;
+      }
       void openTerm(true);
     }, delay);
   }
+
+  /** Once the budget is spent, one more try when the way back may be open
+   *  again: the host turns reachable, the machine comes back online, the
+   *  window comes back. A failure that returns at once (no route yet, right
+   *  after a wake) burns the three attempts in 4 s, and without this every
+   *  pane and pop-out waited for a click (review w28-3). The banner returns
+   *  when that try fails too. */
+  const REARM_MIN_GAP_MS = 10_000;
+  let lastRearmAt = 0;
+  function rearmReconnect() {
+    if (!disconnected || destroyed || opening || autoReconnectTimer !== null) return;
+    const sel = tsel;
+    if (!sel || sel.status === 'ghost') return;
+    const now = Date.now();
+    if (now - lastRearmAt < REARM_MIN_GAP_MS) return;
+    lastRearmAt = now;
+    reconnectAttempts = MAX_AUTO_RECONNECT - 1; // a budget of one
+    scheduleAutoReconnect(sel.tmux_name, sel.host_alias);
+  }
+  let hostWasReachable: { alias: string; reachable: boolean } | null = null;
+  $effect(() => {
+    const alias = tsel && !away ? tsel.host_alias : null;
+    const h = alias ? $hostByAlias.get(alias) : undefined;
+    const was = hostWasReachable;
+    hostWasReachable = alias && h ? { alias, reachable: h.reachable } : null;
+    if (h?.reachable && was && was.alias === alias && !was.reachable) untrack(rearmReconnect);
+  });
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    const back = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      rearmReconnect();
+    };
+    window.addEventListener('online', back);
+    window.addEventListener('focus', back);
+    document.addEventListener('visibilitychange', back);
+    return () => {
+      window.removeEventListener('online', back);
+      window.removeEventListener('focus', back);
+      document.removeEventListener('visibilitychange', back);
+    };
+  });
 
   async function reconnect() {
     disconnected = false;
@@ -1730,10 +1838,14 @@
       onselect={selectTab}
       onnew={() => void newTerminal()}
       onclose={(n) => void closeTerminal(n)}
-      onsplit={() => (split = !split)}
+      onsplit={() => {
+        split = !split;
+        claimFocus();
+      }}
       onclear={clearTerminal}
       onpopout={() => void popOutTerminal()}
       host={tsel.host_alias}
+      sessionId={tsel.id}
       opensOn={$terminalOpensOn}
       onopenson={(at) => terminalOpensOn.set(at)}
       {activity}
@@ -1942,7 +2054,7 @@
   {#if sideShell != null}
     <div class="side" data-testid="terminal-split">
       {#key sideShell}
-        <Self shell={sideShell} />
+        <Self shell={sideShell} autofocus={focusSeq} />
       {/key}
     </div>
   {/if}

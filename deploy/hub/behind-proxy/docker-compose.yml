@@ -14,8 +14,9 @@ services:
   fleet-hub:
     image: ghcr.io/martin-janci/fleet-hub:${FLEET_HUB_TAG:?set FLEET_HUB_TAG in .env (deploy/hub/upgrade.sh <version> writes it)}
     restart: unless-stopped
-    # DRAIN_TIMEOUT (10s) + TICK_SHUTDOWN_TIMEOUT (10s) < this grace.
-    stop_grace_period: 30s
+    # The hub's stop watchdog (STOP_LIMIT: DRAIN_TIMEOUT 10s +
+    # TICK_SHUTDOWN_TIMEOUT 10s + 15s) < this grace.
+    stop_grace_period: 45s
     env_file: fleet-hub.env
     environment:
       FLEET_HUB_BIND: 0.0.0.0

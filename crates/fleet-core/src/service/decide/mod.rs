@@ -1085,7 +1085,7 @@ async fn decide_jev(ctx: &DecideCtx, req: DecideRequest) -> DecisionOutcome {
     };
 
     // 4. Check the answer.
-    run.input_tokens = resp.usage.input_tokens.min(i64::MAX as u64) as i64;
+    run.input_tokens = resp.usage.input_tokens.min(jev::MAX_REPORTED_INPUT_TOKENS) as i64;
     run.cost_microusd = jev::cost_microusd(run.input_tokens);
     run.model_version = Some(resp.model.clone()).filter(|m| is_decision_word(m));
     let checked = resp

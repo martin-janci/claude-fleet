@@ -112,3 +112,39 @@ export function scheduledWhen(
   if (q.until_limit_reset) return 'when the usage limit resets';
   return 'when it is idle';
 }
+
+/** How long a failed Send later press is repeated as it was (the hub
+ *  replays a `client_msg_id` for ten minutes). */
+export const SEND_LATER_RETRY_MS = 10 * 60_000;
+
+/** One press of Schedule: the timing it asked for and the `client_msg_id`
+ *  it carried. Kept after a failure, so the next press of the same thing
+ *  sends the SAME call: a hub that did queue the first one and lost the
+ *  answer then replays it instead of queueing a second copy. */
+export interface SendLaterAttempt {
+  /** What was asked: the message and every choice on the sheet. */
+  key: string;
+  id: string;
+  plan: SendLaterPlan;
+  /** When it was last sent (ms). */
+  at: number;
+}
+
+/** The attempt a press of Schedule sends at `nowMs`. `failed` is the sheet's
+ *  last failed attempt: while the message and the choices are unchanged (and
+ *  it is no older than `SEND_LATER_RETRY_MS`) it is sent again as it was,
+ *  the same id AND the same timing. "In 1 hour" is `now + 1 h`, so a plan
+ *  computed again five seconds later is another `not_before`, which the
+ *  hub cannot tell from a new prompt (review w01-1). */
+export function sendLaterAttempt(
+  failed: SendLaterAttempt | null,
+  asked: { message: string; choice: SendLaterChoice; at: string; skipIfArchived: boolean },
+  nowMs: number,
+  newId: () => string,
+): SendLaterAttempt {
+  const key = JSON.stringify([asked.message, asked.choice, asked.choice === 'at' ? asked.at : '', asked.skipIfArchived]);
+  if (failed && failed.key === key && nowMs - failed.at <= SEND_LATER_RETRY_MS) {
+    return { ...failed, at: nowMs };
+  }
+  return { key, id: newId(), plan: sendLaterPlan(asked.choice, nowMs, asked.at, asked.skipIfArchived), at: nowMs };
+}

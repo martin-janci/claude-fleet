@@ -71,6 +71,44 @@ fn host_tokens_are_refused_controls_auto_continue_and_diagnose() {
     }
 }
 
+/// Review w44-3: starting Control and reading where it runs are the fleet
+/// admin's. A per-host token is refused centrally; another person's device
+/// and an org-bound one in the handler, before anything is started.
+#[tokio::test]
+async fn the_operator_tools_are_the_fleet_admins() {
+    for tool in ["ensure_operator", "operator_status"] {
+        assert!(guard::NOT_FOR_HOST_TOKENS.contains(&tool), "{tool}");
+        assert!(enforce_admin(&host("h"), tool).is_err(), "{tool}");
+        assert!(!present::visible_to(&host("h"), tool), "{tool}");
+    }
+    let t = tools(Store::open_in_memory().unwrap());
+    for c in [
+        client(8, "phone", None, false),
+        client(9, "work", Some(5), true),
+    ] {
+        forbidden(t.ensure_operator(Extension(c.clone())).await.unwrap_err());
+        forbidden(t.operator_status(Extension(c)).await.unwrap_err());
+    }
+    // Nothing was started or recorded by the refused calls.
+    assert!(
+        crate::service::operator::operator_ref(&t.store.lock().unwrap()).is_none(),
+        "a refused ensure_operator must not record an operator"
+    );
+    // The owner's device and the master read the status; so does Control.
+    for c in [
+        client(7, "desk", None, true),
+        Caller::master(),
+        client(
+            3,
+            crate::service::operator::OPERATOR_CLIENT_NAME,
+            None,
+            true,
+        ),
+    ] {
+        t.operator_status(Extension(c)).await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn auto_continue_is_controls_and_its_owners_only() {
     let t = tools(Store::open_in_memory().unwrap());
@@ -197,4 +235,85 @@ async fn suggest_placement_weighs_only_the_callers_orgs_hosts() {
         let asked = Some(vec!["h-b".to_string()]);
         assert!(hosts_in(&call(c, asked).await).is_empty());
     }
+}
+
+/// Review w44-4: a device bound to org A may not make the hub scan, probe or
+/// write on org B's host through the host-addressed session tools. Refused
+/// before any ssh, so this needs no host.
+#[tokio::test]
+async fn a_bound_device_is_refused_the_host_tools_on_another_orgs_host() {
+    let s = Store::open_in_memory().unwrap();
+    for h in ["h-a", "h-b"] {
+        s.upsert_host(h).unwrap();
+    }
+    let a = s.add_org("Company A", None, false).unwrap().id;
+    let b = s.add_org("Company B", None, false).unwrap().id;
+    s.set_host_org("h-a", Some(a)).unwrap();
+    s.set_host_org("h-b", Some(b)).unwrap();
+    let project = s.upsert_project("acme", "api", "/src/acme").unwrap();
+    let t = tools(s);
+    let bound = client(9, "contractor", Some(a), false);
+    let outside = |e: McpError| {
+        assert!(e.message.starts_with("E_FORBIDDEN"), "{}", e.message);
+        assert!(
+            e.message.contains("outside this client's org"),
+            "{}",
+            e.message
+        );
+    };
+    fn p<T: serde::de::DeserializeOwned>(v: Value) -> T {
+        serde_json::from_value(v).unwrap()
+    }
+    outside(
+        t.discover_lost_sessions(
+            Extension(bound.clone()),
+            Parameters(p(serde_json::json!({ "host_alias": "h-b" }))),
+        )
+        .await
+        .unwrap_err(),
+    );
+    outside(
+        t.restore_host_sessions(
+            Extension(bound.clone()),
+            Parameters(p(
+                serde_json::json!({ "host_alias": "h-b", "dry_run": true }),
+            )),
+        )
+        .await
+        .unwrap_err(),
+    );
+    outside(
+        t.place_transcript(
+            Extension(bound.clone()),
+            Parameters(p(serde_json::json!({
+                "host_alias": "h-b",
+                "claude_session_id": "0c0ffee0-0000-4000-8000-000000000000",
+                "project_id": project,
+            }))),
+        )
+        .await
+        .unwrap_err(),
+    );
+    outside(
+        t.lost_target(
+            Extension(bound.clone()),
+            Parameters(p(serde_json::json!({
+                "host_alias": "h-b",
+                "claude_session_id": "0c0ffee0-0000-4000-8000-000000000000",
+                "cwd": "/src/acme",
+            }))),
+        )
+        .await
+        .unwrap_err(),
+    );
+    outside(
+        t.list_host_worktrees(
+            Extension(bound),
+            Parameters(p(
+                serde_json::json!({ "host_alias": "h-b", "project_id": project }),
+            )),
+        )
+        .await
+        .unwrap_err(),
+    );
 }

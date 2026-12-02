@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import type { ProjectTreeRow } from './projects';
 import { pickKey, type ProjectPick } from './project_picks';
 import {
-  buildSections, entriesOf, groupProjects, hiddenReason, isDormant, searchEntries, FORKS, type Ctx,
+  ago, buildSections, entriesOf, groupProjects, hiddenReason, isDormant, searchEntries, FORKS, type Ctx,
 } from './project_rank';
 
 const NOW = 1_800_000_000;
@@ -16,6 +16,19 @@ const picks = (...ps: Array<Partial<ProjectPick> & { owner: string; repo: string
   new Map(ps.map((p) => [pickKey(p.owner, p.repo), { pinned: false, vis: null, grp: null, ...p } as ProjectPick]));
 const noCtx: Ctx = { selectedProjectId: null, preferredHost: null, sessions: [] };
 const labels = (s: { rows: { entry: { label: string } }[] } | undefined) => s?.rows.map((r) => r.entry.label) ?? [];
+
+// Review w30-5: the number never reaches the next unit's size.
+describe('ago', () => {
+  it('floors at each unit boundary', () => {
+    expect(ago(null, NOW)).toBe('no sessions yet');
+    expect(ago(NOW - 20, NOW)).toBe('1m');
+    expect(ago(NOW - 3599, NOW)).toBe('59m');
+    expect(ago(NOW - 3600, NOW)).toBe('1h');
+    expect(ago(NOW - 86_399, NOW)).toBe('23h');
+    expect(ago(NOW - (60 * DAY - 1), NOW)).toBe('59d');
+    expect(ago(NOW - 60 * DAY, NOW)).toBe('2mo');
+  });
+});
 
 describe('hidden and dormant', () => {
   it('no session record is NOT hidden; a throwaway name unused for 30 days is', () => {

@@ -293,6 +293,9 @@ pub enum PreMigrate {
     NotNeeded,
     /// The copy, taken before the store migrates from `info.schema`.
     Taken(BackupInfo),
+    /// A copy of this schema is already there and nothing wrote to the
+    /// database since (a start that failed part-way and was restarted).
+    AlreadyTaken(PathBuf),
     /// Not enough free space for the copy: the migration goes ahead without
     /// one, rather than the hub staying down (the reason, for the operator).
     NoSpace(String),
@@ -300,12 +303,28 @@ pub enum PreMigrate {
 
 /// Copy `<data_dir>/state.db` to `<data_dir>/backups/pre-migrate-<schema>-<stamp>.db`
 /// when this build is about to migrate it (its schema is below
-/// [`crate::store::known_schema_version`]), then keep the newest
-/// [`KEEP_PRE_MIGRATE`] of them (review w14-8: `docker compose pull && up -d`
-/// migrates, and the only way back was yesterday's daily). Call it before the
-/// store is opened for writing. An `Err` is a copy that failed for a reason
-/// other than space; the caller should not migrate then.
+/// [`crate::store::known_schema_version`]) (review w14-8: `docker compose
+/// pull && up -d` migrates, and the only way back was yesterday's daily).
+/// Call it before the store is opened for writing, and
+/// [`prune_pre_migrate_copies`] once the open succeeded. An `Err` is a copy
+/// that failed for a reason other than space; the caller should not migrate
+/// then.
+///
+/// Nothing older is pruned here (review w03-1): a migration that fails
+/// part-way leaves the schema in between, each restart then copies THAT, and
+/// pruning by stamp removed the one copy of the database the previous
+/// version wrote within three restarts. Repeats of one schema are bounded
+/// instead: none is taken while the newest is younger than the database,
+/// and at most two of the schema being copied are kept.
 pub fn backup_before_migrate(data_dir: &Path, now: i64) -> Result<PreMigrate, String> {
+    backup_before_migrate_with(data_dir, now, &|dir| disk_space(dir).map(|(free, _)| free))
+}
+
+fn backup_before_migrate_with(
+    data_dir: &Path,
+    now: i64,
+    free: &dyn Fn(&Path) -> Option<u64>,
+) -> Result<PreMigrate, String> {
     let db = data_dir.join("state.db");
     if !db.is_file() {
         return Ok(PreMigrate::NotNeeded);
@@ -318,8 +337,32 @@ pub fn backup_before_migrate(data_dir: &Path, now: i64) -> Result<PreMigrate, St
     }
     let dir = data_dir.join("backups");
     crate::store::backup::create_private_dir(&dir)?;
-    let needed = db_bytes(&db);
-    if let Some((free, _)) = disk_space(&dir) {
+    let same_schema: Vec<String> = pre_migrate_names(&dir)
+        .into_iter()
+        .filter(|(schema, _, _)| *schema == from.to_string())
+        .map(|(_, _, name)| name)
+        .collect();
+    if let Some(newest) = same_schema.last() {
+        let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        let mut wal = db.as_os_str().to_owned();
+        wal.push("-wal");
+        let copy = dir.join(newest);
+        let written_since = match modified(&copy) {
+            Some(at) => [modified(&db), modified(Path::new(&wal))]
+                .into_iter()
+                .flatten()
+                .any(|t| t >= at),
+            None => true,
+        };
+        if !written_since {
+            return Ok(PreMigrate::AlreadyTaken(copy));
+        }
+    }
+    // The margin the daily keeps (review w03-2): a copy written to the edge
+    // of the volume takes the room the migration's own WAL needs, and the
+    // hub then fails with SQLITE_FULL where it would have migrated.
+    let needed = db_bytes(&db).saturating_add(BACKUP_MARGIN_BYTES);
+    if let Some(free) = free(&dir) {
         if free < needed {
             return Ok(PreMigrate::NoSpace(format!(
                 "{} free under {}, a copy of the database needs about {}",
@@ -331,32 +374,50 @@ pub fn backup_before_migrate(data_dir: &Path, now: i64) -> Result<PreMigrate, St
     }
     let dest = stamped_path(&dir, &format!("{PRE_MIGRATE_PREFIX}-{from}"), now);
     let info = backup_to(&db, &dest)?;
-    prune_pre_migrate(&dir, KEEP_PRE_MIGRATE);
+    // A restart loop on one schema keeps its newest two copies, no more.
+    for name in &same_schema[..same_schema.len().saturating_sub(1)] {
+        if let Err(e) = std::fs::remove_file(dir.join(name)) {
+            tracing::warn!(file = %name, error = %e, "[backup] could not remove a repeated pre-migration copy");
+        }
+    }
     Ok(PreMigrate::Taken(info))
 }
 
-/// Keep the newest `keep` `pre-migrate-<schema>-<stamp>.db` files in `dir`,
-/// newest by the stamp (not the schema: a restored older database migrates
-/// again); remove the rest.
-fn prune_pre_migrate(dir: &Path, keep: usize) {
+/// Keep the newest [`KEEP_PRE_MIGRATE`] pre-migration copies under
+/// `<data_dir>/backups`. For the caller that opened (and so migrated) the
+/// store: until then every copy may be the one to go back to.
+pub fn prune_pre_migrate_copies(data_dir: &Path) {
+    prune_pre_migrate(&data_dir.join("backups"), KEEP_PRE_MIGRATE);
+}
+
+/// `(schema, stamp, name)` for each `pre-migrate-<digits>-<stamp>.db` in
+/// `dir`, oldest stamp first.
+fn pre_migrate_names(dir: &Path) -> Vec<(String, String, String)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+        return Vec::new();
     };
     let prefix = format!("{PRE_MIGRATE_PREFIX}-");
-    // (stamp, name) for `pre-migrate-<digits>-<stamp>.db`.
-    let mut found: Vec<(String, String)> = entries
+    let mut found: Vec<(String, String, String)> = entries
         .flatten()
         .filter_map(|e| e.file_name().into_string().ok())
         .filter_map(|n| {
             let rest = n.strip_prefix(&prefix)?.strip_suffix(".db")?;
             let (schema, stamp) = rest.split_once('-')?;
             (!schema.is_empty() && schema.bytes().all(|b| b.is_ascii_digit()))
-                .then(|| (stamp.to_string(), n.clone()))
+                .then(|| (schema.to_string(), stamp.to_string(), n.clone()))
         })
         .collect();
-    found.sort_unstable();
+    found.sort_unstable_by(|a, b| a.1.cmp(&b.1));
+    found
+}
+
+/// Keep the newest `keep` `pre-migrate-<schema>-<stamp>.db` files in `dir`,
+/// newest by the stamp (not the schema: a restored older database migrates
+/// again); remove the rest.
+fn prune_pre_migrate(dir: &Path, keep: usize) {
+    let found = pre_migrate_names(dir);
     let drop = found.len().saturating_sub(keep);
-    for (_, name) in &found[..drop] {
+    for (_, _, name) in &found[..drop] {
         if let Err(e) = std::fs::remove_file(dir.join(name)) {
             tracing::warn!(file = %name, error = %e, "[backup] could not prune an old pre-migration copy");
         }
@@ -366,34 +427,40 @@ fn prune_pre_migrate(dir: &Path, keep: usize) {
 /// The dailies never pruned to make room for a new one.
 const KEEP_DAILY_FLOOR: usize = 3;
 
-/// The free space under `dir` once the oldest dailies were removed, one at a
-/// time down to [`KEEP_DAILY_FLOOR`], until `needed` fits. Nothing is
-/// removed when it fits already, and nothing when removing every daily
-/// beyond the floor would still not make it fit (review r5-05-1): a skipped
-/// backup must not cost the history it could not add to. `None` when the
-/// volume cannot be read (the copy is then tried, as before).
+/// The free space under `dir` once the oldest dailies were removed, down to
+/// [`KEEP_DAILY_FLOOR`], so that `needed` fits. Nothing is removed when it
+/// fits already, and nothing when removing every daily beyond the floor
+/// would still not make it fit (review r5-05-1): a skipped backup must not
+/// cost the history it could not add to. `None` when the volume cannot be
+/// read (the copy is then tried, as before).
+///
+/// How many go is decided by the files' sizes, not by reading the volume
+/// after each unlink (review w02-4): btrfs and ZFS hand freed space back
+/// later, so a loop that waited for `free` to move deleted down to the
+/// floor and still skipped the backup. When the volume does not show the
+/// room yet, this run is skipped and the next one sees it.
 fn make_room(dir: &Path, needed: u64, free: &dyn Fn() -> Option<u64>) -> Option<u64> {
-    let mut now = free()?;
+    let now = free()?;
     if now >= needed {
         return Some(now);
     }
     let names = daily_names(dir);
     let spare = names.len().saturating_sub(KEEP_DAILY_FLOOR);
-    let reclaimable: u64 = names[..spare]
+    let sizes: Vec<u64> = names[..spare]
         .iter()
-        .filter_map(|n| std::fs::metadata(dir.join(n)).ok())
-        .map(|m| m.len())
-        .sum();
-    if now.saturating_add(reclaimable) < needed {
+        .map(|n| std::fs::metadata(dir.join(n)).map(|m| m.len()).unwrap_or(0))
+        .collect();
+    if now.saturating_add(sizes.iter().sum()) < needed {
         return Some(now);
     }
-    let mut keep = names.len();
-    while now < needed && keep > KEEP_DAILY_FLOOR {
-        keep -= 1;
-        prune_daily(dir, keep);
-        now = free()?;
+    let mut reclaimed = 0u64;
+    let mut remove = 0;
+    while now.saturating_add(reclaimed) < needed && remove < spare {
+        reclaimed = reclaimed.saturating_add(sizes[remove]);
+        remove += 1;
     }
-    Some(now)
+    prune_daily(dir, names.len() - remove);
+    free()
 }
 
 /// Free space kept beyond the copy's size.
@@ -646,9 +713,32 @@ mod tests {
         assert_eq!(make_room(dir.path(), u64::MAX, &|| None), None);
     }
 
+    /// Review w02-4: a volume that hands freed space back later (btrfs,
+    /// ZFS) costs only the dailies whose sizes make the room, not every
+    /// daily down to the floor.
+    #[test]
+    fn a_volume_that_frees_space_later_costs_only_the_dailies_that_fit() {
+        let dir = tempfile::tempdir().unwrap();
+        for day in 1..=KEEP_DAILY {
+            std::fs::write(
+                dir.path().join(format!("daily-202001{day:02}-000000.db")),
+                [0u8; 10],
+            )
+            .unwrap();
+        }
+        let count = || std::fs::read_dir(dir.path()).unwrap().count();
+        // 8 bytes free, and the reading never grows.
+        let stuck = || Some(8u64);
+        assert_eq!(make_room(dir.path(), 13, &stuck), Some(8));
+        assert_eq!(count(), KEEP_DAILY - 1, "one daily of 10 bytes was enough");
+        assert!(!dir.path().join("daily-20200101-000000.db").exists());
+        assert!(dir.path().join("daily-20200102-000000.db").exists());
+    }
+
     /// Review w14-8: a database this build will migrate is copied to
-    /// `pre-migrate-<schema>-<stamp>.db` first, the newest three kept by
-    /// stamp; one already at this build's schema, or none at all, is not.
+    /// `pre-migrate-<schema>-<stamp>.db` first; one already at this build's
+    /// schema, or none at all, is not. The newest three are kept by stamp
+    /// once the store opened (review w03-1), not when the copy is taken.
     #[test]
     fn a_database_about_to_migrate_is_copied_first() {
         let dir = tempfile::tempdir().unwrap();
@@ -679,6 +769,15 @@ mod tests {
         ] {
             std::fs::write(backups.join(name), b"x").unwrap();
         }
+        let listing = || {
+            let mut left: Vec<String> = std::fs::read_dir(&backups)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            left.sort();
+            left
+        };
         let PreMigrate::Taken(info) = backup_before_migrate(&data, now).unwrap() else {
             panic!("an old schema is copied");
         };
@@ -693,14 +792,10 @@ mod tests {
             name.starts_with("pre-migrate-7-2") && name.ends_with(".db"),
             "{name}"
         );
-        let mut left: Vec<String> = std::fs::read_dir(&backups)
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect();
-        left.sort();
+        assert_eq!(listing().len(), 5, "taking a copy removes no older one");
+        prune_pre_migrate_copies(&data);
         assert_eq!(
-            left,
+            listing(),
             vec![
                 "pre-0.6.4-20200101-000000.db".to_string(),
                 "pre-migrate-1-20200103-000000.db".to_string(),
@@ -717,6 +812,107 @@ mod tests {
             backup_before_migrate(&data, now).unwrap(),
             PreMigrate::NotNeeded
         );
+    }
+
+    /// Review w03-1: restarts of a start that failed part-way do not push
+    /// out the first copy. An unchanged database is not copied again, and a
+    /// schema copied over and over keeps two copies.
+    #[test]
+    fn a_restart_loop_keeps_the_first_pre_migration_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let db = data.join("state.db");
+        let set_schema = |v: i64| {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY);
+                 INSERT OR IGNORE INTO schema_version (version) VALUES ({v});"
+            ))
+            .unwrap();
+        };
+        let backups = data.join("backups");
+        let named = |prefix: &str| {
+            std::fs::read_dir(&backups)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with(prefix))
+                .count()
+        };
+        let age = |path: &Path, secs: u64| {
+            let at = std::time::SystemTime::now() - Duration::from_secs(secs);
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(at)
+                .unwrap();
+        };
+        let now = crate::store::now_unix();
+        set_schema(5);
+        age(&db, 3_600);
+        let PreMigrate::Taken(first) = backup_before_migrate(&data, now).unwrap() else {
+            panic!("copied");
+        };
+        // Nothing wrote since: the same copy stands.
+        assert_eq!(
+            backup_before_migrate(&data, now + 1).unwrap(),
+            PreMigrate::AlreadyTaken(first.path.clone())
+        );
+        assert_eq!(named("pre-migrate-5-"), 1);
+        // The migration got to 7 and failed; every restart writes a little.
+        for turn in 0..5 {
+            set_schema(7);
+            // The write itself: `set_schema(7)` writes nothing after the
+            // first turn.
+            rusqlite::Connection::open(&db)
+                .unwrap()
+                .execute_batch(
+                    "CREATE TABLE IF NOT EXISTS restarts (n INTEGER);
+                     INSERT INTO restarts (n) VALUES (1);",
+                )
+                .unwrap();
+            let PreMigrate::Taken(_) = backup_before_migrate(&data, now + 10 + turn).unwrap()
+            else {
+                panic!("a database written since is copied");
+            };
+        }
+        assert!(first.path.exists(), "the previous version's copy is kept");
+        assert_eq!(
+            named("pre-migrate-7-"),
+            2,
+            "repeats of one schema are bounded"
+        );
+    }
+
+    /// Review w03-2: the copy keeps the daily's margin, so it never takes
+    /// the room the migration itself needs.
+    #[test]
+    fn the_pre_migration_copy_leaves_a_margin() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let db = data.join("state.db");
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_version (version INTEGER PRIMARY KEY);
+                 INSERT INTO schema_version (version) VALUES (7);",
+            )
+            .unwrap();
+        }
+        let size = db_bytes(&db);
+        let now = crate::store::now_unix();
+        let tight = move |_: &Path| Some(size + BACKUP_MARGIN_BYTES - 1);
+        assert!(matches!(
+            backup_before_migrate_with(&data, now, &tight).unwrap(),
+            PreMigrate::NoSpace(_)
+        ));
+        let enough = move |_: &Path| Some(size + BACKUP_MARGIN_BYTES);
+        assert!(matches!(
+            backup_before_migrate_with(&data, now, &enough).unwrap(),
+            PreMigrate::Taken(_)
+        ));
     }
 
     #[test]

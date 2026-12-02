@@ -2,12 +2,17 @@
 Description=claude-fleet hub daemon
 After=network-online.target
 Wants=network-online.target
+# Never give up restarting: without this, five quick start failures (the bind
+# address not up yet after a reboot, a mount still missing) leave the unit
+# failed until a person starts it.
+StartLimitIntervalSec=0
 
 [Service]
 User=fleet
 EnvironmentFile=/etc/fleet-hub.env
 ExecStart=/usr/local/bin/fleet-hub serve
 Restart=on-failure
+RestartSec=5
 StateDirectory=fleet-hub
 StateDirectoryMode=0700
 Environment=FLEET_HUB_DATA_DIR=/var/lib/fleet-hub

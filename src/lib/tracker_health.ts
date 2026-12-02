@@ -71,7 +71,7 @@ export const trackersHealth = writable<TrackersHealth | null>(null);
  *  item that blinks out on a hub hiccup would be worse than a stale one. */
 export async function refreshTrackersHealth(): Promise<void> {
   const r = await healthCheck();
-  if (r.ok) {
+  if (r.ok && r.value) {
     trackersHealth.set(r.value.trackers ?? null);
     decideHealth.set(r.value.decide ?? null);
     orgBudgets.set(r.value.org_budgets ?? []);

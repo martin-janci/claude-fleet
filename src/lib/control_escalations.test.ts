@@ -44,6 +44,20 @@ describe('escalations', () => {
     expect(escalations([{ ...asking, turn_seq: 4 }], opts, null, later)).toHaveLength(1);
   });
 
+  // Review w27-4: `turn_seq` moves only when the turn ends.
+  it('Later on one question does not hide the next question of the same turn', () => {
+    const ask = (detail: string) =>
+      row({ id: 2, claude_status: 'blocked', pending_input: { kind: 'permission', question: 'Do you want to proceed?', options: [], detail } });
+    const fetch = ask('Bash(git fetch)');
+    const later = new Set([escalationKey(fetch, 'waiting')]);
+    expect(escalations([fetch], opts, null, later)).toEqual([]);
+    // A row event for the same question (another field moved) stays put off.
+    expect(escalations([{ ...fetch, last_activity_at: 999 }], opts, null, later)).toEqual([]);
+    const push = ask('Bash(git push --force)');
+    expect(push.turn_seq).toBe(fetch.turn_seq);
+    expect(escalations([push], opts, null, later)).toHaveLength(1);
+  });
+
   it('a failed session is a card, after the ones waiting on you', () => {
     const out = escalations([row({ id: 4, tmux_name: 'b', claude_status: 'failed' }), row({ id: 2, tmux_name: 'a', claude_status: 'blocked' })], opts, null, new Set());
     expect(out.map((e) => e.bucket)).toEqual(['waiting', 'stop_failed']);

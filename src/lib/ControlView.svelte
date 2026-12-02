@@ -43,6 +43,12 @@
   function endRight() {
     rawRight = null;
   }
+  // A drag that hides the panel unmounts the handle mid-gesture, so its
+  // pointerup never ends the drag: the running width (the minimum) stayed,
+  // and the next drag snapped the reopened panel to it (review w27-7).
+  $effect(() => {
+    if (!$controlViews.open) rawRight = null;
+  });
 
   // F0.2: which hub, desktop and phone Control is running against.
   onMount(() => {

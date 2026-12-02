@@ -30,7 +30,14 @@ pub struct MirrorStarted {
 struct DesktopLease {
     backend: Arc<FleetBackend>,
     store: Arc<Mutex<Store>>,
+    ssh: Arc<SshClient>,
     id: i64,
+}
+
+/// The holder string a standalone desktop's claim records; on a hub the
+/// inventory says whose the claim is (`claimed_by_you`).
+fn local_holder(backend: &FleetBackend) -> Option<String> {
+    backend.hub().is_none().then(|| Asker::desktop().holder)
 }
 
 #[async_trait::async_trait]
@@ -51,6 +58,17 @@ impl Lease for DesktopLease {
     }
 
     async fn release(&self) {
+        // Only a claim that is still this desktop's (w15-3). A lookup that
+        // fails leaves the claim to lapse on its own rather than risk
+        // clearing another holder's.
+        match device(&self.backend, &self.store, &self.ssh, self.id).await {
+            Ok(d) if mirror::may_release(&d, local_holder(&self.backend).as_deref()) => {}
+            Ok(_) => return,
+            Err(e) => {
+                tracing::warn!(device = self.id, error = %e, "device mirror: the claim was not released (lookup failed)");
+                return;
+            }
+        }
         if let Err(e) = routed::release_debug_device(
             &self.backend,
             &self.store,
@@ -122,13 +140,15 @@ pub async fn start_device_mirror(
     }
     let home = fleet_core::home::home_dir().unwrap_or_default();
     let tools = mirror::tools::find(&|k| std::env::var(k).ok(), &home)?;
-    // A claim counts as already ours only standalone: a paired client's name
-    // is stored locally and can go stale, so hub mode never trusts it.
-    let pre_held = backend.hub().is_none() && mirror::held_by(&d, &Asker::desktop().holder);
+    // Whether the claim is already ours: the inventory says so (the hub's
+    // own word when paired, w15-2; a paired client's name is stored locally
+    // and can go stale, so it is never compared here).
+    let pre_held = mirror::held_by(&d, local_holder(&backend).as_deref());
     let lease = Arc::new(OwnedLease::new(
         Arc::new(DesktopLease {
             backend: backend.inner().clone(),
             store: store.inner().clone(),
+            ssh: ssh.inner().clone(),
             id: d.id,
         }),
         pre_held,

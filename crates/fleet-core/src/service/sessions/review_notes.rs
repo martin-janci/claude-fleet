@@ -202,7 +202,9 @@ pub async fn send(
     // Held until this call answers: a repeat while it types is told so, not
     // `repeat` (its device would drop the drafts of a send that may yet fail).
     let _flight = InFlight::claim(store, args.session_id, &args.client_msg_id)?;
-    let (fresh, stored) = lock(store)?.insert_review_notes(
+    // Stored as "the send did not finish" (review w35-3) until the typing
+    // below answers: a stop in between must not read "Sent".
+    let (fresh, stored) = lock(store)?.insert_review_notes_unsent(
         args.session_id,
         &args.client_msg_id,
         &notes,
@@ -242,6 +244,23 @@ pub async fn send(
     match typed {
         Ok(out) => {
             let mut notes = stored;
+            // The answer is in: what this call returns is no longer the
+            // pessimistic row the insert wrote.
+            for n in &mut notes {
+                n.delivery = None;
+                n.delivery_error = None;
+            }
+            if out.queued_id.is_none() {
+                if let Err(e) = lock(store)
+                    .and_then(|s| s.clear_review_note_queue(args.session_id, &args.client_msg_id))
+                {
+                    tracing::warn!(
+                        session_id = args.session_id,
+                        error = %e.message,
+                        "[review_notes] delivered send not recorded as such"
+                    );
+                }
+            }
             if let Some(kept) = out.queued_id {
                 // Kept for the session's next idle moment: `list` follows that
                 // prompt, so a cancel or a failure does not read "Sent".

@@ -62,7 +62,10 @@
 //!   decode, each another copy the size of the frame, and the connection
 //!   staying up to do it again. So an agent holding a valid per-host token can
 //!   still make the hub buffer up to one ceiling-sized frame per connection it
-//!   opens; it cannot make the hub parse one it did not ask for.
+//!   opens; it cannot make the hub parse one it did not ask for. Chunked
+//!   results (proto 2) add what their pieces hold until the final frame: at
+//!   most `ASSEMBLY_TOTAL_BYTES` per connection, and nothing for a request
+//!   that has timed out.
 
 use super::registry::{AgentHello, AgentRegistry, ConnId};
 use crate::mcp::auth::TokenMode;
@@ -736,6 +739,7 @@ async fn first_hello(
                         os,
                         proto,
                         hook_port,
+                        instance,
                     }) => Ok(AgentHello {
                         agent_version: hello_field(&agent_version),
                         host_name: hello_field(&host_name),
@@ -743,6 +747,8 @@ async fn first_hello(
                         proto,
                         // Port 0 is no port: nothing listens there.
                         hook_port: hook_port.filter(|p| *p != 0),
+                        // Compared, never shown: bounded all the same.
+                        instance: instance.filter(|i| !i.is_empty() && i.len() <= HELLO_FIELD_MAX),
                     }),
                     Ok(other) => Err(format!("the first frame must be hello, got {other:?}")),
                     Err(e) => Err(format!("the first frame did not decode: {e}")),
@@ -970,7 +976,8 @@ async fn read_loop(
     let mut unknown_kinds = fleet_proto::UnknownKinds::new();
     // Pieces of chunked results (proto 2), by request id, until their final
     // `result` — each bounded by that request's own budget.
-    let mut assembly = fleet_proto::Assembly::default();
+    // Together they hold at most [`ASSEMBLY_TOTAL_BYTES`] (review w32-4).
+    let mut assembly = fleet_proto::Assembly::bounded(ASSEMBLY_TOTAL_BYTES);
     loop {
         // A beat that has come due is taken first, before any read, however
         // many frames are waiting: see `Ticker`. Otherwise wait for either.
@@ -1035,10 +1042,16 @@ async fn read_loop(
                 heard = true;
                 match msg {
                     Message::Text(text) => {
-                        let allowance = budgets
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .allowance();
+                        let (allowance, expired) = {
+                            let mut b = budgets.lock().unwrap_or_else(|e| e.into_inner());
+                            (b.allowance(), b.take_expired())
+                        };
+                        // A request that timed out with chunks received and
+                        // no final frame: its pieces go now, not when (if)
+                        // another frame names the id (review w32-4).
+                        for id in expired {
+                            assembly.forget(&id);
+                        }
                         // Lenient: the handshake (`first_hello`) is behind us
                         // here, so a `kind` this build does not know is
                         // skipped, not fatal — see the crate doc. A `kind` it
@@ -1074,24 +1087,25 @@ async fn read_loop(
                                     let b = budgets.lock().unwrap_or_else(|e| e.into_inner());
                                     (b.armed.get(&id).map(|(budget, _)| *budget), b.is_late(&id))
                                 };
-                                if late {
+                                if late || limit.is_none() {
                                     // Its caller already gave up: drop it.
+                                    // An id neither awaited nor recently timed
+                                    // out (past `LATE_DROP_WINDOW`, behind a
+                                    // slow uplink) is dropped too, not a
+                                    // reason to close the connection and fail
+                                    // every request in flight (review w32-1):
+                                    // nothing of it is kept.
                                     assembly.forget(&id);
                                     tracing::debug!(host = %alias, conn = conn_id, id, "[agent] dropping a late result chunk");
-                                } else {
-                                    let pushed =
-                                        match limit {
-                                            None => Err("a result chunk for no request in flight"
-                                                .to_string()),
-                                            Some(limit) => decode_b64(&stdout_b64)
-                                                .and_then(|out| {
-                                                    decode_b64(&stderr_b64).map(|err| (out, err))
-                                                })
-                                                .and_then(|(out, err)| {
-                                                    assembly.push(&id, &out, &err, limit)
-                                                })
-                                                .map_err(|e| e.to_string()),
-                                        };
+                                } else if let Some(limit) = limit {
+                                    let pushed = decode_b64(&stdout_b64)
+                                        .and_then(|out| {
+                                            decode_b64(&stderr_b64).map(|err| (out, err))
+                                        })
+                                        .and_then(|(out, err)| {
+                                            assembly.push(&id, &out, &err, limit)
+                                        })
+                                        .map_err(|e| e.to_string());
                                     if let Err(why) = pushed {
                                         tracing::warn!(
                                             host = %alias, conn = conn_id, why,
@@ -1101,11 +1115,15 @@ async fn read_loop(
                                     }
                                 }
                             }
-                            Ok(Decoded::Frame(AgentFrame::Result { id, .. }))
-                                if budgets
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .is_late(&id) =>
+                            Ok(Decoded::Frame(AgentFrame::Result { id, chunks, .. }))
+                                if {
+                                    let b = budgets.lock().unwrap_or_else(|e| e.into_inner());
+                                    // Late, or the end of a chunked answer
+                                    // nobody awaits (w32-1): its chunks were
+                                    // dropped above, so its count can only
+                                    // disagree.
+                                    b.is_late(&id) || (chunks > 0 && !b.armed.contains_key(&id))
+                                } =>
                             {
                                 // The end of an answer whose caller timed
                                 // out: nobody reads it, and its chunks were
@@ -1251,7 +1269,17 @@ struct Budgets {
     armed: HashMap<String, (usize, Instant)>,
     /// id → (its budget, when it ran out).
     late: HashMap<String, (usize, Instant)>,
+    /// Ids whose time ran out since the read loop last asked
+    /// ([`Budgets::take_expired`]): it forgets their chunks.
+    expired: Vec<String>,
 }
+
+/// The most raw bytes one connection's chunked results may hold together
+/// before their final frames. An honest agent sends one answer's chunks
+/// after another's (its bulk lane is first in, first out), so it holds one
+/// payload at a time; two ceilings leave room for a timed-out answer still
+/// being swept. Past it the chunk is refused and the connection closed.
+const ASSEMBLY_TOTAL_BYTES: usize = 2 * fleet_proto::MAX_PAYLOAD_BYTES;
 
 /// How long a timed-out request's late answer is still recognised (and
 /// dropped quietly).
@@ -1272,6 +1300,11 @@ impl Budgets {
         self.late.remove(id);
     }
 
+    /// The ids [`Budgets::allowance`] found expired since the last call.
+    fn take_expired(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.expired)
+    }
+
     /// Whether `id` timed out here and its answer is no longer awaited.
     fn is_late(&self, id: &str) -> bool {
         !self.armed.contains_key(id) && self.late.contains_key(id)
@@ -1283,8 +1316,12 @@ impl Budgets {
     fn allowance(&mut self) -> usize {
         let now = Instant::now();
         let late = &mut self.late;
+        let expired = &mut self.expired;
         self.armed.retain(|id, (budget, expires)| {
             let live = *expires > now;
+            if !live {
+                expired.push(id.clone());
+            }
             // Only an answer big enough to come in chunks can come late in
             // a frame larger than the floor.
             if !live && *budget > MIN_INBOUND_BYTES && late.len() < LATE_MAX_IDS {
@@ -1554,6 +1591,7 @@ mod tests {
             os: "linux".into(),
             proto,
             hook_port: None,
+            instance: None,
         }
     }
 
@@ -2640,6 +2678,7 @@ mod tests {
             os: "linux".into(),
             proto: fleet_proto::PROTO_VERSION,
             hook_port: None,
+            instance: None,
         };
         send(&mut ws, &hello).await;
         assert!(closed_by_hub(&mut ws).await);
@@ -3116,5 +3155,78 @@ mod tests {
         assert!(!b.is_late("never-sent"));
         b.done("slow");
         assert!(!b.is_late("slow"), "its final result ends it");
+    }
+
+    /// Review w32-1: the tail of an answer nobody awaits (past the late
+    /// window, or after an agent's cancel cut it short) is dropped, not a
+    /// reason to close the connection and fail every request in flight.
+    #[tokio::test]
+    async fn a_chunk_or_chunked_result_for_no_request_is_dropped_not_fatal() {
+        let hub = hub().await;
+        let mut ws = connected(&hub, LAPTOP_TOKEN, "laptop").await;
+        send(
+            &mut ws,
+            &AgentFrame::ResultChunk {
+                id: "forgotten".into(),
+                stdout_b64: encode_b64(b"tail"),
+                stderr_b64: String::new(),
+            },
+        )
+        .await;
+        send(
+            &mut ws,
+            &AgentFrame::Result {
+                id: "forgotten".into(),
+                exit_code: -9,
+                stdout_b64: String::new(),
+                stderr_b64: encode_b64(b"cancelled"),
+                truncated: true,
+                chunks: 3,
+            },
+        )
+        .await;
+        barrier(&mut ws).await;
+        let call = dispatch(&hub, &mut ws, exec("after", None)).await;
+        send(&mut ws, &result_of("after", b"alive", b"")).await;
+        assert_eq!(
+            call.await.unwrap().unwrap(),
+            result_of("after", b"alive", b"")
+        );
+    }
+
+    /// Review w32-4: an expired request is handed to the read loop once, so
+    /// the chunks it had received are forgotten; and a connection's pieces
+    /// have a total, whatever each id's own budget is.
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_request_is_swept_and_the_pieces_have_a_total() {
+        let mut b = Budgets::default();
+        b.arm(
+            "slow".into(),
+            1_000,
+            Instant::now() + Duration::from_secs(10),
+        );
+        b.arm(
+            "live".into(),
+            1_000,
+            Instant::now() + Duration::from_secs(60),
+        );
+        b.allowance();
+        assert!(b.take_expired().is_empty());
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        b.allowance();
+        assert_eq!(b.take_expired(), vec!["slow".to_string()]);
+        b.allowance();
+        assert!(b.take_expired().is_empty(), "handed over once");
+
+        let mut a = fleet_proto::Assembly::bounded(10);
+        a.push("x", &[0; 4], &[0; 2], 100).unwrap();
+        a.push("y", &[0; 4], &[], 100).unwrap();
+        assert!(a.push("z", &[0; 1], &[], 100).is_err(), "past the total");
+        assert_eq!(a.held(), 10);
+        a.forget("x");
+        assert_eq!(a.held(), 4);
+        a.push("z", &[0; 6], &[], 100).unwrap();
+        assert!(a.finish("y", 1).unwrap().is_some());
+        assert_eq!(a.held(), 6);
     }
 }

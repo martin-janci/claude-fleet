@@ -19,6 +19,7 @@ export type RunKind =
   | 'release_note'
   | 'morning_brief'
   | 'brief'
+  | 'task_title'
   | 'watch_summary'
   | 'triage'
   | 'context_help'
@@ -26,7 +27,8 @@ export type RunKind =
   | 'dashboard_summary'
   | 'routine'
   | 'review'
-  | 'support';
+  | 'support'
+  | 'fleet';
 
 /** How it ended, in plain words (`RUN_OUTCOMES`). */
 export type RunOutcome = 'ok' | 'failed' | 'needs_person' | 'nothing_to_do' | 'running';
@@ -213,7 +215,8 @@ export interface PhaseCell {
 
 /**
  * PURE: the phase rail for `steps` of a run that ended `outcome`. A phase
- * with steps is done (failed when one is an error); while the run is
+ * with steps is done (failed when its newest step is an error; `working`
+ * only when the run failed there); while the run is
  * `running` the phase after the newest reached one is live (`working` once
  * the prompt is in); a skipped fire stops at its checks.
  */
@@ -230,7 +233,12 @@ export function phaseRail(steps: RunTraceStep[], outcome: string): PhaseCell[] {
     const mine = by.get(phase) ?? [];
     const tail = mine[mine.length - 1];
     let state: PhaseState = 'todo';
-    if (mine.some((s) => s.kind === 'error')) state = 'failed';
+    // A phase reads by its newest step: an earlier try that failed and a
+    // later one that passed is a phase that passed. A failed tool call in
+    // `working` is counted, not a failed phase, unless the run failed there.
+    const tailFailed = tail?.kind === 'error';
+    const errors = mine.filter((s) => s.kind === 'error').length;
+    if (tailFailed && (phase !== 'working' || (outcome === 'failed' && i === last))) state = 'failed';
     else if (phase === 'checks' && skipped) state = 'skipped';
     else if (mine.length > 0) state = 'done';
     if (running && !skipped) {
@@ -241,7 +249,9 @@ export function phaseRail(steps: RunTraceStep[], outcome: string): PhaseCell[] {
     }
     const ms = mine.reduce((a, s) => a + (s.duration_ms ?? 0), 0);
     const meta =
-      phase === 'working' && mine.length > 0 ? `${mine.length} step${mine.length === 1 ? '' : 's'}${running ? ' so far' : ''}` : (tail?.summary ?? '');
+      phase === 'working' && mine.length > 0
+        ? `${mine.length} step${mine.length === 1 ? '' : 's'}${running ? ' so far' : ''}${errors > 0 ? `, ${errors} failed` : ''}`
+        : (tail?.summary ?? '');
     return { phase, label: PHASE_LABEL[phase], state, meta, ms: ms > 0 ? ms : undefined, count: mine.length };
   });
 }

@@ -25,8 +25,22 @@
   const current = $derived(queue[0] ?? null);
   const busy = $derived(current !== null && $answering.has(current.nonce));
 
+  /** How long a request that took the place of one just answered ignores
+   *  an answer: the second click of a double-click, a held Enter or a
+   *  repeating Esc was meant for the request before it (review w31-2). */
+  const SETTLE_MS = 400;
+  let shownNonce: string | null = null;
+  let settleUntil = 0;
+  $effect.pre(() => {
+    const nonce = current?.nonce ?? null;
+    if (nonce === shownNonce) return;
+    settleUntil = shownNonce !== null && nonce !== null ? Date.now() + SETTLE_MS : 0;
+    shownNonce = nonce;
+  });
+
   async function answer(approved: boolean) {
     if (!current || busy) return;
+    if (current.nonce === shownNonce && Date.now() < settleUntil) return;
     await answerConfirm(current.nonce, approved);
   }
 
@@ -34,6 +48,9 @@
 </script>
 
 {#if current}
+  <!-- Keyed by request: each one is a dialog of its own, so Deny takes the
+       focus again and Approve is never the default for one not yet read. -->
+  {#key current.nonce}
   <!-- Escape / backdrop = Deny: dismissing must never count as approval. -->
   <Modal label="Confirm control-API call" onclose={() => answer(false)} width="440px" testid="mcp-confirm">
     <div class="body">
@@ -64,6 +81,7 @@
       </div>
     </div>
   </Modal>
+  {/key}
 {/if}
 
 <style>

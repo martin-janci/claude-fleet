@@ -36,7 +36,7 @@
     choicesFor,
     defaultChoice,
     dismissReopened,
-    formatIdle,
+    expiresWords,
     freedByResults,
     freedKb,
     groupByReason,
@@ -564,7 +564,7 @@
           {#if c.key}<span class="key">{c.key}{c.item_status ? ` · ${c.item_status}` : ''}</span>{/if}
           {#if c.pr_url}<a class="meta" href={c.pr_url} target="_blank" rel="noreferrer">PR</a>{/if}
           {#if c.expires_at}
-            <span class="meta">expires {formatIdle(c.expires_at - Math.floor(Date.now() / 1000))}</span>
+            <span class="meta">{expiresWords(c.expires_at)}</span>
           {:else}
             <span class="meta" data-testid="tidy-evidence">{tidyEvidence(c)}</span>
           {/if}

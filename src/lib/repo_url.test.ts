@@ -16,6 +16,18 @@ describe('parseRepoUrl', () => {
       'git@github.com:martin-janci/claude-fleet',
       'ssh://git@github.com/martin-janci/claude-fleet.git',
       '  martin-janci/claude-fleet  ',
+      // w17-10: what a browser or a clone dialog hands over.
+      'github.com/martin-janci/claude-fleet',
+      'www.github.com/martin-janci/claude-fleet',
+      'https://www.github.com/martin-janci/claude-fleet',
+      'HTTPS://GitHub.com/martin-janci/claude-fleet',
+      'https://github.com/martin-janci/claude-fleet/tree/main/src',
+      'https://github.com/martin-janci/claude-fleet/pull/12',
+      'https://github.com/martin-janci/claude-fleet?tab=readme',
+      'https://github.com/martin-janci/claude-fleet#readme',
+      'ssh://git@github.com:22/martin-janci/claude-fleet.git',
+      'git@github.com:/martin-janci/claude-fleet.git',
+      'git@GitHub.com:martin-janci/claude-fleet.git',
     ]) {
       expect(parseRepoUrl(input), input).toEqual({
         owner: 'martin-janci',
@@ -59,11 +71,13 @@ describe('parseRepoUrl', () => {
       'owner/re\npo',
       '%2e%2e/repo',
       // URL edge cases that must not be mistaken for github.com.
-      'https://github.com/o/r?x=1',
       'https://user:pw@github.com/o/r',
       'https://github.com.evil.com/o/r',
-      'git@github.com:/o/r',
+      'github.com.evil.com/o/r',
       'https://github.com:443/o/r',
+      'ssh://git@github.com:2222/o/r',
+      'https://github.com/o?x=1',
+      'o/r/tree/main',
     ]) {
       expect(parseRepoUrl(bad), bad).toBeNull();
     }

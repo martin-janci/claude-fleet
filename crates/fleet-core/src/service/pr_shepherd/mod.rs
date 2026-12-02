@@ -101,6 +101,10 @@ pub struct Candidate {
     pub busy: bool,
     pub idle_since: Option<i64>,
     pub is_controller: bool,
+    /// When the PR was last really read (`sessions.pr_checked_at`). A
+    /// failed probe keeps the stored evidence, so without this the
+    /// shepherd acted on a reading of any age (w17-7).
+    pub checked_at: Option<i64>,
 }
 
 impl Candidate {
@@ -125,8 +129,17 @@ impl Candidate {
             busy,
             idle_since: r.idle_since,
             is_controller: controller.is_some_and(|(h, t)| h == &r.host_alias && t == &r.tmux_name),
+            checked_at: r.pr_checked_at,
         })
     }
+}
+
+/// The candidate's PR reading is older than
+/// [`PR_EVIDENCE_STALE_SECS`](crate::service::outcome::PR_EVIDENCE_STALE_SECS).
+/// A reading with no stamp (a row from before the stamp) is not judged old.
+pub(crate) fn stale_reading(c: &Candidate, now: i64) -> bool {
+    c.checked_at
+        .is_some_and(|t| now - t > crate::service::outcome::PR_EVIDENCE_STALE_SECS)
 }
 
 /// What the shepherd does about one episode this tick.
@@ -187,13 +200,32 @@ pub fn plan(
     seen: &Seen,
     now: i64,
 ) -> Vec<Planned> {
-    candidates
+    let mut planned: Vec<Planned> = candidates
         .iter()
         .filter_map(|c| match judge(c, rules, seen, now) {
             Judged::Act(p) => Some(*p),
             _ => None,
         })
-        .collect()
+        .collect();
+    // One nudge per pull request (w17-4): two sessions on the same PR (a
+    // second session in one worktree, or the branch checked out on two
+    // hosts) would both be told to merge the base and push, at once. The
+    // lowest session id is nudged; the others' episodes are recorded.
+    let mut nudged: HashMap<String, i64> = HashMap::new();
+    for p in &planned {
+        if let (Action::Nudge(_), Some(url)) = (&p.action, &p.pr_url) {
+            let first = nudged.entry(url.clone()).or_insert(p.session_id);
+            *first = (*first).min(p.session_id);
+        }
+    }
+    for p in &mut planned {
+        if let (Action::Nudge(_), Some(url)) = (&p.action, &p.pr_url) {
+            if nudged.get(url).is_some_and(|first| *first != p.session_id) {
+                p.action = Action::Record("skipped:other_session".into());
+            }
+        }
+    }
+    planned
 }
 
 /// Pure: [`plan`] for one candidate, saying why when it does nothing.
@@ -221,6 +253,11 @@ pub fn judge(
             condition.as_str(),
             short(&head)
         ));
+    }
+    // A reading that old describes a PR that may have moved since (a
+    // probe that fails keeps the stored one): wait for a fresh one.
+    if stale_reading(c, now) {
+        return Judged::Waiting("its PR reading is too old to act on".into());
     }
     // The worktree is ahead of what GitHub judged: a fix is under way,
     // and this reading is about to be stale.
@@ -295,6 +332,10 @@ pub struct SessionVerdict {
     pub verdict: String,
     /// Why, or what it would do: `nudge`, or the outcome it would record.
     pub detail: String,
+    /// At the `merge` level only: `ready`, or why the merge queue does not
+    /// take its PR (`merge::merge_wait`), e.g. `not_clean: ...` (w17-8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge: Option<String>,
 }
 
 /// `pr_shepherd { action: explain }`: what the next tick would make of
@@ -331,6 +372,7 @@ pub fn explain(s: &Store, now: i64) -> ShepherdExplain {
                 condition: None,
                 verdict: "ignored".into(),
                 detail: "reconcile has no PR reading for it yet".into(),
+                merge: None,
             });
         }
     }
@@ -355,6 +397,12 @@ pub fn explain(s: &Store, now: i64) -> ShepherdExplain {
             condition: condition_of(&c.evidence).map(|k| k.as_str().to_string()),
             verdict: verdict.into(),
             detail,
+            merge: (rules.get(&c.project_id).map(|r| r.level.as_str()) == Some("merge")).then(
+                || {
+                    merge::merge_wait(c, &seen.merges_tried, &seen.last_merge, now)
+                        .unwrap_or_else(|| "ready".into())
+                },
+            ),
         });
     }
     sessions.sort_by_key(|v| v.session_id);
@@ -500,13 +548,28 @@ impl ShepherdExec for RealShepherdExec {
             &merge::view_script(pr_url)?,
             timeout,
         )
-        .await?;
-        if !view.status.success() {
-            return Err(IpcError::new(
-                crate::ipc_error::codes::E_SHELL,
-                String::from_utf8_lossy(&view.stderr).trim().to_string(),
-            ));
-        }
+        .await;
+        // The live read failing (SSH, a timeout, GitHub's 502 or rate
+        // limit) is not a merge that failed: nothing was attempted. A
+        // refusal is retried after `REFUSAL_RETRY_SECS`; an `Err` here was
+        // recorded `failed:` and final for the head, so a green PR waited
+        // for a push that would never come (w17-5).
+        let view = match view {
+            Ok(v) if v.status.success() => v,
+            Ok(v) => {
+                tracing::warn!(
+                    host = %host_alias,
+                    pr = %pr_url,
+                    error = %String::from_utf8_lossy(&v.stderr).trim(),
+                    "[pr_shepherd] the live PR read failed; the merge waits"
+                );
+                return Ok(MergeOutcome::Refused("view_failed".into()));
+            }
+            Err(e) => {
+                tracing::warn!(host = %host_alias, pr = %pr_url, error = %e, "[pr_shepherd] the live PR read failed; the merge waits");
+                return Ok(MergeOutcome::Refused("view_failed".into()));
+            }
+        };
         if let Some(why) = merge::live_refusal(&String::from_utf8_lossy(&view.stdout), head_oid) {
             return Ok(MergeOutcome::Refused(why));
         }

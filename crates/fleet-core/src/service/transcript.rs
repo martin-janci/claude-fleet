@@ -180,7 +180,7 @@ if [ -n "$sp" ] && [ -f "$sp" ]; then f="$sp"; fi
 if [ -z "$f" ]; then
   cwd=''
   if [ -n {tmux_q} ]; then
-    cwd=$(tmux display-message -p -t {tmux_target_q} '#{{pane_current_path}}' 2>/dev/null)
+    cwd=$(tmux -u display-message -p -t {tmux_target_q} '#{{pane_current_path}}' 2>/dev/null)
   fi
   if [ -z "$cwd" ]; then cwd={fallback_q}; fi
   if [ -n "$cwd" ]; then
@@ -1974,6 +1974,20 @@ pub async fn fetch_conversation_for_row(
             }
         };
         if row.claude_session_id.as_deref() == Some(claude_id.as_str()) {
+            // The row knows a 1M window the transcript cannot name (w47-1);
+            // read now, so a window this poll proved a moment ago counts.
+            if let Some(v) = &mut conv.context {
+                let now = s.get_session_by_id(row.id).ok().flatten();
+                let window = crate::service::context::window_for_row(
+                    now.as_ref().unwrap_or(row),
+                    &claude_id,
+                    v.window,
+                );
+                if window != v.window {
+                    v.window = window;
+                    v.pct = ((v.tokens as f64) * 100.0 / (window.max(1) as f64)).round();
+                }
+            }
             if let Some(v) = &conv.context {
                 let _ = s.set_context(row.id, &claude_id, v.tokens, v.window, "transcript", None);
             }
@@ -2674,11 +2688,31 @@ async fn fetch_conversation_as(
 ) -> Result<Conversation, IpcError> {
     let base = conv_read_bytes(args.turns);
     let window = args.turns.max(1);
-    let key = (args.host_alias.clone(), args.claude_session_id.clone());
+    // Keyed by the caller's own narrow budget too (review w02-3): a phone
+    // reading one turn and a desktop reading ten judge "still cut" on
+    // different tails, and under one key each undid the other's hint.
+    let key = (
+        args.host_alias.clone(),
+        args.claude_session_id.clone(),
+        base,
+    );
     // A turn that needed a wider read last time starts there (review
     // r5-04-2): the ladder is not climbed from the bottom on every poll.
     let mut budget = remembered_conv_read(&key).map_or(base, |b| b.max(base));
-    let mut text = read_tail_bytes(&args, budget, ssh).await?;
+    let mut text = match read_tail_bytes(&args, budget, ssh).await {
+        Ok(text) => text,
+        // A remembered wide read that fails (a slow link, the wall clock)
+        // forgets itself and falls back to the narrow one (review w02-2):
+        // otherwise every poll failed until the hub restarted, where the
+        // ladder below serves the cut tail.
+        Err(e) if budget > base => {
+            tracing::debug!(error = %e.message, budget, "[transcript] remembered wide read failed; reading the narrow tail");
+            remember_conv_read(key.clone(), None);
+            budget = base;
+            read_tail_bytes(&args, base, ssh).await?
+        }
+        Err(e) => return Err(e),
+    };
     let mut turns = agent.parse_transcript(&text);
     // A tail cut inside the window's opening turn (or inside one line) is
     // read again wider, so the turn comes back with its prompt and a fixed
@@ -2776,19 +2810,21 @@ fn tail_of(text: &str, bytes: usize) -> &str {
     &text[from..]
 }
 
-/// The wider budget each conversation (host, session id) last needed, in
-/// memory only: a hint, wrong at worst for one read.
-type ConvReads = Mutex<std::collections::HashMap<(String, String), usize>>;
+/// The wider budget each conversation (host, session id) last needed for a
+/// window whose narrow read is the third field, in memory only: a hint,
+/// wrong at worst for one read.
+type ConvReadKey = (String, String, usize);
+type ConvReads = Mutex<std::collections::HashMap<ConvReadKey, usize>>;
 static CONV_READS: std::sync::LazyLock<ConvReads> = std::sync::LazyLock::new(Default::default);
 
 /// Conversations remembered at most; past it the hints are dropped.
 const CONV_READS_MAX: usize = 512;
 
-fn remembered_conv_read(key: &(String, String)) -> Option<usize> {
+fn remembered_conv_read(key: &ConvReadKey) -> Option<usize> {
     CONV_READS.lock().ok()?.get(key).copied()
 }
 
-fn remember_conv_read(key: (String, String), budget: Option<usize>) {
+fn remember_conv_read(key: ConvReadKey, budget: Option<usize>) {
     let Ok(mut reads) = CONV_READS.lock() else {
         return;
     };
@@ -3011,7 +3047,7 @@ mod tests {
             "abc",
             1024,
         );
-        assert!(s.contains("tmux display-message -p -t '=dev-x'\\''; rm -rf /:'"));
+        assert!(s.contains("tmux -u display-message -p -t '=dev-x'\\''; rm -rf /:'"));
         assert!(
             s.contains("sp='/h/.claude/projects/it'\\''s/abc.jsonl'"),
             "{s}"
@@ -5198,9 +5234,16 @@ mod tests {
     /// forgotten again; `tail_of` never splits a character.
     #[test]
     fn a_wider_read_is_remembered_per_conversation() {
-        let key = ("h-r5".to_string(), "sid-r5".to_string());
+        let key = ("h-r5".to_string(), "sid-r5".to_string(), 1usize << 18);
         assert_eq!(remembered_conv_read(&key), None);
         remember_conv_read(key.clone(), Some(CONV_READ_BYTES));
+        assert_eq!(remembered_conv_read(&key), Some(CONV_READ_BYTES));
+        // Review w02-3: another window of the same conversation has its own
+        // hint, and forgetting one leaves the other.
+        let other = (key.0.clone(), key.1.clone(), CONV_READ_BYTES);
+        assert_eq!(remembered_conv_read(&other), None);
+        remember_conv_read(other.clone(), Some(MAX_READ_BYTES));
+        remember_conv_read(other.clone(), None);
         assert_eq!(remembered_conv_read(&key), Some(CONV_READ_BYTES));
         remember_conv_read(key.clone(), None);
         assert_eq!(remembered_conv_read(&key), None);

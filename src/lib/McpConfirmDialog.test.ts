@@ -109,6 +109,36 @@ describe('McpConfirmDialog', () => {
     expect(screen.getByTestId('mcp-confirm-approve')).not.toHaveAttribute('data-autofocus');
   });
 
+  // Review w31-2: the dialog stayed mounted across requests, so the second
+  // click of a double-click (or a held Enter) approved one nobody had read.
+  it('a second click right after an approve does not answer the next request, and Deny takes focus again', async () => {
+    render(McpConfirmDialog);
+    await tick();
+    await emit('mcp:confirm-required', { nonce: 'a', tool: 'kill_session', summary: '', caller: 'master' });
+    await emit('mcp:confirm-required', { nonce: 'b', tool: 'delete_worktree', summary: '', caller: 'master' });
+    await tick();
+    const first = screen.getByTestId('mcp-confirm-approve');
+    first.focus();
+    await fireEvent.click(first);
+    await tick(); await tick();
+    expect(screen.getByTestId('mcp-confirm').textContent).toContain('delete_worktree');
+    // A new dialog for the new request: not the button that was clicked.
+    expect(screen.getByTestId('mcp-confirm-approve')).not.toBe(first);
+    expect(document.activeElement).toBe(screen.getByTestId('mcp-confirm-deny'));
+    await fireEvent.click(screen.getByTestId('mcp-confirm-approve'));
+    await fireEvent.click(screen.getByTestId('mcp-confirm-deny'));
+    await tick(); await tick();
+    expect(inv.mock.calls.filter((c) => c[0] === 'mcp_confirm').map((c) => c[1])).toEqual([{ nonce: 'a', approved: true }]);
+    expect(screen.getByTestId('mcp-confirm').textContent).toContain('delete_worktree');
+    // Once it has been up for a moment it answers as any other.
+    const now = Date.now();
+    const spy = vi.spyOn(Date, 'now').mockReturnValue(now + 1_000);
+    await fireEvent.click(screen.getByTestId('mcp-confirm-approve'));
+    spy.mockRestore();
+    await tick(); await tick();
+    expect(inv.mock.calls.filter((c) => c[0] === 'mcp_confirm').map((c) => c[1])).toContainEqual({ nonce: 'b', approved: true });
+  });
+
   it('keeps the request queued and reports when the verdict fails to land', async () => {
     const { toasts, clearToasts } = await import('./toasts');
     const { get } = await import('svelte/store');

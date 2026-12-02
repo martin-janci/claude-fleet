@@ -129,7 +129,16 @@
     </label>
     <label>
       <span>Host</span>
-      <select data-testid="start-rules-host" bind:value={host}>
+      <!-- The host chosen under Else is left out of that list once it is
+           the rule's own: clear it, or Save sends a fallback the form no
+           longer shows and is refused for it (review w25-10). -->
+      <select
+        data-testid="start-rules-host"
+        bind:value={host}
+        onchange={(e) => {
+          if (fallback !== '' && fallback === e.currentTarget.value) fallback = '';
+        }}
+      >
         <option value="">Its last host</option>
         {#each $hosts as h (h.alias)}
           <option value={h.alias}>{h.alias}</option>

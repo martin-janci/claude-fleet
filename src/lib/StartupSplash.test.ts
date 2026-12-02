@@ -16,6 +16,7 @@ import { sessions } from './sessions';
 import { host, session } from './hosts_fixture';
 import { markStartup, resetStartup, warmStart } from './startup';
 import { leaveOffline, offlineSessions } from './offline';
+import { myPersonId } from './access';
 
 const REMOTE = { ...STANDALONE, remote: true, url: 'fleet.rlt.sk' };
 const splash = () => screen.queryByTestId('startup-splash');
@@ -36,6 +37,7 @@ afterEach(() => {
   leaveOffline();
   offlineSessions.set([]);
   vi.mocked(invoke).mockImplementation(() => Promise.resolve(null));
+  myPersonId.set(null);
 });
 
 async function mount(onhubsettings = vi.fn()) {
@@ -90,6 +92,23 @@ describe('StartupSplash', () => {
     markStartup('done');
     await vi.advanceTimersByTimeAsync(400);
     expect(splash()).toBeNull();
+  });
+
+  // Review w02-5: the count the Needs you pill uses, not a teammate's wait.
+  it("counts only the waits that are the person's own", async () => {
+    hubStatus.set(REMOTE);
+    hubConnection.set({ state: 'connected' });
+    myPersonId.set(1);
+    await mount();
+    hosts.set([host('mac')]);
+    sessions.set([
+      session('mac', 'mine', { claude_status: 'blocked', owner_person_id: 1 }),
+      session('mac', 'theirs', { claude_status: 'blocked', owner_person_id: 2 }),
+    ]);
+    markStartup('backend');
+    markStartup('hosts');
+    await settle();
+    expect(screen.getByTestId('startup-detail').textContent).toBe('2 sessions · 1 need you');
   });
 
   it('a standalone desktop skips the hub stage', async () => {

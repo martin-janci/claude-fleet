@@ -222,6 +222,20 @@ impl Store {
         Ok(failed.is_some())
     }
 
+    /// A claimed prompt that was provably not typed for a reason that is
+    /// not the prompt's: hand it back to the queue with no attempt counted,
+    /// keeping `error` as the reason it still waits (review w01-2: the
+    /// agent had exited; the prompt waits for Restart).
+    pub fn requeue_deferred_prompt(&self, id: i64, error: &str) -> Result<()> {
+        self.conn
+            .prepare_cached(
+                "UPDATE deferred_prompts SET error = ?2, delivered_at = NULL \
+                 WHERE id = ?1 AND failed_at IS NULL",
+            )?
+            .execute(rusqlite::params![id, error])?;
+        Ok(())
+    }
+
     /// A claimed prompt whose typing may have landed (the SSH call timed out
     /// after the paste could have run): failed for good rather than handed
     /// back, so it is never typed twice. `delivered_at` stays: the paste may
@@ -236,6 +250,44 @@ impl Store {
             )?
             .execute(rusqlite::params![id, error, now])?;
         Ok(())
+    }
+
+    /// A claimed prompt is about to be typed (review w35-1). The claim
+    /// alone reads "delivered", so a hub that stopped while the paste was in
+    /// flight left a prompt recorded as sent and never typed. The marker
+    /// lives in `error` until [`Self::mark_deferred_typed`] clears it;
+    /// [`Self::fail_interrupted_deferred_prompts`] reads it at startup.
+    pub fn mark_deferred_typing(&self, id: i64) -> Result<()> {
+        self.conn
+            .prepare_cached(
+                "UPDATE deferred_prompts SET error = ?2 \
+                 WHERE id = ?1 AND delivered_at IS NOT NULL AND failed_at IS NULL",
+            )?
+            .execute(rusqlite::params![id, DEFERRED_TYPING])?;
+        Ok(())
+    }
+
+    /// The typing [`Self::mark_deferred_typing`] announced went through.
+    pub fn mark_deferred_typed(&self, id: i64) -> Result<()> {
+        self.conn
+            .prepare_cached(
+                "UPDATE deferred_prompts SET error = NULL WHERE id = ?1 AND error = ?2",
+            )?
+            .execute(rusqlite::params![id, DEFERRED_TYPING])?;
+        Ok(())
+    }
+
+    /// At startup: every prompt a previous process was still typing when it
+    /// stopped is failed, with the reason. It is then listed as failed (and
+    /// a review-notes send that kept it reads `uncertain`) instead of
+    /// "sent"; it is not typed again, since the paste may have landed.
+    /// Answers how many.
+    pub fn fail_interrupted_deferred_prompts(&self, now: i64) -> Result<usize> {
+        self.conn.execute(
+            "UPDATE deferred_prompts SET failed_at = ?1, attempts = attempts + 1, error = ?2 \
+             WHERE delivered_at IS NOT NULL AND failed_at IS NULL AND error = ?3",
+            rusqlite::params![now, DEFERRED_INTERRUPTED, DEFERRED_TYPING],
+        )
     }
 
     /// Move `from`'s waiting prompts to `to` (a moved session's new row).
@@ -315,6 +367,12 @@ impl Store {
         }
     }
 }
+
+/// `deferred_prompts.error` while a claimed prompt is being typed.
+const DEFERRED_TYPING: &str = "typing";
+/// What a prompt cut off mid-typing is failed with at the next start.
+pub const DEFERRED_INTERRUPTED: &str =
+    "the hub stopped while this was being typed; check the session before sending it again";
 
 /// [`Store::claim_deferred_prompt_in`]'s statement: `?1` the prompt, `?2`
 /// now, `?3` the moment, `?4` now − the hold. One text for the claim and
@@ -456,6 +514,39 @@ mod tests {
             !list.contains("SCAN deferred_prompts"),
             "the listing scans: {list}"
         );
+    }
+
+    /// Review w35-1: a prompt whose typing was in flight when the process
+    /// stopped is failed at the next start and listed; one that was typed,
+    /// or is still waiting, is untouched.
+    #[test]
+    fn a_prompt_cut_off_mid_typing_is_failed_at_startup() {
+        let (s, sid) = store_with_session();
+        let cut = s.insert_deferred_prompt(sid, "cut off", 1).unwrap();
+        assert!(s.claim_deferred_prompt(cut, 2).unwrap());
+        s.mark_deferred_typing(cut).unwrap();
+        let typed = s.insert_deferred_prompt(sid, "typed", 1).unwrap();
+        assert!(s.claim_deferred_prompt(typed, 100_000).unwrap());
+        s.mark_deferred_typing(typed).unwrap();
+        s.mark_deferred_typed(typed).unwrap();
+        let waiting = s.insert_deferred_prompt(sid, "waiting", 1).unwrap();
+        assert!(
+            s.list_deferred_prompts(Some(sid))
+                .unwrap()
+                .iter()
+                .all(|r| r.id != cut),
+            "a claimed prompt reads as delivered until the sweep"
+        );
+        assert_eq!(s.fail_interrupted_deferred_prompts(200_000).unwrap(), 1);
+        assert_eq!(s.fail_interrupted_deferred_prompts(200_001).unwrap(), 0);
+        let listed = s.list_deferred_prompts(Some(sid)).unwrap();
+        let ids: Vec<i64> = listed.iter().map(|r| r.id).collect();
+        assert!(ids.contains(&cut) && ids.contains(&waiting), "{ids:?}");
+        assert!(!ids.contains(&typed), "{ids:?}");
+        let row = s.get_deferred_prompt(cut).unwrap().unwrap();
+        assert_eq!(row.failed_at, Some(200_000));
+        assert_eq!(row.error.as_deref(), Some(DEFERRED_INTERRUPTED));
+        assert_eq!(s.get_deferred_prompt(typed).unwrap().unwrap().error, None);
     }
 
     #[test]

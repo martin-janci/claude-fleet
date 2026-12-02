@@ -112,7 +112,7 @@ Scope says where a value lives: *fleet* is one value for the whole fleet, kept o
 | `gc.bg_idle_secs` | `86400` | seconds, shown in hours, `0` = never | fleet | How long a background agent may sit idle before it is stopped. |
 | `gc.shell_idle_secs` | `604800` | seconds, shown in hours, `0` = never | fleet | How long a shell session may sit inactive before it is killed. |
 | `gc.work_idle_secs` | `0` | seconds, shown in hours, `0` = never | fleet | How long a work session may sit idle before it is removed. A dirty worktree goes through safe remove. |
-| `gc.sweep_interval_secs` | `300` | seconds, `0` = off | fleet | Seconds between garbage-collection sweeps. |
+| `gc.sweep_interval_secs` | `300` | seconds, `0` = off | fleet | Seconds between garbage-collection sweeps. 0 = off: no retention deletes, idle killing or auto-tidy at all. |
 | `gc.external_lost_ttl_secs` | `3600` | seconds, shown in hours, `0` = the next pass | fleet | How long a lost session from outside fleet is kept before it is removed. It can never be resumed; this only rides out a restart. |
 
 ## Projects

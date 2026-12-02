@@ -5,6 +5,7 @@
   // result, and agent steps per session — "per the agent", never a status.
   // `part` splits them around the page's Sessions list: the work above it,
   // the steps below. All text renders as text.
+  import { untrack } from 'svelte';
   import { createWorkTask, decideWorkProposal, isHotPriority, mergeWorkProposal, openDue, priorityLabel } from './work';
   import { duplicateProposal, openTask, readErrorText, type TaskDetail } from './work_view';
   import ProposedBy from './ProposedBy.svelte';
@@ -36,6 +37,18 @@
   let addInput = $state<HTMLInputElement | null>(null);
   $effect(() => {
     if (adding) addInput?.focus();
+  });
+  // One instance serves every task the page shows: an open "+ Add subtask"
+  // with its text, or an error, belongs to the task it was typed on
+  // (review w26-5).
+  let shownFor = untrack(() => detail.task.task_id);
+  $effect(() => {
+    const id = detail.task.task_id;
+    if (id === shownFor) return;
+    shownFor = id;
+    adding = false;
+    newTitle = '';
+    err = null;
   });
 
   async function run<T>(p: Promise<Result<T>>): Promise<Result<T>> {

@@ -529,6 +529,31 @@ fn stat_script_reads_a_tilde_path_from_home() {
     let home = script
         .find(r#""~"/*) p="$HOME/${p#\~/}" ;;"#)
         .expect("the arm");
-    let relative = script.find("*) d=$(tmux display-message").unwrap();
+    let relative = script.find("*) d=$(tmux -u display-message").unwrap();
     assert!(home < relative, "{script}");
+}
+
+/// Review w46-5: a pause nobody ends is ended after `PAUSE_MAX`, so the copy
+/// stops holding its share of the budget until the hub restarts.
+#[tokio::test(start_paused = true)]
+#[allow(clippy::await_holding_lock)]
+async fn a_pause_nobody_ends_times_out() {
+    let _files = files_guard();
+    let s = Store::open_in_memory().unwrap();
+    let row = insert(&s, "web-1", None, 10);
+    control::begin(row.id);
+    assert!(control::set_paused(row.id, true));
+    // Still held a little before the limit.
+    let held = tokio::time::timeout(PAUSE_MAX - PAUSE_POLL * 4, hold_while_paused(row.id)).await;
+    assert!(held.is_err(), "a pause inside the limit keeps waiting");
+    let e = hold_while_paused_for_test(row.id).await;
+    assert_eq!(e.code, codes::E_TIMEOUT);
+    control::clear(row.id);
+}
+
+async fn hold_while_paused_for_test(id: i64) -> IpcError {
+    tokio::time::timeout(PAUSE_MAX * 2, hold_while_paused(id))
+        .await
+        .expect("ends by itself")
+        .unwrap_err()
 }

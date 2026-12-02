@@ -1329,7 +1329,7 @@ pub const SPECS: &[Spec] = &[
         "300",
         Kind::Secs,
         "GC sweep interval",
-        "Seconds between garbage-collection sweeps.",
+        "Seconds between garbage-collection sweeps. 0 = off: no retention deletes, idle killing or auto-tidy at all.",
     )
     .unit(Unit::Seconds)
     .zero("off")

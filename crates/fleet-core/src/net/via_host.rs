@@ -253,7 +253,20 @@ impl HttpTransport for GhCliTransport {
                 cap + 1,
             )
             .await
-            .map_err(|e| ssh_error(&self.host, e))?;
+            .map_err(|e| {
+                // Unlike curl (`--max-time`), `gh api` runs with no clock of
+                // its own, so the SSH wall clock (`req.timeout` + connect)
+                // can be what ends a request GitHub was slow to answer. For
+                // one with a body (a create, a comment) that is "it may have
+                // landed", not "never sent": a `Connect` here was retried
+                // and could post it twice (review w19-7). A read keeps
+                // `Connect` and its retry.
+                if e.code == crate::ipc_error::codes::E_SSH_TIMEOUT && req.body.is_some() {
+                    TransportError::Timeout
+                } else {
+                    ssh_error(&self.host, e)
+                }
+            })?;
         if out.stdout.len() > cap {
             return Err(TransportError::TooLarge(format!(
                 "gh on {} answered more than {} MiB",
@@ -827,6 +840,27 @@ mod tests {
             .await
             .unwrap_err();
         assert!(e.is_unreachable(), "{e}");
+    }
+
+    /// w19-7: `gh` has no clock of its own, so a write the SSH wall clock
+    /// ended may have landed (never retried blind); a read is retried.
+    #[tokio::test(start_paused = true)]
+    async fn a_gh_write_that_outlives_the_ssh_clock_may_have_landed() {
+        let f = FakeSsh::new();
+        f.hanging("devbox");
+        let e = gh(&f)
+            .send(Request::post_json(
+                "https://api.github.com/graphql",
+                &json!({}),
+            ))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, TransportError::Timeout), "{e}");
+        let e = gh(&f)
+            .send(Request::get("https://api.github.com/user"))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, TransportError::Connect(_)), "{e}");
     }
 
     /// `bash -lc` sources the login profile; a greeting it prints lands

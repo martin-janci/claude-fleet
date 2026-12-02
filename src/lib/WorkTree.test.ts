@@ -164,6 +164,22 @@ describe('WorkTree', () => {
     expect(screen.getByTestId('work-review-count').textContent).toBe('4');
   });
 
+  // Review w26-4: `pageOf` dropped the page's facets, so Grouped had no
+  // Sprint / Epic / Type / Label pickers and no names for the search box.
+  it('Grouped keeps the page’s facets: the filter panel offers the Sprint picker', async () => {
+    const { knownWorkFacets } = await import('./work_view');
+    knownWorkFacets.set(null);
+    const base = treeImpl;
+    treeImpl = (a) => ({ ...(base(a) as object), facets: { iterations: [{ name: 'Sprint 24', active: true, count: 9 }] } });
+    render(WorkTree);
+    await flush();
+    expect(get(knownWorkFacets)?.iterations?.[0].name).toBe('Sprint 24');
+    await fireEvent.click(screen.getByTestId('work-filters-open'));
+    await flush();
+    expect(screen.getByTestId('work-filter-sprint')).toBeTruthy();
+    knownWorkFacets.set(null);
+  });
+
   it('New layout: fixed tabs Tasks, Missions and Board, with Review as a count', async () => {
     try {
       render(WorkTree);

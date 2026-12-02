@@ -348,6 +348,19 @@ impl LocalSync {
             }
         }
 
+        // Names this machine's filesystem would fold into one file stay
+        // where they are (review w48-3), counted like any other name the
+        // local side cannot hold.
+        if local::CASE_INSENSITIVE {
+            let clashing =
+                local::case_clashes(rfiles.keys().chain(lscan.files.keys()).chain(base.keys()));
+            for p in clashing {
+                if blocked.insert(p) {
+                    skipped += 1;
+                }
+            }
+        }
+
         // 2. A folder that lost most of its files was wiped or unmounted,
         // not edited: stop before carrying that across.
         let live_base: Vec<&String> = base

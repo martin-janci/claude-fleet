@@ -15,7 +15,7 @@
   // Tracker text and Claude's summaries are third-party text: rendered as
   // Markdown through `MarkdownView` (a data tree, never HTML), so raw markup
   // stays literal text.
-  import { onDestroy } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import { get } from 'svelte/store';
   import { isInactiveAgent, sessions } from './sessions';
   import { insertIntoComposer } from './conversation';
@@ -246,7 +246,26 @@
   $effect(() => {
     const id = taskId;
     if (id === loadedFor) return;
+    const prev = loadedFor;
     loadedFor = id;
+    // This page is one instance for every selected task: what was typed or
+    // refused on one task must not follow the selection to the next (review
+    // w26-5). A comment draft waits under its own task. Following a bare
+    // key to the ticket it became is the same task: everything stays.
+    untrack(() => {
+      const followed = prev !== null && detail?.task.task_id === id && (detail.aliases ?? []).includes(prev);
+      if (followed) return;
+      if (prev !== null) {
+        if (draft.trim()) commentDrafts.set(prev, draft);
+        else commentDrafts.delete(prev);
+      }
+      draft = commentDrafts.get(id) ?? '';
+      commentError = null;
+      statusError = null;
+      attachedNote = null;
+      confirmDelete = null;
+      proposalError = null;
+    });
     detail = null;
     error = null;
     refreshError = null;
@@ -404,6 +423,8 @@
   const timeline = $derived(commentTimeline(detail?.comments ?? [], trackerComments));
   const uncommentBlocked = $derived(hubActionBlocked('delete_work_comment', $hubStatus, $hubConnection));
   let draft = $state('');
+  /** Comment drafts of the tasks this page showed before, by task id. */
+  const commentDrafts = new Map<string, string>();
   let commenting = $state(false);
   let commentError = $state<string | null>(null);
   let confirmDelete = $state<number | null>(null);
@@ -412,8 +433,15 @@
     if (!t || t.item_id == null || commenting || !draft.trim()) return;
     commenting = true;
     commentError = null;
+    const sentFor = taskId;
     const r = await commentOnWork(t.item_id, draft, canPostToTracker && postToTracker);
     commenting = false;
+    if (taskId !== sentFor) {
+      // Another task is shown now: its composer and comments are not this
+      // answer's. A refused comment is still that task's kept draft.
+      if (r.ok) commentDrafts.delete(sentFor);
+      return;
+    }
     if (!r.ok) {
       commentError = readErrorText(r.error);
       return;

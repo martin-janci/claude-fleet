@@ -411,7 +411,7 @@ impl Harness for Codex {
         // pointing there can be deleted under compare-and-swap; Codex's own
         // `.codex/skills/.system` is pruned, it is never fleet's.
         s.push_str(
-            "for d in .agents/skills .codex/skills .codex/agents; do if [ -d \"$d\" ]; then find -L \"$d\" -path .codex/skills/.system -prune -o -type f -exec $H {} + 2>/dev/null; fi; done; ",
+            "for d in .agents/skills .codex/skills .codex/agents; do if [ -d \"$d\" ]; then find -L \"$d\" -path .codex/skills/.system -prune -o -type f ! -name \"*.fleet-bak-*\" ! -name \"*.fleet-tmp\" -exec $H {} + 2>/dev/null; fi; done; ",
         );
         let config_rel: Vec<&str> = CONFIG_FILES
             .iter()

@@ -23,7 +23,10 @@ impl FleetTools {
     ) -> Result<CallToolResult, McpError> {
         audit(
             "auto_switch_account",
-            &format!("enabled={:?}", args.enabled),
+            &format!(
+                "enabled={:?} continue_after={:?}",
+                args.enabled, args.continue_after
+            ),
         );
         // Control's client is bound to the owner, so its write would land
         // on the owner's own answer: sessions resumed under other logins and

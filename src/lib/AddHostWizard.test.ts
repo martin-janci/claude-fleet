@@ -154,6 +154,43 @@ describe('AddHostWizard', () => {
     expect(onNewSession).toHaveBeenCalledWith('mercury');
   });
 
+  // Review w25-4: a draft left mid-pass has a part of the answers.
+  it('runs the checks again when it resumes with only some of them answered', async () => {
+    await toCheckStep();
+    cleanup();
+    const row = db.get('mercury')!;
+    row.checks = row.checks.slice(0, 2);
+    checksRun = [];
+    render(AddHostWizard, { props: { onClose: vi.fn() } });
+    await fireEvent.click(await screen.findByTestId('wizard-resume'));
+    await waitFor(() => expect(checksRun).toHaveLength(6));
+    await waitFor(() => expect((screen.getByTestId('wizard-next') as HTMLButtonElement).disabled).toBe(false));
+  });
+
+  // Review w25-5.
+  it('refuses a fleet name the backend would refuse on the first step, and says why', async () => {
+    render(AddHostWizard, { props: { onClose: vi.fn() } });
+    await fireEvent.click(await screen.findByTestId('wizard-host'));
+    await fireEvent.input(screen.getByTestId('wizard-alias'), { target: { value: 'Mac mini' } });
+    expect(screen.getByTestId('wizard-alias-why').textContent).toContain('may contain only letters');
+    expect((screen.getByTestId('wizard-next') as HTMLButtonElement).disabled).toBe(true);
+    await fireEvent.input(screen.getByTestId('wizard-alias'), { target: { value: 'mac-mini' } });
+    expect(screen.queryByTestId('wizard-alias-why')).toBeNull();
+    expect((screen.getByTestId('wizard-next') as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  // Review w25-6.
+  it('drops the draft saved under an SSH alias the person then changed', async () => {
+    await toCheckStep();
+    expect(db.has('mercury')).toBe(true);
+    await fireEvent.click(screen.getByTestId('wizard-back'));
+    await fireEvent.input(screen.getByTestId('wizard-ssh-alias'), { target: { value: 'mercury2' } });
+    await waitFor(() => expect(db.has('mercury')).toBe(false));
+    await fireEvent.click(screen.getByTestId('wizard-next'));
+    await waitFor(() => expect(db.has('mercury2')).toBe(true));
+    expect(db.has('mercury')).toBe(false);
+  });
+
   it('a different host after going back runs its own checks (r18-A7)', async () => {
     await toCheckStep();
     await fireEvent.click(screen.getByTestId('wizard-back'));

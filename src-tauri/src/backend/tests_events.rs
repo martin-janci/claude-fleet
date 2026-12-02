@@ -2281,3 +2281,63 @@ async fn rows_seen_live_after_a_failed_first_list_are_still_removed_later() {
         "{after:?}"
     );
 }
+
+/// w02-7: a paired desktop's own local workspace links stop when its hub
+/// removes their host. The live frame and a resync's "gone" alias both
+/// reach the window through this sink as `host:removed`.
+#[test]
+fn a_host_the_hub_removes_pauses_this_desktops_workspace_links_to_it() {
+    use fleet_core::store::Store;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Mutex::new(
+        Store::open_with_bus(
+            &dir.path().join("state.db"),
+            Arc::new(fleet_core::events::NoopEventBus),
+        )
+        .unwrap(),
+    ));
+    {
+        let s = store.lock().unwrap();
+        for (host, local) in [("laptop", "/l"), ("mercury", "/m")] {
+            s.conn_ref()
+                .execute(
+                    "INSERT INTO local_workspaces (host_alias, owner, repo, worktree_key, \
+                       remote_path, local_path, created_at) VALUES (?1, 'o', 'r', 'main', '/r', ?2, 1)",
+                    [host, local],
+                )
+                .unwrap();
+        }
+    }
+    let paused = |host: &str| -> i64 {
+        store
+            .lock()
+            .unwrap()
+            .conn_ref()
+            .query_row(
+                "SELECT COUNT(*) FROM local_workspaces \
+                  WHERE host_alias = ?1 AND paused = 1 AND state = 'paused'",
+                [host],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let window = Arc::new(Recorder::default());
+    let sink = PausingSink::new(
+        Arc::clone(&window) as Arc<dyn RemoteEventSink>,
+        Arc::clone(&store),
+    );
+
+    // Any other frame about the host changes nothing.
+    sink.emit_remote("host:probed", json!({ "alias": "laptop" }));
+    assert_eq!(paused("laptop"), 0);
+
+    sink.emit_remote("host:removed", json!({ "alias": "laptop" }));
+    assert_eq!(paused("laptop"), 1, "the link to the removed host stops");
+    assert_eq!(paused("mercury"), 0, "a link to another host keeps running");
+    // The window still hears both frames, in order.
+    assert_eq!(window.names(), vec!["host:probed", "host:removed"]);
+
+    // Again (a resync names it gone once more): nothing left to pause.
+    sink.emit_remote("host:removed", json!({ "alias": "laptop" }));
+    assert_eq!(paused("laptop"), 1);
+}

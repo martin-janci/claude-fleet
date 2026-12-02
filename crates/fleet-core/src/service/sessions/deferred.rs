@@ -337,10 +337,21 @@ where
             && !ahead
             && !held
             && s.claim_deferred_prompt_in(id, now, idle_moment(&row))?;
+        if send_now {
+            // Claimed is not typed (review w35-1): said under the claim's
+            // lock, cleared once the paste returned.
+            s.mark_deferred_typing(id)?;
+        }
         (id, send_now)
     };
     if send_now {
-        if let Err(e) = type_it(row.clone(), body).await {
+        let typed = type_it(row.clone(), body).await;
+        if typed.is_ok() {
+            if let Ok(s) = lock(store) {
+                let _ = s.mark_deferred_typed(id);
+            }
+        }
+        if let Err(e) = typed {
             // The caller sees the error and decides; the row is taken back,
             // not left to be typed again behind its back. One that may have
             // been typed fails instead and keeps the moment it claimed, so
@@ -679,10 +690,15 @@ where
         if !s.claim_deferred_prompt_in(next.id, now, idle_moment(&row))? {
             return Ok(None);
         }
+        // Claimed is not typed (review w35-1).
+        s.mark_deferred_typing(next.id)?;
         (row, next)
     };
     match type_it(row, next.body.clone()).await {
-        Ok(()) => Ok(Some(next)),
+        Ok(()) => {
+            lock(store)?.mark_deferred_typed(next.id)?;
+            Ok(Some(next))
+        }
         Err(e) if maybe_typed(&e) => {
             lock(store)?.fail_deferred_prompt(
                 next.id,
@@ -694,6 +710,26 @@ where
                 prompt = next.id,
                 error = %e.message,
                 "[deferred] typing timed out; not retried"
+            );
+            Err(e)
+        }
+        // The guard read a bare shell: the agent is gone (a crash, an OOM
+        // kill, a failed self-update: no SessionEnd hook said so) and
+        // nothing was typed. The prompt is not at fault, so it keeps its
+        // attempts and waits, and the row says `stopped` as after `/exit`:
+        // `idle_for_prompt` then stops the retries, the list shows the
+        // truth, and the prompt goes out after Restart (review w01-2; it
+        // was failed for good within a minute). Once per prompt: should
+        // the row read idle again with the agent still gone (a shell
+        // prompt that looks like the REPL's), the next refusals count.
+        Err(e) if prompt::agent_exited(&e) && next.error.as_deref() != Some(e.message.as_str()) => {
+            let s = lock(store)?;
+            s.requeue_deferred_prompt(next.id, &e.message)?;
+            s.record_session_end_hook_for_row(session_id)?;
+            tracing::warn!(
+                session_id,
+                prompt = next.id,
+                "[deferred] the agent has exited; the queued prompt waits for Restart"
             );
             Err(e)
         }
@@ -1005,6 +1041,88 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(next.map(|r| r.body).as_deref(), Some("two"));
+    }
+
+    /// Review w01-2: the typing guard found the agent gone (no SessionEnd
+    /// hook said so). The waiting prompt keeps its attempts and the row
+    /// reads `stopped`, so it waits for Restart instead of being used up by
+    /// the backstop within a minute.
+    #[tokio::test]
+    async fn a_prompt_waits_for_restart_when_the_agent_exited_unseen() {
+        let (store, id) = store_with("working");
+        let qid = queue_prompt_with(args(id, "p"), &store, now_unix(), |_, _| async { panic!() })
+            .await
+            .unwrap()
+            .queued_id
+            .unwrap();
+        set_status(&store, id, "idle");
+        fn exited() -> IpcError {
+            IpcError::new(
+                codes::E_INVALID_STATE,
+                "the agent in this session has exited",
+            )
+            .with_details(serde_json::json!({ "agent_exited": true }))
+        }
+        let err = deliver_due_with(&store, id, now_unix(), |_, _| async { Err(exited()) })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, codes::E_INVALID_STATE);
+        {
+            let s = store.lock().unwrap();
+            let p = s.get_deferred_prompt(qid).unwrap().unwrap();
+            assert_eq!((p.attempts, p.failed_at, p.delivered_at), (0, None, None));
+            let row = s.get_session_by_id(id).unwrap().unwrap();
+            assert_eq!(row.claude_status.as_deref(), Some("stopped"));
+        }
+        // Stopped: the backstop leaves it alone, however often it runs.
+        for _ in 0..5 {
+            let out = deliver_due_with(&store, id, now_unix(), |_, _| async {
+                panic!("a stopped row is not typed into")
+            })
+            .await
+            .unwrap();
+            assert!(out.is_none());
+        }
+        // After Restart the row is idle again and the prompt goes out.
+        set_status(&store, id, "idle");
+        let out = deliver_due_with(&store, id, now_unix() + 120, |_, _| async { Ok(()) })
+            .await
+            .unwrap();
+        assert_eq!(out.map(|p| p.id), Some(qid));
+    }
+
+    /// ... and should the row read idle again with the agent still gone,
+    /// the refusals after the first count, so it cannot loop for ever.
+    #[tokio::test]
+    async fn an_exited_agent_read_as_idle_again_uses_the_attempts() {
+        let (store, id) = store_with("working");
+        let qid = queue_prompt_with(args(id, "p"), &store, now_unix(), |_, _| async { panic!() })
+            .await
+            .unwrap()
+            .queued_id
+            .unwrap();
+        fn exited() -> IpcError {
+            IpcError::new(
+                codes::E_INVALID_STATE,
+                "the agent in this session has exited",
+            )
+            .with_details(serde_json::json!({ "agent_exited": true }))
+        }
+        for round in 0..=crate::store::DEFERRED_MAX_ATTEMPTS {
+            set_status(&store, id, "idle");
+            let _ = deliver_due_with(&store, id, now_unix() + round * 120, |_, _| async {
+                Err(exited())
+            })
+            .await;
+        }
+        let p = store
+            .lock()
+            .unwrap()
+            .get_deferred_prompt(qid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.attempts, crate::store::DEFERRED_MAX_ATTEMPTS);
+        assert!(p.failed_at.is_some());
     }
 
     #[tokio::test]

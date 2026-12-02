@@ -820,7 +820,7 @@ files=$(ls -1t "$d"/*/*/*/rollout-*.jsonl 2>/dev/null | head -n {ROLLOUT_SCAN})
     );
     for name in panes {
         s.push_str(&format!(
-            r#"l=$(tmux display-message -p -t {target} '#{{session_created}}	#{{pane_current_path}}' 2>/dev/null)
+            r#"l=$(tmux -u display-message -p -t {target} '#{{session_created}}	#{{pane_current_path}}' 2>/dev/null)
 t=${{l%%	*}}; c=${{l#*	}}
 case "$t" in ''|*[!0-9]*) t=0;; esac
 if [ -n "$c" ]; then

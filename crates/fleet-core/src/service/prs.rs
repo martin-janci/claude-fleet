@@ -123,7 +123,16 @@ fn visible_with_diffstat(
             })
         }
         Some(_) => None,
-        None => (scope.is_unrestricted() || scope.is_sole_person()).then(Extras::default),
+        // The opener's row is gone (the normal end of a session): the PR
+        // stays its opener's person's (w17-3), besides the hub's own reader
+        // and the one person of a one-person hub.
+        None => (scope.is_unrestricted()
+            || scope.is_sole_person()
+            || matches!(
+                (s.pr_opener_person(pr.id)?, scope.person),
+                (Some(o), Some(p)) if o == p
+            ))
+        .then(Extras::default),
     })
 }
 
@@ -235,6 +244,49 @@ mod tests {
             ..PrsArgs::default()
         };
         assert!(list(&st, &all, &bad).is_err(), "list is the only action");
+    }
+
+    fn device_of(st: &Mutex<Store>, person: i64) -> ViewScope {
+        use crate::mcp::auth::{Caller, ClientRef, TokenMode};
+        let caller = Caller {
+            host_alias: None,
+            client: Some(ClientRef {
+                id: 0,
+                name: format!("device-of-{person}"),
+                trusted: true,
+                org_id: None,
+                person_id: Some(person),
+            }),
+            mode: TokenMode::Full,
+            pane: None,
+            is_personal_owner: false,
+            is_fleet_admin: false,
+            api: None,
+        };
+        caller.view_scope(&st.lock().unwrap()).unwrap()
+    }
+
+    /// w17-3: a PR whose opening session's row is deleted stays its
+    /// opener's person's, and nobody else's.
+    #[test]
+    fn a_pr_outlives_its_session_for_the_openers_person() {
+        let st = Mutex::new(Store::open_in_memory().unwrap());
+        {
+            let s = st.lock().unwrap();
+            s.insert_host("trn", None).unwrap();
+            let a = s
+                .upsert_session("a", "trn", None, None, 1, 1, "running", None)
+                .unwrap();
+            s.conn_ref()
+                .execute("UPDATE sessions SET owner_person_id = 7 WHERE id = ?1", [a])
+                .unwrap();
+            seed(&s, 1, "MERGED", a, None, 100);
+            s.delete_session(a).unwrap();
+        }
+        let n = |v: &ViewScope| list(&st, v, &args(None)).unwrap().items.len();
+        assert_eq!(n(&device_of(&st, 7)), 1, "the opener's person keeps it");
+        assert_eq!(n(&device_of(&st, 8)), 0, "another person does not");
+        assert_eq!(n(&ViewScope::internal()), 1);
     }
 
     /// Gap plan G3.10: a row carries its diffstat from the opening

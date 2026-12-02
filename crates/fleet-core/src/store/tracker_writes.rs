@@ -126,6 +126,10 @@ fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TrackerWriteRow> {
     })
 }
 
+/// `tracker_writes.last_error` of a once-only write while it is being sent
+/// ([`Store::mark_tracker_write_sending`]).
+pub const WRITE_SENDING: &str = "sending";
+
 impl Store {
     /// Queue a write, due now. `true` when a row was added; `false` when the
     /// same write is already queued, done or given up.
@@ -207,6 +211,19 @@ impl Store {
                 map_row,
             )
             .optional()?)
+    }
+
+    /// A write that is not idempotent (a comment, a new ticket) is about
+    /// to go out: say so on its row first. A row found still saying it on a
+    /// later pass was sent, or may have been, and its `done` was never
+    /// stored (the hub stopped, the settle failed): it is not sent again
+    /// (w35-2). `false` when the row is no longer pending.
+    pub fn mark_tracker_write_sending(&self, id: i64) -> Result<bool, IpcError> {
+        Ok(self.conn.execute(
+            "UPDATE tracker_writes SET last_error = ?2, updated_at = ?3 \
+             WHERE id = ?1 AND state = 'pending'",
+            rusqlite::params![id, WRITE_SENDING, now_unix()],
+        )? > 0)
     }
 
     /// The write landed.
@@ -362,6 +379,28 @@ impl Store {
             ],
         )?;
         Ok(())
+    }
+
+    /// Give up every pending `op` write of `tracker_id` with `why`, and
+    /// answer their `url`s (for [`Self::emit_comment_write`]). The admin
+    /// turned the op's setting off (review w50-4): a queued create or
+    /// comment would otherwise wait with no reason shown, block a second
+    /// promotion, and be sent whenever the setting is next turned on.
+    pub fn fail_pending_writes(
+        &self,
+        tracker_id: i64,
+        op: &str,
+        why: &str,
+    ) -> Result<Vec<String>, IpcError> {
+        let why: String = why.chars().take(300).collect();
+        let mut stmt = self.conn.prepare(
+            "UPDATE tracker_writes SET state = 'failed', last_error = ?3, updated_at = ?4 \
+             WHERE tracker_id = ?1 AND op = ?2 AND state = 'pending' RETURNING url",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![tracker_id, op, why, now_unix()], |r| {
+            r.get::<_, String>(0)
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Sessions with a PR that hold a live confirmed link to an item of

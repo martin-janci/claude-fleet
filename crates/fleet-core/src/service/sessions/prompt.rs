@@ -86,6 +86,20 @@ pub fn build_send_script(
 /// holds a bare login shell: the agent has exited (review w09-1).
 pub(super) const AGENT_EXITED_STATUS: i32 = 97;
 
+/// The detail key on the `E_INVALID_STATE` a typing script's exit
+/// [`AGENT_EXITED_STATUS`] becomes: proof that the agent is gone and that
+/// nothing was typed ([`agent_exited`]).
+pub(super) const AGENT_EXITED_DETAIL: &str = "agent_exited";
+
+/// Whether `e` is the typing guard's "the agent has exited" refusal.
+pub(super) fn agent_exited(e: &IpcError) -> bool {
+    e.details
+        .as_ref()
+        .and_then(|d| d.get(AGENT_EXITED_DETAIL))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+}
+
 /// The exit status of a typing script that found its own paste already in
 /// the pane: an earlier run of the same script was cut off after the paste.
 pub(super) const ALREADY_PASTED_STATUS: i32 = 98;
@@ -106,14 +120,19 @@ pub(super) const ALREADY_PASTED_STATUS: i32 = 98;
 ///   the fleet launcher (`sh -c '…; exec $SHELL -l'`) and a person's own
 ///   launcher script (`bash run-agent.sh`) carry a word that is not a flag.
 ///
+/// `-c` alone counts too (review w01-4: `-[!-]*c*` needs a letter before the
+/// `c`), and `ps -ww` keeps a long command line whole, so a launcher whose
+/// words after `-c` start with a dash, or that `ps` would cut right after
+/// `-c`, is not read as a bare shell.
+///
 /// A `ps` or `display-message` that fails reads as "not a bare shell": the
 /// guard never refuses on a reading it could not take.
 pub(super) fn agent_exited_guard() -> String {
     format!(
         "pp=\"$(tmux display-message -p -t \"$t\" '#{{pane_pid}}' 2>/dev/null)\"; \
-         if [ -n \"$pp\" ]; then set -f; set -- $(ps -o tpgid= -o args= -p \"$pp\" 2>/dev/null); set +f; \
+         if [ -n \"$pp\" ]; then set -f; set -- $(ps -ww -o tpgid= -o args= -p \"$pp\" 2>/dev/null || ps -o tpgid= -o args= -p \"$pp\" 2>/dev/null); set +f; \
          if [ \"${{1:-}}\" = \"$pp\" ]; then case \"${{2:-}}\" in *sh) shift 2; bare=1; \
-         for a in \"$@\"; do case \"$a\" in -[!-]*c*) bare=0 ;; -*) ;; *) bare=0 ;; esac; done; \
+         for a in \"$@\"; do case \"$a\" in -c|-[!-]*c*) bare=0 ;; -*) ;; *) bare=0 ;; esac; done; \
          if [ \"$bare\" = 1 ]; then exit {AGENT_EXITED_STATUS}; fi ;; esac; fi; fi; "
     )
 }
@@ -289,7 +308,8 @@ async fn run_tmux_script(
             codes::E_INVALID_STATE,
             "the agent in this session has exited, so the prompt was not typed into its \
              shell, force or not; use Restart, or type into the shell in the terminal",
-        ));
+        )
+        .with_details(serde_json::json!({ (AGENT_EXITED_DETAIL): true })));
     }
     // Cut off part-way (review w09-4): the script was run again after its
     // paste, or ssh lost a connection it had made. Either way the body may
@@ -1398,6 +1418,8 @@ mod prompt_tests {
             .await
             .unwrap_err();
         assert_eq!(e.code, codes::E_INVALID_STATE);
+        assert!(agent_exited(&e));
+        assert!(!agent_exited(&IpcError::new(codes::E_INVALID_STATE, "x")));
         for want in ["force or not", "Restart", "terminal"] {
             assert!(e.message.contains(want), "{want}: {}", e.message);
         }

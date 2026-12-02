@@ -427,6 +427,18 @@ impl SshClient {
             "ServerAliveInterval=5".into(),
             "-o".into(),
             "ServerAliveCountMax=2".into(),
+            // The alias is the user's own `~/.ssh/config` block, and fleet's
+            // connection is not their login (review w20-4, what scp and sftp
+            // do): its `LocalForward` / `RemoteForward` would be bound by
+            // fleet's long-lived master (theirs then fails, or fleet's does
+            // under `ExitOnForwardFailure`), a `RemoteCommand` makes every
+            // call exit 255, and `RequestTTY` folds stderr into stdout.
+            "-o".into(),
+            "ClearAllForwardings=yes".into(),
+            "-o".into(),
+            "RemoteCommand=none".into(),
+            "-o".into(),
+            "RequestTTY=no".into(),
         ]);
         opts
     }
@@ -468,8 +480,12 @@ impl SshClient {
                 _ => {}
             }
         }
+        // The attach asks for its terminal itself (`-tt`); the first value
+        // ssh reads for an option wins, so `RequestTTY=no` must not be here.
+        // Nor `BatchMode=yes`: the attach lets ssh ask about an unknown host
+        // key in the terminal.
         opts.chunks(2)
-            .filter(|pair| pair[1] != "BatchMode=yes")
+            .filter(|pair| pair[1] != "RequestTTY=no" && pair[1] != "BatchMode=yes")
             .flatten()
             .cloned()
             .collect()
@@ -2262,6 +2278,21 @@ mod tests {
             probe.contains("ServerAliveInterval=5") && probe.contains("cm-h.sock"),
             "the probe master is unchanged: {probe}"
         );
+        // w20-4: neither inherits the config block's forwards or remote
+        // command; only the probe refuses a TTY (the attach passes `-tt`).
+        for o in [&opts, &probe] {
+            assert!(
+                o.contains("-o ClearAllForwardings=yes") && o.contains("-o RemoteCommand=none"),
+                "{o}"
+            );
+        }
+        assert!(probe.contains("-o RequestTTY=no"), "{probe}");
+        assert!(!opts.contains("RequestTTY"), "{opts}");
+        assert_eq!(
+            opts.split(' ').count() % 2,
+            0,
+            "still -o/value pairs: {opts}"
+        );
     }
 
     #[test]
@@ -2790,6 +2821,16 @@ mod tests {
                 "ssh: connect to host h port 22: No route to host"
             )),
             "a dead host is not a mux failure"
+        );
+        // w20-3: OpenSSH prints this text only before login (sshd at
+        // `MaxStartups`, a deny rule, a host still booting). Nothing ran, no
+        // master died; a retry would double the connections it is shedding.
+        assert!(
+            !is_mux_failure(&out(
+                255,
+                "kex_exchange_identification: Connection closed by remote host"
+            )),
+            "a refused handshake is not a mux failure"
         );
         assert!(
             !is_mux_failure(&out(

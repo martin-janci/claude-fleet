@@ -1186,9 +1186,16 @@ impl<C: SshExec> RemoteTmux<C> {
             Some(tc) => vec![
                 "sh".into(),
                 "-c".into(),
-                quote(&format!("export PATH={}; {script}", quote(&tc.path))),
+                quote(&format!(
+                    "export PATH={}; {TMUX_UTF8}{script}",
+                    quote(&tc.path)
+                )),
             ],
-            None => vec!["bash".into(), "-lc".into(), quote(script)],
+            None => vec![
+                "bash".into(),
+                "-lc".into(),
+                quote(&format!("{TMUX_UTF8}{script}")),
+            ],
         };
         let argv: Vec<&str> = args.iter().map(String::as_str).collect();
         self.client
@@ -1224,6 +1231,19 @@ async fn bounded_local_output(
         )),
     }
 }
+
+/// Put before every script [`RemoteTmux`] runs: each `tmux` in it is then a
+/// UTF-8 client (`-u`), whatever locale the command's environment has.
+///
+/// tmux decides from `LC_ALL` / `LC_CTYPE` / `LANG` of the CLIENT process
+/// whether its output may hold UTF-8, and otherwise replaces every non-ASCII
+/// character in `list-sessions` and `display-message -p` output with `_`
+/// (review w20-2; seen on tmux 3.4). The toolchain path is `sh -c`, which
+/// reads no profile, and sshd often passes no `LANG`: a session named `čaj`
+/// was listed as `_aj`, which no command can target, and a pane in
+/// `~/Dokumenty/Účtovníctvo` was stored with a cwd that does not exist.
+/// A shell function, so the scripts themselves stay as they are.
+pub(crate) const TMUX_UTF8: &str = "tmux() { command tmux -u \"$@\"; }; ";
 
 const SESSIONS_FORMAT: &str = "#{session_name}|#{session_created}|#{session_activity}|#{session_attached}|#{pane_current_path}|#{pane_id}";
 
@@ -1413,7 +1433,7 @@ impl<C: SshExec> TmuxExec for RemoteTmux<C> {
         } else {
             Err(IpcError::new(
                 codes::E_TMUX,
-                String::from_utf8_lossy(&output.stderr).trim().to_string(),
+                new_session_failure(String::from_utf8_lossy(&output.stderr).trim()),
             ))
         }
     }
@@ -1899,37 +1919,50 @@ fn is_no_server_running(stderr: &str) -> bool {
 }
 
 fn parse_sessions(input: &str) -> Vec<TmuxSession> {
-    input
-        .lines()
-        .filter_map(|line| {
-            // Destructure the fixed format off the split iterator — no
-            // per-line `Vec` allocation. The optional 6th field is the pane
-            // id (`%N`); anything else there, or a 7th field, means the line
-            // is malformed (a `|` inside a name or path); reject it.
-            let mut it = line.split('|');
-            let name = it.next()?;
-            let created = it.next()?.parse::<i64>().ok()?;
-            let last_activity = it.next()?.parse::<i64>().ok()?;
-            let attached_int = it.next()?.parse::<i64>().ok()?;
-            let path = it.next()?;
-            let pane_id = match it.next() {
-                None => None,
-                Some(p) if p.starts_with('%') => Some(p.to_string()),
-                Some(_) => return None,
-            };
-            if it.next().is_some() {
-                return None;
-            }
-            Some(TmuxSession {
-                name: name.to_string(),
-                created,
-                last_activity,
-                attached: attached_int > 0,
-                path: PathBuf::from(path),
-                pane_id,
-            })
-        })
-        .collect()
+    input.lines().filter_map(parse_session_line).collect()
+}
+
+/// One [`SESSIONS_FORMAT`] line: `name|created|activity|attached|path[|%pane]`.
+///
+/// The name and the path are free text and either may hold a `|` (tmux
+/// allows it in a session name, and any directory may be called
+/// `build|tmp`), so the line is not split on a fixed field count (review
+/// w20-5: such a line was dropped, the session read as gone, and a host
+/// whose only session it was read as unreachable). The three numbers in the
+/// middle anchor it: the name is what precedes the first run of three
+/// all-digit fields, the path what follows, less a trailing `%N` pane id.
+fn parse_session_line(line: &str) -> Option<TmuxSession> {
+    let parts: Vec<&str> = line.split('|').collect();
+    let num = |s: &str| {
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse::<i64>().ok())
+            .flatten()
+    };
+    // At least: name, three numbers, path.
+    let at = (1..parts.len().saturating_sub(3))
+        .find(|&i| parts[i..i + 3].iter().all(|p| num(p).is_some()))?;
+    let name = parts[..at].join("|");
+    let mut tail = &parts[at + 3..];
+    let pane_id = match tail.split_last() {
+        Some((last, rest))
+            if !rest.is_empty() && last.strip_prefix('%').is_some_and(|n| num(n).is_some()) =>
+        {
+            tail = rest;
+            Some(last.to_string())
+        }
+        _ => None,
+    };
+    if name.is_empty() {
+        return None;
+    }
+    Some(TmuxSession {
+        name,
+        created: num(parts[at])?,
+        last_activity: num(parts[at + 1])?,
+        attached: num(parts[at + 2])? > 0,
+        path: PathBuf::from(tail.join("|")),
+        pane_id,
+    })
 }
 
 /// `parse_sessions` for a SUCCESSFUL `list-sessions`, refusing output that
@@ -2172,7 +2205,28 @@ pub async fn new_session(
         Ok(())
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-        Err(IpcError::new(codes::E_TMUX, stderr.trim()))
+        Err(IpcError::new(
+            codes::E_TMUX,
+            new_session_failure(stderr.trim()),
+        ))
+    }
+}
+
+/// The oldest tmux a session start works on: `new-session -e` is 3.2's.
+pub const MIN_TMUX_FOR_SESSIONS: &str = "3.2";
+
+/// A failed `tmux new-session`'s stderr, with the reason added when it is
+/// tmux's usage text: a tmux older than [`MIN_TMUX_FOR_SESSIONS`] knows no
+/// `new-session -e` and prints only that, which named no cause (review
+/// w20-1: Ubuntu 20.04's 3.0a, Debian 11's 3.1c).
+pub(crate) fn new_session_failure(stderr: &str) -> String {
+    if stderr.contains("usage: new-session") {
+        format!(
+            "{stderr}\n(this host's tmux is older than {MIN_TMUX_FOR_SESSIONS}, which starting a \
+             session needs: `new-session -e`; upgrade tmux on the host)"
+        )
+    } else {
+        stderr.to_string()
     }
 }
 
@@ -2609,10 +2663,41 @@ mod tests {
         let s = parse_sessions(out);
         assert_eq!(s[0].pane_id.as_deref(), Some("%7"));
         assert_eq!(s[1].pane_id, None);
-        // A 7th field is still a malformed line (a `|` in the name).
-        assert!(parse_sessions("a|b|1|2|0|/w|%7").is_empty());
-        // A 6th field that is not a pane id is a `|` inside the path.
-        assert!(parse_sessions("a|1|2|0|/w|x").is_empty());
+    }
+
+    /// w20-1: tmux older than 3.2 answers `new-session -e` with its usage
+    /// text; the error says why.
+    #[test]
+    fn a_new_session_usage_error_names_the_tmux_version_it_needs() {
+        let e = new_session_failure("usage: new-session [-AdDEPX] [-c start-directory]");
+        assert!(e.starts_with("usage: new-session"), "{e}");
+        assert!(e.contains("older than 3.2"), "{e}");
+        assert_eq!(
+            new_session_failure("duplicate session: x"),
+            "duplicate session: x"
+        );
+    }
+
+    /// w20-5: a `|` in the name or in the directory does not hide the
+    /// session (nor, when it is the only one, the host).
+    #[test]
+    fn parse_sessions_keeps_a_pipe_in_a_name_or_a_path() {
+        let s = parse_sessions("a|b|1|2|0|/w|%7\nc|1|2|1|/build|tmp|%8\nd|1|2|0|/w|x\n");
+        assert_eq!(s.len(), 3);
+        assert_eq!(
+            (s[0].name.as_str(), s[0].path.to_str()),
+            ("a|b", Some("/w"))
+        );
+        assert_eq!(s[0].pane_id.as_deref(), Some("%7"));
+        assert_eq!(s[1].path.to_str(), Some("/build|tmp"));
+        assert_eq!(s[1].pane_id.as_deref(), Some("%8"));
+        assert!(s[1].attached);
+        // No pane id (an older shape): the whole tail is the path.
+        assert_eq!((s[2].path.to_str(), &s[2].pane_id), (Some("/w|x"), &None));
+        let only = parse_sessions_checked("a|b|1716000000|1716100000|0|/w|%1\n").unwrap();
+        assert_eq!(only[0].name, "a|b");
+        // Still not a session line.
+        assert!(parse_sessions("a|x|2|0|/w\n|1|2|0|/w\nwarning: a|b\n").is_empty());
     }
 
     #[test]
@@ -4342,6 +4427,11 @@ mod tests {
             body.starts_with("export PATH='/opt/homebrew/bin:/usr/bin'; "),
             "{body}"
         );
+        // w20-2: every tmux in the script is a UTF-8 client.
+        assert!(
+            body.contains("; tmux() { command tmux -u \"$@\"; }; tmux list-sessions"),
+            "{body}"
+        );
         assert!(
             call.script().unwrap().starts_with("tmux list-sessions"),
             "Call::script strips the export prefix"
@@ -4363,6 +4453,9 @@ mod tests {
         let _ = t.list_sessions().await;
         let call = fake.calls_for("h").pop().unwrap();
         assert_eq!(&call.args[..2], &["bash".to_string(), "-lc".to_string()]);
+        let body = crate::ssh_fake::unquote(&call.args[2]).unwrap();
+        assert!(body.starts_with(TMUX_UTF8), "{body}");
+        assert!(call.script().unwrap().starts_with("tmux list-sessions"));
     }
 
     #[tokio::test]

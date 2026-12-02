@@ -3610,3 +3610,72 @@ fn the_plan_first_paragraph_follows_the_brief_and_always_fits() {
     assert_eq!(long.chars().count(), max);
     assert!(long.ends_with(plan));
 }
+
+/// Review w43-1: a ticket of an org is placed among the hosts where its
+/// session would be that org's (or nobody's). The freer login on another
+/// org's host used to win the rank, and the start was then refused as
+/// cross-org while a fitting host stood by.
+#[test]
+fn a_ticket_of_an_org_is_placed_on_a_host_that_fits_its_org() {
+    use crate::service::account_limits::{ready_host, seed_usage};
+    let s = Store::open_in_memory().unwrap();
+    let now = crate::store::now_unix();
+    seed_usage(&s, "mac", None, "acct-me", 5.0, now);
+    seed_usage(&s, "client-vm", None, "acct-client", 60.0, now);
+    ready_host(&s, "mac");
+    ready_host(&s, "client-vm");
+    let personal = s.add_org("Personal", None, false).unwrap().id;
+    let client = s.add_org("Client", None, false).unwrap().id;
+    let nowhere = s.add_org("Nowhere", None, false).unwrap().id;
+    s.set_host_org("mac", Some(personal)).unwrap();
+    s.set_host_org("client-vm", Some(client)).unwrap();
+    let pid = s.upsert_project("acme", "api", "/src/acme/api").unwrap();
+    for (name, host) in [("a", "mac"), ("b", "client-vm")] {
+        s.upsert_session(name, host, Some(pid), None, 1, 1, "running", None)
+            .unwrap();
+    }
+    let placed = |seen: &str, org| placed_host(&s, pid, Some(seen.to_string()), org).map(|p| p.0);
+    // No org on the ticket: headroom decides, as before.
+    assert_eq!(placed("client-vm", None).as_deref(), Some("mac"));
+    assert_eq!(
+        placed("client-vm", Some(client)).as_deref(),
+        Some("client-vm")
+    );
+    assert_eq!(placed("mac", Some(client)).as_deref(), Some("client-vm"));
+    assert_eq!(placed("client-vm", Some(personal)).as_deref(), Some("mac"));
+    // No host fits: the rank is unfiltered and the start's refusal explains.
+    assert_eq!(placed("client-vm", Some(nowhere)).as_deref(), Some("mac"));
+
+    // `suggest_placement { item_id }` leaves the other org's host out and
+    // says why.
+    let item = s
+        .create_native_item(&crate::store::NativeItem {
+            title: "pay",
+            parent_id: None,
+            project_id: None,
+            notes: None,
+        })
+        .unwrap()
+        .id;
+    s.conn_for_test()
+        .execute(
+            "UPDATE work_items SET org_id = ?1 WHERE id = ?2",
+            rusqlite::params![client, item],
+        )
+        .unwrap();
+    let args = crate::service::placement::SuggestArgs {
+        project_id: Some(pid),
+        item_id: Some(item),
+        ..Default::default()
+    };
+    let p = crate::service::placement::suggest(&s, &args, now).unwrap();
+    let hosts: Vec<&str> = p.candidates.iter().map(|c| c.host_alias.as_str()).collect();
+    assert_eq!(hosts, vec!["client-vm"]);
+    assert!(
+        p.excluded
+            .iter()
+            .any(|e| e.host_alias == "mac" && e.host && e.why.contains("another org")),
+        "{:?}",
+        p.excluded
+    );
+}

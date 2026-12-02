@@ -182,6 +182,22 @@ impl Store {
         Ok(live.is_some())
     }
 
+    /// Revoke client token `id` if it is still live; whether it was.
+    pub fn revoke_client_token_id(&self, id: i64) -> Result<bool, crate::ipc_error::IpcError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let n = revoke_client_token_row(&tx, id, now_unix())?;
+        tx.commit()?;
+        Ok(n > 0)
+    }
+
+    /// One client token row by id, live or revoked.
+    pub fn client_token_row(
+        &self,
+        id: i64,
+    ) -> Result<Option<ClientTokenRow>, crate::ipc_error::IpcError> {
+        Ok(get_client_token_by_id(&self.conn, id)?)
+    }
+
     /// Revoke the live token named `name`. `E_NOTFOUND` when there is none.
     ///
     /// The row id is captured BEFORE the update: a name that is paired,
@@ -244,7 +260,7 @@ impl Store {
         displaced: i64,
     ) -> Result<ClientTokenRow, crate::ipc_error::IpcError> {
         let name = name.trim();
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.immediate_transaction()?;
         let live: Option<i64> = tx
             .query_row(
                 "SELECT id FROM client_tokens WHERE name = ?1 AND revoked_at IS NULL",

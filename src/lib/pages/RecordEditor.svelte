@@ -5,6 +5,7 @@
   // its lists change item by item through their own add / remove actions.
   // The page spec lays the fields out in sections; the resource says what
   // each field is.
+  import { untrack } from 'svelte';
   import ConfirmDialog from '../ConfirmDialog.svelte';
   import DestructiveConfirm from '../forms/DestructiveConfirm.svelte';
   import ActionForm from './ActionForm.svelte';
@@ -74,6 +75,8 @@
     actionOptions = () => [],
     run,
     reload,
+    kept,
+    onkeep,
     now = () => Math.floor(Date.now() / 1000),
   }: {
     resource: ResourceType;
@@ -93,6 +96,11 @@
     run: (action: ActionSpec, args: Record<string, unknown>) => Promise<boolean>;
     /** Re-read the list (a custom item changed something). */
     reload: () => void;
+    /** The unsaved edits this record had when the page last remounted the
+     *  editor (a re-read after another action on the record does). */
+    kept?: Record<string, FieldValue>;
+    /** The unsaved edits after each change; null when there are none. */
+    onkeep?: (changed: Record<string, FieldValue> | null) => void;
     /** Unix seconds; injectable for tests. */
     now?: () => number;
   } = $props();
@@ -132,7 +140,29 @@
   ) as Record<string, FieldValue>;
 
   // svelte-ignore state_referenced_locally
-  let draft = $state<Record<string, FieldValue>>({ ...saved });
+  let draft = $state<Record<string, FieldValue>>({ ...saved, ...(kept ?? {}) });
+  // A re-read that leaves the editor mounted (a refused action; review
+  // w29-2) moves the fields the person did not touch to what the hub now
+  // says, and keeps the ones they changed.
+  // svelte-ignore state_referenced_locally
+  let rebasedOn = saved;
+  $effect(() => {
+    const next = saved;
+    const prev = rebasedOn;
+    if (next === prev) return;
+    rebasedOn = next;
+    untrack(() => {
+      const d = { ...draft };
+      let moved = false;
+      for (const k of Object.keys(next)) {
+        if (d[k] === prev[k] && d[k] !== next[k]) {
+          d[k] = next[k];
+          moved = true;
+        }
+      }
+      if (moved) draft = d;
+    });
+  });
   const changed = $derived(
     resource.fields.filter((f) => f.edit && f.type !== 'items' && draft[f.id] !== saved[f.id]),
   );
@@ -161,17 +191,21 @@
 
   let busy = $state(false);
   /** A confirmation waiting on the person: its sentences and what runs. */
-  let asking = $state<{ title: string; messages: string[]; go: () => void } | null>(null);
+  let asking = $state<{ title: string; messages: string[]; go: () => void; cancel: () => void } | null>(null);
 
-  function ask(title: string, messages: string[], go: () => void) {
-    if (messages.length === 0) go();
-    else asking = { title, messages, go };
+  /** Resolves with what `go` did, or false when the person did not confirm. */
+  function ask(title: string, messages: string[], go: () => Promise<boolean>): Promise<boolean> {
+    if (messages.length === 0) return go();
+    return new Promise((resolve) => {
+      asking = { title, messages, go: () => void go().then(resolve), cancel: () => resolve(false) };
+    });
   }
 
-  async function exec(action: ActionSpec, args: Record<string, unknown>) {
+  async function exec(action: ActionSpec, args: Record<string, unknown>): Promise<boolean> {
     busy = true;
-    await run(action, args);
+    const ok = await run(action, args);
     busy = false;
+    return ok;
   }
 
   function apply() {
@@ -184,16 +218,25 @@
         changed.map((f) => ({ f, v: draft[f.id] })),
       ),
     };
-    ask(
+    void ask(
       `Apply changes to ${titleOf(resource, record)}`,
-      changed.flatMap((f) => (f.confirm ? [f.confirm] : [])),
-      () => void exec(update, args),
+      changed.flatMap((f) => (needsConfirm(f) && f.confirm ? [f.confirm] : [])),
+      () => exec(update, args),
     );
   }
 
-  function runItem(action: ActionSpec, item: unknown, params: Record<string, string>) {
+  /** A field's confirm sentence describes leaving its safe side (review
+   *  w29-6): a switch asks only when its new value is not its default, as
+   *  a settings row does. A picked value asks in both directions. */
+  function needsConfirm(f: FieldSpec): boolean {
+    return f.type !== 'bool' || draft[f.id] !== f.default;
+  }
+
+  /** Resolves true once the action went through; false when it was refused
+   *  or not confirmed. */
+  function runItem(action: ActionSpec, item: unknown, params: Record<string, string>): Promise<boolean> {
     const args = buildArgs(action, record, item, params);
-    ask(action.label, action.confirm ? [action.confirm] : [], () => void exec(action, args));
+    return ask(action.label, action.confirm ? [action.confirm] : [], () => exec(action, args));
   }
 
   /** Removing the record asks through the destructive confirm (G1.4): the
@@ -213,7 +256,11 @@
     removing = false;
   }
 
-  const set = (id: string, v: FieldValue) => (draft = { ...draft, [id]: v });
+  function set(id: string, v: FieldValue) {
+    draft = { ...draft, [id]: v };
+    const edits = resource.fields.filter((f) => f.edit && f.type !== 'items' && draft[f.id] !== saved[f.id]);
+    onkeep?.(edits.length ? Object.fromEntries(edits.map((f) => [f.id, draft[f.id]])) : null);
+  }
 
   /** A `settings` row's write: the field's `set` action with the row's key
    *  and the chosen value (`null`: inherit). The list is re-read after. */
@@ -245,7 +292,7 @@
           aria-expanded={a.params.length ? openAction === a.id : undefined}
           onclick={() => {
             if (a.params.length) openAction = openAction === a.id ? null : a.id;
-            else runItem(a, null, {});
+            else void runItem(a, null, {});
           }}>{a.label}</button
         >
       {/each}
@@ -263,9 +310,12 @@
         action={a}
         {busy}
         options={(p) => actionOptions(a, p)}
-        onrun={(params) => {
-          openAction = null;
-          runItem(a, null, params);
+        onrun={async (params) => {
+          // The panel closes once the action went through: a refusal keeps
+          // it open with what was typed (review w29-3).
+          const ok = await runItem(a, null, params);
+          if (ok && openAction === a.id) openAction = null;
+          return ok;
         }} />
     </div>
   {/each}
@@ -587,7 +637,10 @@
   {#if !readonly && changed.length > 0}
     <footer class="apply" data-testid="record-apply-bar">
       <span>{changed.length} unsaved {changed.length === 1 ? 'change' : 'changes'}</span>
-      <button type="button" class="btn btn--quiet" disabled={busy} data-testid="record-discard" onclick={() => (draft = { ...saved })}
+      <button type="button" class="btn btn--quiet" disabled={busy} data-testid="record-discard" onclick={() => {
+          draft = { ...saved };
+          onkeep?.(null);
+        }}
         >Discard</button
       >
       <button type="button" class="btn btn--primary" disabled={busy} data-testid="record-apply" onclick={apply}>Apply</button>
@@ -623,7 +676,11 @@
       asking = null;
       go?.();
     }}
-    oncancel={() => (asking = null)} />
+    oncancel={() => {
+      const cancel = asking?.cancel;
+      asking = null;
+      cancel?.();
+    }} />
 {/if}
 
 <style>

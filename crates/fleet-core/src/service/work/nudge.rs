@@ -34,6 +34,9 @@ pub const NUDGE_AFTER_TURNS: i64 = 3;
 /// a guessing game, and the agent's answer would be worth little.
 pub const MAX_CANDIDATES: usize = 5;
 
+/// Recent local items read for the candidates before the org filter.
+const LOCAL_SCAN_ROWS: usize = 200;
+
 /// The most characters the note may take of the prompt's context.
 pub const NUDGE_MAX_CHARS: usize = 400;
 
@@ -205,13 +208,18 @@ pub(crate) fn candidate_items(
     // The hub's own hook reader, narrowed to that host's orgs: the
     // candidates are tracker items (key and title), and `live_session_ids`
     // is not read here at all.
-    let reader = crate::service::view_scope::ViewScope::internal().with_org(scope);
+    let reader = crate::service::view_scope::ViewScope::internal().with_org(scope.clone());
     for t in tickets_in(s, None, Some("mine"), None, Some(want), &reader)? {
         offer(t.item);
     }
-    // Local items belong to no org, which every scope sees (M5).
-    for item in s.recent_local_work_items(now - RECENT_DAYS * 86_400, want)? {
-        offer(item);
+    // A local item has an org of its own since M14 (`item_org`): the host
+    // is offered its own org's and the unassigned ones, never another
+    // org's (review w50-1). Filtered here, so the read takes more rows
+    // than `want`; an org that cannot be read keeps the item home.
+    for item in s.recent_local_work_items(now - RECENT_DAYS * 86_400, LOCAL_SCAN_ROWS)? {
+        if s.item_org(item.id).is_ok_and(|org| scope.sees_org(org)) {
+            offer(item);
+        }
     }
     out.truncate(want);
     Ok(out)

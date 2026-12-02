@@ -10,7 +10,8 @@
   step in the order it was asked; one that fails to answer stays listed.
 -->
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
+  import { get } from 'svelte/store';
   import QuestionCard from './kit/QuestionCard.svelte';
   import ConfirmAbout from './ConfirmAbout.svelte';
   import { answerConfirm, answering, cardConfirms, dismissConfirm, failedConfirms, hostConfirmCards } from './confirms';
@@ -53,7 +54,51 @@
   /** One answer for every step, oldest first: a step is never approved
    *  ahead of one asked before it. */
   async function answerPlan(approved: boolean) {
-    for (const r of plan ?? []) await answerConfirm(r.nonce, approved);
+    if (settling) return;
+    for (const r of plan ?? []) {
+      const ok = await answerConfirm(r.nonce, approved);
+      // An approval that did not reach the hub stops the ones after it
+      // (review w27-5): the kill of the old session must not go ahead of the
+      // start of its replacement. One the hub no longer holds (expired,
+      // answered elsewhere) is no failure and holds nothing back; Cancel
+      // goes on, as denying the rest is always safe.
+      if (approved && !ok && get(failedConfirms).has(r.nonce)) break;
+    }
+  }
+
+  // Review w27-6. A card takes the keyboard focus when it arrives over an
+  // empty queue, not when it replaces one already on screen (one request
+  // becoming a plan of two, a plan shrinking to one): there the focus, and
+  // the key about to be pressed, belong to what the person was reading.
+  // And when the list grows, the answers hold still for a beat: the button
+  // under the pointer has just changed from "Approve" to "Confirm 2".
+  const SETTLE_MS = 600;
+  let seenCount = 0;
+  let arrived = $state(true);
+  let settling = $state(false);
+  let settleTimer: ReturnType<typeof setTimeout> | undefined;
+  $effect.pre(() => {
+    const n = $cardConfirms.length;
+    untrack(() => {
+      if (n > seenCount) {
+        arrived = seenCount === 0;
+        if (seenCount > 0) {
+          settling = true;
+          clearTimeout(settleTimer);
+          settleTimer = setTimeout(() => (settling = false), SETTLE_MS);
+        }
+      } else if (n < seenCount && n > 0) {
+        arrived = false;
+      }
+      seenCount = n;
+    });
+  });
+  onMount(() => () => clearTimeout(settleTimer));
+  /** A single card's answer; not during the beat either (a key press goes
+   *  through the card's number keys, not the button's `disabled`). */
+  function answerOne(nonce: string, approved: boolean) {
+    if (settling) return;
+    return answerConfirm(nonce, approved);
   }
 
   const planFailed = $derived(plan ? plan.some((r) => $failedConfirms.has(r.nonce)) : false);
@@ -72,12 +117,12 @@
       age={plan[0].asked_at > 0 ? `asked ${shortAge(plan[0].asked_at, nowSec)} ago` : undefined}
       label="The agent's plan needs your OK"
       testid="confirm-plan"
-      enter
+      enter={arrived}
       {mac}
       answers={[
-        { label: `Confirm ${plan.length}`, onselect: () => void answerPlan(true), disabled: planBusy, testid: 'confirm-plan-approve' },
-        { label: 'Cancel', onselect: () => void answerPlan(false), disabled: planBusy, testid: 'confirm-plan-cancel' },
-        ...(planFailed ? [{ label: 'Dismiss', onselect: dismissPlan, disabled: planBusy, testid: 'confirm-plan-dismiss' }] : []),
+        { label: `Confirm ${plan.length}`, onselect: () => void answerPlan(true), disabled: planBusy || settling, testid: 'confirm-plan-approve' },
+        { label: 'Cancel', onselect: () => void answerPlan(false), disabled: planBusy || settling, testid: 'confirm-plan-cancel' },
+        ...(planFailed ? [{ label: 'Dismiss', onselect: dismissPlan, disabled: planBusy || settling, testid: 'confirm-plan-dismiss' }] : []),
       ]}
     >
       <ol class="steps" data-testid="confirm-plan-steps">
@@ -103,11 +148,11 @@
         detail={r.about ? undefined : detail(r)}
         label="The agent needs your OK"
         testid="confirm-card"
-        enter
+        enter={arrived}
         {mac}
         answers={[
-          { label: 'Approve', onselect: () => void answerConfirm(r.nonce, true), disabled: busy, testid: 'confirm-card-approve' },
-          { label: 'Deny', onselect: () => void answerConfirm(r.nonce, false), disabled: busy, testid: 'confirm-card-deny' },
+          { label: 'Approve', onselect: () => void answerOne(r.nonce, true), disabled: busy || settling, testid: 'confirm-card-approve' },
+          { label: 'Deny', onselect: () => void answerOne(r.nonce, false), disabled: busy || settling, testid: 'confirm-card-deny' },
           ...(failed !== undefined ? [{ label: 'Dismiss', onselect: () => dismissConfirm(r.nonce), disabled: busy, testid: 'confirm-card-dismiss' }] : []),
         ]}
       >

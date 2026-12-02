@@ -202,6 +202,70 @@ fn a_keyless_or_stale_local_item_is_not_a_candidate() {
     );
 }
 
+/// Review w50-1: a local item has its own org (M14). The note is read by
+/// the Claude on the row's host, so another org's task is never named in it.
+#[test]
+fn a_local_item_of_another_org_is_not_offered() {
+    let (s, row) = fixture(&[
+        ("PAY-7", "Refund"),
+        ("TASK-12", "Acme: rotate prod DB credentials"),
+    ]);
+    let a = s.add_org("acme", None, false).unwrap();
+    let b = s.add_org("beta", None, false).unwrap();
+    s.set_host_org("h", Some(b.id)).unwrap();
+    let theirs = s.work_item_by_key("TASK-12").unwrap().unwrap();
+    s.set_local_item_org(theirs.id, Some(a.id)).unwrap();
+    let t = nudge(&s, &row).expect("the unassigned item is still offered");
+    assert!(t.contains("PAY-7"), "{t}");
+    assert!(!t.contains("TASK-12") && !t.contains("Acme"), "{t}");
+
+    // The host's own org's item is offered.
+    s.set_local_item_org(theirs.id, Some(b.id)).unwrap();
+    assert!(nudge(&s, &row).unwrap().contains("TASK-12"));
+}
+
+/// Review w50-2: only open work is a candidate. Done, archived, undecided
+/// proposals and a mission's own tasks neither appear nor count toward the
+/// "too many" silence.
+#[test]
+fn finished_archived_proposed_and_mission_items_are_not_candidates() {
+    let mut items: Vec<(String, String)> = (1..=8)
+        .map(|i| (format!("MIS-{i}"), format!("mission task {i}")))
+        .collect();
+    items.extend(
+        [
+            ("PAY-1", "open"),
+            ("PAY-2", "done"),
+            ("PAY-3", "archived"),
+            ("PAY-4", "proposed"),
+        ]
+        .map(|(k, t)| (k.to_string(), t.to_string())),
+    );
+    let refs: Vec<(&str, &str)> = items
+        .iter()
+        .map(|(k, t)| (k.as_str(), t.as_str()))
+        .collect();
+    let (s, row) = fixture(&refs);
+    let c = s.conn_for_test();
+    // No foreign keys for this statement: the column is what the query
+    // reads, and a mission row is not needed to prove it.
+    c.execute_batch(
+        "PRAGMA foreign_keys = OFF; \
+         UPDATE work_items SET orchestration_project_id = 1 WHERE key LIKE 'MIS-%'; \
+         UPDATE work_items SET status_category = 'done' WHERE key = 'PAY-2'; \
+         UPDATE work_items SET proposal_state = 'proposed' WHERE key = 'PAY-4'; \
+         PRAGMA foreign_keys = ON;",
+    )
+    .unwrap();
+    let archived = s.work_item_by_key("PAY-3").unwrap().unwrap();
+    s.set_item_archived(archived.id, true).unwrap();
+    let t = nudge(&s, &row).expect("one open item: it fires");
+    assert!(t.contains("PAY-1"), "{t}");
+    for gone in ["PAY-2", "PAY-3", "PAY-4", "MIS-"] {
+        assert!(!t.contains(gone), "{gone} in {t}");
+    }
+}
+
 #[test]
 fn a_conversation_fleet_does_not_know_is_never_nudged() {
     let (s, row) = fixture(&[("PAY-7", "Refund")]);

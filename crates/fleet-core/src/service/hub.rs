@@ -213,11 +213,30 @@ impl HubBase {
     }
 
     /// The authority part (`host[:port]`), for the Host allowlist.
+    ///
+    /// Written as clients send it in `Host` (review w19-2): without a port
+    /// that is its scheme's default (`https://hub:443` is `Host: hub` from a
+    /// browser and from the desktop, and an allowlist entry with a port
+    /// never matches a `Host` without one), and with a bracketed IPv6
+    /// address in its canonical form.
     pub fn host(&self) -> String {
-        self.url
-            .trim_start_matches("https://")
-            .trim_start_matches("http://")
-            .to_string()
+        let (default_port, authority) = match self.url.strip_prefix("https://") {
+            Some(a) => (":443", a),
+            None => (":80", self.url.trim_start_matches("http://")),
+        };
+        // An IPv6 literal's own colons are inside the brackets.
+        let host_end = authority.rfind(']').map_or(0, |i| i + 1);
+        let (host, port) = match authority[host_end..].rfind(':') {
+            Some(i) => authority.split_at(host_end + i),
+            None => (authority, ""),
+        };
+        let host = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .and_then(|h| h.parse::<std::net::Ipv6Addr>().ok())
+            .map_or_else(|| host.to_string(), |ip| format!("[{ip}]"));
+        let port = if port == default_port { "" } else { port };
+        format!("{host}{port}")
     }
 }
 
@@ -298,6 +317,12 @@ pub fn retire_local_host(s: &Store, now: i64) -> Result<usize, String> {
     let local_host = crate::service::projects::LOCAL_HOST;
     let hosts = s.list_hosts().map_err(|e| format!("list hosts: {e}"))?;
     if let Some(local) = hosts.iter().find(|h| h.alias == local_host) {
+        if !local.hidden {
+            // Remembered, so [`restore_local_host`] can tell fleet's hide
+            // from a person's own (review w50-5).
+            s.set_setting(SETTING_LOCAL_RETIRED, "1")
+                .map_err(|e| format!("note the hidden local host: {e}"))?;
+        }
         s.set_host_hidden(local_host, true)
             .map_err(|e| format!("hide the local host: {e}"))?;
         if local.reachable {
@@ -313,6 +338,52 @@ pub fn retire_local_host(s: &Store, now: i64) -> Result<usize, String> {
     }
     retire_local_sessions(s, now)
         .map_err(|e| format!("retire the local host's sessions: {}", e.message))
+}
+
+/// Set (`1`) while the `local` row is hidden because [`retire_local_host`]
+/// hid it, not a person. Fleet's own bookkeeping, not a setting anyone edits.
+pub const SETTING_LOCAL_RETIRED: &str = "hub.local_retired";
+
+/// What [`restore_local_host`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalRestore {
+    /// The row is listed (or there is none): nothing to do.
+    Visible,
+    /// Fleet had hidden it and has now un-hidden it; the next reconcile
+    /// pass probes it.
+    Unhidden,
+    /// It is hidden and fleet has no record of hiding it: a person's Hide,
+    /// or a hub retired before the record existed. Left alone.
+    StillHidden,
+}
+
+/// The other direction of [`retire_local_host`], for a process whose local
+/// host is on again (review w50-5): a `local` row fleet hid comes back, so
+/// Hosts lists it, New session offers it and reconcile probes it. A row a
+/// person hid stays hidden. Idempotent.
+pub fn restore_local_host(s: &Store) -> Result<LocalRestore, String> {
+    let local_host = crate::service::projects::LOCAL_HOST;
+    let retired = s
+        .get_setting(SETTING_LOCAL_RETIRED)
+        .map_err(|e| format!("read the hidden local host's note: {e}"))?
+        .is_some();
+    let hidden = s
+        .get_host_row(local_host)
+        .map_err(|e| format!("read the local host: {e}"))?
+        .is_some_and(|h| h.hidden);
+    if retired {
+        if hidden {
+            s.set_host_hidden(local_host, false)
+                .map_err(|e| format!("unhide the local host: {e}"))?;
+        }
+        s.delete_setting(SETTING_LOCAL_RETIRED)
+            .map_err(|e| format!("clear the hidden local host's note: {e}"))?;
+    }
+    Ok(match (hidden, retired) {
+        (false, _) => LocalRestore::Visible,
+        (true, true) => LocalRestore::Unhidden,
+        (true, false) => LocalRestore::StillHidden,
+    })
 }
 
 /// The `lost_reason` of a session a hub without a local host retired.

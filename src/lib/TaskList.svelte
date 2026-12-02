@@ -11,6 +11,7 @@
   import { get } from 'svelte/store';
   import { viewKey } from './shortcuts';
   import { createWorkTask, onWorkChangedDebounced } from './work';
+  import { push } from './toasts';
   import {
     openTask,
     readErrorText,
@@ -98,17 +99,18 @@
   );
 
   let seq = 0;
-  async function load() {
+  /** Resolves true when this read is the one now shown. */
+  async function load(): Promise<boolean> {
     const mine = ++seq;
     const filters = { ...get(workViewFilters), archived: true };
     const key = JSON.stringify(filters);
     const r = await workTree({ filters, limit: 200, per_task: 3 });
-    if (mine !== seq) return;
+    if (mine !== seq) return false;
     loaded = true;
     if (!r.ok) {
       if (shownKey === key && !error) refreshError = r.error;
       else error = r.error;
-      return;
+      return false;
     }
     error = null;
     refreshError = null;
@@ -123,6 +125,7 @@
       groups: Array.isArray(r.value?.groups) ? r.value.groups : [],
       trackers: Array.isArray(r.value?.trackers) ? r.value.trackers : [],
     });
+    return true;
   }
 
   let lastFilters = JSON.stringify(get(workViewFilters));
@@ -156,8 +159,18 @@
       return;
     }
     actionError = null;
-    addTitle = '';
-    void load();
+    // Only what was sent: text typed while the create ran stays.
+    if (addTitle.trim() === title) addTitle = '';
+    const taskId = `item:${r.value.id}`;
+    // A task the filters hide must not vanish without a word, or the
+    // person adds it again (review w26-8).
+    if ((await load()) && !more && !read.some((t) => t.task_id === taskId)) {
+      push({
+        kind: 'info',
+        message: 'Task created; hidden by the current filters.',
+        action: { label: 'Open', run: () => openTask(taskId) },
+      });
+    }
   }
 
   /** The task rows in the order they show: To do, Doing, then Done when

@@ -215,3 +215,55 @@ fn run_answers_each_action_and_purge_forgets_old_wizards() {
     .unwrap();
     assert_eq!(gone, json!([]));
 }
+
+/// A device of `person` bound to an org that reads its own org only
+/// (`bound_sees_unassigned` off), and one that proves no person (w44-5).
+fn bound_device(store: &Mutex<Store>, person: Option<i64>) -> ViewScope {
+    let s = lock(store).unwrap();
+    let org = person.map(|_| {
+        let org = s.add_org("Bound Co", None, false).unwrap().id;
+        s.set_org_bound_sees_unassigned(org, false).unwrap();
+        org
+    });
+    Caller {
+        api: None,
+        host_alias: None,
+        client: Some(ClientRef {
+            id: 99,
+            name: "bound".into(),
+            trusted: true,
+            org_id: org,
+            person_id: person,
+        }),
+        mode: TokenMode::Full,
+        pane: None,
+        is_personal_owner: false,
+        is_fleet_admin: false,
+    }
+    .view_scope(&s)
+    .unwrap()
+}
+
+#[test]
+fn a_bound_device_reads_back_its_own_wizard_and_nobody_saves_none() {
+    let st = store();
+    let (ada, _) = people(&st);
+    let phone = bound_device(&st, Some(ada));
+    let saved = save(&st, &phone, &save_args("add_project", 2, json!({})), None).unwrap();
+    assert_eq!(saved.person_id, Some(ada));
+    assert_eq!(
+        get(&st, &phone, "add_project", "").unwrap().unwrap().step,
+        2
+    );
+    assert_eq!(list(&st, &phone, None).unwrap().len(), 1);
+    // Her unbound desktop shows the same row.
+    let desk = device(&st, ada, "Ada's Mac");
+    assert_eq!(list(&st, &desk, None).unwrap().len(), 1);
+    assert!(clear(&st, &phone, "add_project", "").unwrap());
+
+    // A device that proves no person writes no row of fleet's own.
+    let nobody = bound_device(&st, None);
+    let err = save(&st, &nobody, &save_args("add_project", 1, json!({})), None).unwrap_err();
+    assert_eq!(err.code, crate::ipc_error::codes::E_FORBIDDEN);
+    assert!(lock(&st).unwrap().wizard_states(None).unwrap().is_empty());
+}

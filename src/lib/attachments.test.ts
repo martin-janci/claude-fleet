@@ -172,6 +172,12 @@ describe('fmtBytes', () => {
   it('reads like a person wrote it', () => {
     expect(fmtBytes(512)).toBe('512 B');
     expect(fmtBytes(1024 * 1024)).toBe('1.0 MB');
+    // Review w30-7: the unit is chosen on the rounded value.
+    expect(fmtBytes(1_048_575)).toBe('1.0 MB');
+    expect(fmtBytes(1_047_000)).toBe('1022 KB');
+    expect(fmtBytes(1_073_741_823)).toBe('1.00 GB');
+    expect(fmtBytes(Number.NaN)).toBe('');
+    expect(fmtBytes(-1)).toBe('');
     expect(fmtBytes(14.2 * 1024 * 1024)).toBe('14.2 MB');
   });
 });

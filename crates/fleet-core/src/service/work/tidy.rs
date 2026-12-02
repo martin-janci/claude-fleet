@@ -123,6 +123,10 @@ struct Snapshot {
     controller: Option<(String, String)>,
     operator: Option<(String, String)>,
     reachable: HashSet<String>,
+    /// Sessions with a queued or Send later prompt still waiting: never a
+    /// candidate, never acted on (review w11-4; the kill deleted the prompt
+    /// with the row).
+    queued: HashSet<i64>,
     cfg: TidyConfig,
 }
 
@@ -134,12 +138,22 @@ impl Snapshot {
             controller: s.get_controller().ok().flatten(),
             operator: crate::service::operator::operator_ref(&s)
                 .map(|r| (r.host_alias, r.tmux_name)),
-            reachable: s
-                .list_hosts()
+            // The idle killer's rule (review w11-3): a hidden host's
+            // sessions, and `local`'s where this hub has no local host, are
+            // never a target. Reconcile skips such a host, so its
+            // `reachable` and its rows' idle stamps are frozen.
+            reachable: crate::service::hosts::active_hosts(
+                s.list_hosts().unwrap_or_default(),
+                crate::service::hub::local_host_enabled(),
+            )
+            .into_iter()
+            .filter(|h| h.reachable)
+            .map(|h| h.alias)
+            .collect(),
+            queued: s
+                .sessions_with_deferred_prompts()
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|h| h.reachable)
-                .map(|h| h.alias)
                 .collect(),
             cfg: tidy_config(&s),
         })
@@ -155,7 +169,16 @@ impl Snapshot {
     }
 
     fn plan(&self, now: i64) -> Vec<TidyCandidate> {
-        planner::plan_tidy(&self.sessions, &self.cfg, &self.ctx(now))
+        let mut plan = planner::plan_tidy(&self.sessions, &self.cfg, &self.ctx(now));
+        plan.retain(|c| !self.queued.contains(&c.session_id));
+        plan
+    }
+
+    /// Why `s` is not acted on now, or `None`: [`planner::protection`] and
+    /// a prompt queued for it.
+    fn protection(&self, s: &TidySession, now: i64) -> Option<&'static str> {
+        planner::protection(s, &self.ctx(now))
+            .or_else(|| self.queued.contains(&s.row.id).then_some("queued_prompt"))
     }
 
     /// Another live session shares this one's worktree: a work session, or a
@@ -373,6 +396,31 @@ fn record(store: &Mutex<Store>, s: &TidySession, detail: &str) {
     }
 }
 
+/// Refuse when session `id` is, read afresh, protected or no longer running
+/// (review w11-2).
+fn still_unprotected(store: &Mutex<Store>, id: i64, now: i64) -> Result<(), IpcError> {
+    let fresh = Snapshot::take(store)?;
+    let Some(s) = fresh.sessions.iter().find(|s| s.row.id == id) else {
+        return Err(IpcError::new(
+            codes::E_NOTFOUND,
+            format!("session {id} not found"),
+        ));
+    };
+    if s.row.status != "running" {
+        return Err(IpcError::new(
+            codes::E_INVALID,
+            "the session is not running (nothing to kill)",
+        ));
+    }
+    match fresh.protection(s, now) {
+        Some(why) => Err(IpcError::new(
+            codes::E_INVALID,
+            format!("protected ({why}): tidy-up never acts on it"),
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Kill a session the tidy way. See the module doc for the rules.
 async fn tidy_kill(
     store: &Mutex<Store>,
@@ -381,6 +429,7 @@ async fn tidy_kill(
     s: &TidySession,
     label: &str,
     require_clean: bool,
+    now: i64,
 ) -> Result<&'static str, IpcError> {
     let r = &s.row;
     if r.status != "running" {
@@ -435,6 +484,10 @@ async fn tidy_kill(
             "no tracked worktree fleet can inspect: archive it instead",
         ));
     };
+    // The inspect above is SSH and git (up to 30 s): the person may have
+    // prompted the session meanwhile. Ask again for this one row before
+    // anything is typed or killed, as the idle killer does (review w11-2).
+    still_unprotected(store, r.id, now)?;
     let outcome = if via_claude {
         "safe_kill_requested"
     } else {
@@ -500,7 +553,8 @@ async fn apply_one(
     let ghost_archive =
         action == "archive" && s.row.status != "running" && !source.starts_with("auto");
     if destructive {
-        if let Some(why) = planner::protection(s, &snap.ctx(now))
+        if let Some(why) = snap
+            .protection(s, now)
             .filter(|why| !ghost_archive || *why == "external")
         {
             return Err(IpcError::new(
@@ -547,6 +601,7 @@ async fn apply_one(
                 s,
                 &format!("{source}:{action}"),
                 unlinked_kill,
+                now,
             )
             .await
         }
@@ -656,10 +711,14 @@ pub async fn tidy_apply(
     now: i64,
 ) -> Result<TidyApplyReport, IpcError> {
     check_apply_items(items.len())?;
-    let snap = Snapshot::take(store)?;
-    let plan = snap.plan(now);
     let mut report = TidyApplyReport::default();
     for item in items {
+        // Read afresh for each item (review w11-2): the items before it
+        // cost an inspect and a kill each, and a session the person started
+        // using meanwhile is protected by what it is now, not by what it
+        // was when the batch began.
+        let snap = Snapshot::take(store)?;
+        let plan = snap.plan(now);
         let result = match resolve(&snap, scope, item.session_id) {
             // Not visible: refused in the report only. An id outside the
             // caller's scope never gets a timeline row (a per-host token
@@ -737,9 +796,24 @@ pub async fn auto_tidy(
             days: None,
         };
         let source = format!("auto:{}", c.reason.as_str());
+        // Each item against the fleet as it is now (review w11-2), and not
+        // at all once Pause all was pressed mid-pass.
+        let Ok(snap) = Snapshot::take(store) else {
+            break;
+        };
+        let paused = match store.lock() {
+            Ok(s) => crate::service::loops::paused(&s),
+            Err(_) => true,
+        };
+        if paused {
+            break;
+        }
         let Ok(s) = resolve(&snap, &OrgScope::All, c.session_id) else {
             continue;
         };
+        if snap.protection(s, now).is_some() {
+            continue;
+        }
         let ctx = ApplyCtx {
             scope: &OrgScope::All,
             source: &source,

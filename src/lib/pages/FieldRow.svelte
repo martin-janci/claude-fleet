@@ -170,6 +170,9 @@
       error = `${d.label}: ${r.error}`;
       return;
     }
+    // The entry is good: an earlier "enter a number" must not stay when it
+    // is the stored value again and `write` has nothing to do (w29-10).
+    error = null;
     write(r.value);
   }
 
@@ -189,6 +192,7 @@
         error = `${d.label}: must be a JSON ${wantArray ? 'array' : 'object'}`;
         return;
       }
+      error = null;
       write(JSON.stringify(v));
     } catch {
       error = `${d.label}: not valid JSON`;

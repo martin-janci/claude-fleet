@@ -42,6 +42,7 @@ fn cand(id: i64, ev: PrEvidence) -> Candidate {
         busy: false,
         idle_since: Some(NOW - 600),
         is_controller: false,
+        checked_at: Some(NOW),
     }
 }
 
@@ -584,4 +585,64 @@ async fn explain_reads_what_the_next_tick_would_do_and_sends_nothing() {
     let e = explain(&store.lock().unwrap(), NOW);
     let after = e.sessions.iter().find(|v| v.session_id == id).unwrap();
     assert!(after.detail.contains("already recorded"), "{after:?}");
+}
+
+/// w17-4: two sessions on one pull request get one nudge between them.
+#[test]
+fn two_sessions_on_one_pr_are_nudged_once() {
+    let mut a = cand(2, evidence("DIRTY", &[]));
+    let mut b = cand(1, evidence("DIRTY", &[]));
+    let url = Some("https://github.com/o/r/pull/9".to_string());
+    a.pr_url = url.clone();
+    b.pr_url = url;
+    let p = plan(&[a, b], &rules("nudge"), &Seen::default(), NOW);
+    assert_eq!(p.len(), 2);
+    let of = |id: i64| &p.iter().find(|x| x.session_id == id).unwrap().action;
+    assert!(matches!(of(1), Action::Nudge(_)), "{:?}", of(1));
+    assert_eq!(of(2), &Action::Record("skipped:other_session".into()));
+}
+
+/// w17-7: a reading older than the evidence's life is not acted on.
+#[test]
+fn an_old_pr_reading_waits_for_a_fresh_one() {
+    let mut c = cand(1, evidence("DIRTY", &[]));
+    c.checked_at = Some(NOW - crate::service::outcome::PR_EVIDENCE_STALE_SECS - 1);
+    assert!(matches!(
+        judge(&c, &rules("nudge"), &Seen::default(), NOW),
+        Judged::Waiting(_)
+    ));
+    c.checked_at = Some(NOW - 1);
+    assert!(matches!(
+        judge(&c, &rules("nudge"), &Seen::default(), NOW),
+        Judged::Act(_)
+    ));
+}
+
+/// w17-8: explain says why the merge queue does not take a PR.
+#[test]
+fn merge_wait_names_what_keeps_a_pr_out_of_the_queue() {
+    let never = HashMap::new();
+    let none = HashSet::new();
+    let green = cand(1, evidence("CLEAN", &[]));
+    assert_eq!(merge::merge_wait(&green, &none, &never, NOW), None);
+    let blocked = cand(1, evidence("BLOCKED", &[]));
+    let why = merge::merge_wait(&blocked, &none, &never, NOW).unwrap();
+    assert!(
+        why.starts_with("not_clean") && why.contains("BLOCKED"),
+        "{why}"
+    );
+    let last = HashMap::from([(1, NOW - 10)]);
+    assert!(merge::merge_wait(&green, &none, &last, NOW)
+        .unwrap()
+        .starts_with("spacing"));
+    let tried = HashSet::from([(1, HEAD.to_string())]);
+    assert!(merge::merge_wait(&green, &tried, &never, NOW)
+        .unwrap()
+        .starts_with("tried"));
+    // The planner skips exactly what merge_wait names.
+    assert!(merge::plan_merges(&[blocked], &rules("merge"), &none, &never, NOW).is_empty());
+    assert_eq!(
+        merge::plan_merges(&[green], &rules("merge"), &none, &never, NOW).len(),
+        1
+    );
 }

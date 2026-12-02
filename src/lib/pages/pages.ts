@@ -576,7 +576,12 @@ export function formatCell(ty: ColType, v: unknown, now = Math.floor(Date.now() 
     }
     case 'tokens': {
       const n = Number(v);
-      if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+      if (!Number.isFinite(n)) return '—';
+      // Each bound is where the ROUNDED value would reach the next unit, so
+      // 999_950 reads "1.0M", never "1000.0k"; a fleet's cache-read total
+      // passes a billion (reviews w30-2, w47-6).
+      if (n >= 999_950_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
+      if (n >= 999_950) return `${(n / 1_000_000).toFixed(1)}M`;
       if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
       return String(n);
     }

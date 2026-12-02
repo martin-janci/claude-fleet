@@ -49,6 +49,7 @@
   import Timeline from './Timeline.svelte';
   import TimelineWorkProposal from './TimelineWorkProposal.svelte';
   import { push, pushError } from './toasts';
+  import { TMUX_NAME_MAX } from './names';
   import { pushRestartError } from './restart';
   import { copyText } from './clipboard';
   import {
@@ -379,6 +380,20 @@
       forkOpen = false;
       rewindOpen = false;
       modelOpen = false;
+      // Nor a destructive confirm: the selection also moves from outside
+      // the page (a clicked notification, a pop back in), and every handler
+      // reads `session` at click time, so the dialog opened for one session
+      // would kill, clean up or restart the next (review w31-1).
+      confirmingKill = false;
+      confirmingSafeKill = false;
+      inspection = null;
+      inspectError = null;
+      inspectSeq++;
+      confirmingRestart = false;
+      confirmingRecreate = false;
+      confirmingRepair = false;
+      reviewOpen = false;
+      composerOpen = false;
     });
   });
   async function onSwitchLogin() {
@@ -675,6 +690,8 @@
   // Claude prompt entirely.
   let inspection: SafeKillInspection | null = $state(null);
   let inspectError: string | null = $state(null);
+  /** The inspect whose answer the open dialog waits for. */
+  let inspectSeq = 0;
   let busy = $state(false);
 
   async function askSafeKill() {
@@ -685,7 +702,12 @@
     inspection = null;
     inspectError = null;
     confirmingSafeKill = true;
+    // An answer for a dialog since closed, or opened again (for this or
+    // another session), is not this dialog's (review w31-3).
+    const id = session.id;
+    const seq = ++inspectSeq;
     const r = await inspectSafeKill(session.host_alias, session.tmux_name);
+    if (seq !== inspectSeq || !confirmingSafeKill || session.id !== id) return;
     if (r.ok) {
       inspection = r.value;
     } else {
@@ -694,6 +716,7 @@
   }
   function cancelSafeKill() {
     if (busy) return;
+    inspectSeq++;
     confirmingSafeKill = false;
     inspection = null;
     inspectError = null;
@@ -938,6 +961,7 @@
         ? `Label for ${session.tmux_name} (empty clears it)`
         : `New tmux session name for ${session.tmux_name}`}
       placeholder={renaming === 'label' ? session.tmux_name : undefined}
+      maxlength={renaming === 'label' ? undefined : TMUX_NAME_MAX}
       bind:value={renameValue}
       onkeydown={onRenameKey}
       onblur={commitRename}

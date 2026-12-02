@@ -193,7 +193,7 @@ async fn pane_input(
     crate::validate::host_alias(&row.host_alias)?;
     crate::validate::tmux_name_addressable(&row.tmux_name)?;
     let script = format!(
-        "tmux display-message -p -t {} '#{{pane_current_path}}'",
+        "tmux -u display-message -p -t {} '#{{pane_current_path}}'",
         quote(&crate::tmux::exact_pane(&row.tmux_name))
     );
     let cwd = match tokio::time::timeout(SCRIPT_TIMEOUT, shell.run_script(&row.host_alias, &script))

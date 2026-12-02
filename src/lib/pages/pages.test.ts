@@ -170,6 +170,12 @@ describe('formatting', () => {
     expect(formatCell('usd_micros', 12_340_000)).toBe('$12.34');
     expect(formatCell('tokens', 1_500_000)).toBe('1.5M');
     expect(formatCell('tokens', 42_000)).toBe('42.0k');
+    // Review w30-2: the unit is chosen on the rounded value, and there is one above M.
+    expect(formatCell('tokens', 999_949)).toBe('999.9k');
+    expect(formatCell('tokens', 999_950)).toBe('1.0M');
+    expect(formatCell('tokens', 999_999)).toBe('1.0M');
+    expect(formatCell('tokens', 12_345_678_901)).toBe('12.35B');
+    expect(formatCell('tokens', 'abc')).toBe('—');
     expect(formatCell('int', 1234)).toBe('1,234');
     expect(formatCell('day', '2026-09-27')).toBe('2026-09-27');
     expect(formatCell('text', null)).toBe('—');
@@ -250,5 +256,15 @@ describe('a data page\'s filter bar', () => {
     expect(tableText('Usage by model', cols, [{ model: 'opus', sessions: 2, cost_micros: 3_000_000 }])).toBe(
       'Usage by model\nopus: 2, $3.00',
     );
+  });
+});
+
+// Review w43-5: the org page names a profile's login and marks an account
+// the org forbids.
+describe('accountLine', () => {
+  it('names the profile and marks a forbidden account', async () => {
+    const { accountLine } = await import('./resources');
+    expect(accountLine({ name: 'ops@acme.dev', seat_tier: 'max', hosts: ['ha · acme'] })).toBe('ops@acme.dev (max) · on ha · acme');
+    expect(accountLine({ name: 'me@home.dev', hosts: ['ha'], forbidden: true })).toBe('me@home.dev · on ha · forbidden for this org');
   });
 });

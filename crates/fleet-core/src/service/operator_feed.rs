@@ -98,7 +98,7 @@ pub const READ_LIMIT: i64 = 500;
 /// The timeline kinds the feed reads. Each maps to one [`What`] in
 /// [`classify`]; anything else on the timeline is not the operator's
 /// business.
-pub const KINDS: [&str; 15] = [
+pub const KINDS: [&str; 16] = [
     crate::store::PR_EVENT_CI_FAILED,
     crate::store::PR_EVENT_MERGED,
     "turn_done",
@@ -112,6 +112,7 @@ pub const KINDS: [&str; 15] = [
     crate::service::auto_restore::EVENT_RESTORED,
     crate::service::auto_restore::EVENT_FAILED,
     crate::service::auto_restore::EVENT_SKIPPED,
+    crate::service::auto_restore::EVENT_DEFERRED,
     crate::service::account_switch::EVENT_SWITCHED,
     crate::service::account_switch::EVENT_SWITCH_FAILED,
 ];
@@ -139,9 +140,17 @@ pub enum What {
     /// Lost, with its `lost_reason`.
     Lost(String),
     AutoRestored,
-    /// An automatic restore failed or the budget is spent: a person's
-    /// Restore is what is left.
+    /// The automatic restore gave up (the budget is spent, the row cannot
+    /// be resumed): a person's Restore is what is left.
     NotRestorable,
+    /// One automatic restore attempt failed; the tick tries again (review
+    /// w10-5: reported as "needs a Restore", Control sent a person to a
+    /// session that was back 20 s later).
+    RestoreRetrying,
+    /// The restore is held for a reason no pass clears by load alone: the
+    /// word is `account_forbidden` or `daily_limit` (review w10-5; nothing
+    /// else reads the deferral, and a forbidden account waits on a person).
+    RestoreWaits(String),
     /// Its login was switched (`true`) or the switch failed (control
     /// review F9, `account_switch`).
     AccountSwitch(bool),
@@ -162,6 +171,8 @@ impl What {
             What::Lost(_) => "lost",
             What::AutoRestored => "restored",
             What::NotRestorable => "not_restorable",
+            What::RestoreRetrying => "restore_retrying",
+            What::RestoreWaits(_) => "restore_waits",
             What::AccountSwitch(_) => "account_switch",
             What::CiFailing => "ci_failing",
             What::Merged => "merged",
@@ -173,7 +184,13 @@ impl What {
     /// wait for the next digest something else sends.
     pub fn needs_control(&self) -> bool {
         match self {
-            What::Finished | What::AutoRestored | What::Merged | What::AccountSwitch(true) => false,
+            What::Finished
+            | What::AutoRestored
+            | What::RestoreRetrying
+            | What::Merged
+            | What::AccountSwitch(true) => false,
+            // A daily limit resets by itself; a forbidden account does not.
+            What::RestoreWaits(w) => w == crate::service::auto_restore::DEFER_FORBIDDEN,
             What::Blocked
             | What::Failed(_)
             | What::Lost(_)
@@ -196,6 +213,15 @@ impl What {
             What::AutoRestored => "was brought back automatically".into(),
             What::NotRestorable => {
                 "could not be brought back automatically; it needs a Restore".into()
+            }
+            What::RestoreRetrying => {
+                "had an automatic restore attempt fail; fleet tries again".into()
+            }
+            What::RestoreWaits(w) if w == crate::service::auto_restore::DEFER_FORBIDDEN => {
+                "is lost and is not brought back: its project forbids its account".into()
+            }
+            What::RestoreWaits(_) => {
+                "is lost and waits for its account's daily limit to reset".into()
             }
             What::AccountSwitch(true) => {
                 "was switched to a login with headroom after its account ran out".into()
@@ -224,7 +250,10 @@ fn head_word(detail: Option<&str>) -> Option<String> {
 /// PURE: what a timeline event means for the digest, `None` for one it
 /// does not report.
 pub fn classify(kind: &str, detail: Option<&str>) -> Option<What> {
-    use crate::service::auto_restore::{EVENT_FAILED, EVENT_RESTORED, EVENT_SKIPPED};
+    use crate::service::auto_restore::{
+        DEFER_DAILY_LIMIT, DEFER_FORBIDDEN, EVENT_DEFERRED, EVENT_FAILED, EVENT_RESTORED,
+        EVENT_SKIPPED,
+    };
     Some(match kind {
         "turn_done" | "task_done" => What::Finished,
         "notification" if detail.is_some_and(|d| BLOCKING_NOTIFICATIONS.contains(&d)) => {
@@ -236,7 +265,13 @@ pub fn classify(kind: &str, detail: Option<&str>) -> Option<What> {
         }
         "lost" => What::Lost(detail.unwrap_or("missing").to_string()),
         k if k == EVENT_RESTORED => What::AutoRestored,
-        k if k == EVENT_FAILED || k == EVENT_SKIPPED => What::NotRestorable,
+        k if k == EVENT_FAILED => What::RestoreRetrying,
+        k if k == EVENT_SKIPPED => What::NotRestorable,
+        // The load deferrals clear by themselves and are not reported.
+        k if k == EVENT_DEFERRED => match head_word(detail) {
+            Some(w) if w == DEFER_FORBIDDEN || w == DEFER_DAILY_LIMIT => What::RestoreWaits(w),
+            _ => return None,
+        },
         k if k == crate::service::account_switch::EVENT_SWITCHED => What::AccountSwitch(true),
         k if k == crate::service::account_switch::EVENT_SWITCH_FAILED => What::AccountSwitch(false),
         crate::store::PR_EVENT_CI_FAILED => What::CiFailing,

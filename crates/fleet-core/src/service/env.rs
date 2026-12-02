@@ -198,6 +198,52 @@ fn note_host(store: &Mutex<Store>, host: &str) -> Result<(), IpcError> {
     Ok(())
 }
 
+/// `from` was merged into `into`: the same machine under another alias, so
+/// the env files noted for `from` are `into`'s to sweep now (review w46-4).
+/// Without this the next sweep found `from` "gone", forgot it without one
+/// ssh call, and the files (0600, every secret of the launch) stayed until
+/// some later launch noted the machine again. The newer time is kept, so a
+/// sweep already on the wire does not drop the record.
+pub(crate) fn rehome_noted_host(s: &Store, from: &str, into: &str) -> rusqlite::Result<()> {
+    let mut hosts = read_noted(s);
+    let Some(noted_at) = hosts.remove(from) else {
+        return Ok(());
+    };
+    let at = hosts.get(into).map_or(noted_at, |t| (*t).max(noted_at));
+    hosts.insert(into.to_string(), at);
+    write_noted(s, &hosts)
+}
+
+/// Whether `host` is recorded as holding an env file.
+pub(crate) fn is_noted(s: &Store, host: &str) -> bool {
+    read_noted(s).contains_key(host)
+}
+
+/// The host `tmux` reaches is being removed (review w46-4): delete every env
+/// file there now, whatever its age, since no launch through fleet will read
+/// one again and the sweep forgets a removed alias without reaching it. Best
+/// effort, bounded at 20 s; `Err` says why it did not happen.
+pub(crate) async fn delete_env_files_on_removal(
+    tmux: &dyn crate::tmux::TmuxExec,
+) -> Result<(), IpcError> {
+    const OK: &str = "__fleet_env_ok__";
+    let script = format!(
+        "d=\"$HOME\"/'.claude-fleet/env'; [ -d \"$d\" ] || {{ echo {OK}; exit 0; }}; \
+         find \"$d\" -type f -name '*.sh' -mmin +0 -exec rm -f {{}} + && echo {OK}"
+    );
+    let out = tokio::time::timeout(std::time::Duration::from_secs(20), tmux.run_script(&script))
+        .await
+        .map_err(|_| IpcError::new(codes::E_TIMEOUT, "the host did not answer within 20 s"))??;
+    if out.status.success() && String::from_utf8_lossy(&out.stdout).contains(OK) {
+        Ok(())
+    } else {
+        Err(IpcError::new(
+            codes::E_HOST_WRITE,
+            "could not delete fleet's session env files there",
+        ))
+    }
+}
+
 /// What stays recorded after a sweep that began at `started` and found the
 /// hosts in `clean` holding no file: every host noted now, minus the clean
 /// ones — unless `prepare` noted one of them again since the sweep began,
@@ -538,7 +584,10 @@ pub fn run(
                 }
                 (Some(v), None) => EnvValue::Plain(v.clone()),
             };
-            lock(store)?.set_env_var(&scope, &key, &name, &v)?;
+            let st = lock(store)?;
+            let key = existing_scope_key(&st, &scope, key)?;
+            st.set_env_var(&scope, &key, &name, &v)?;
+            drop(st);
             Ok(serde_json::json!({
                 "set": name,
                 "scope": scope,
@@ -556,6 +605,72 @@ pub fn run(
             codes::E_INVALID,
             format!("unknown action {other:?}: list | set | unset"),
         )),
+    }
+}
+
+/// The stored key for a `set` in `scope`: a host, project or session key
+/// must name one that exists, or the variable is stored, listed and never
+/// applied (`env_for_launch` matches keys byte for byte). A project key is
+/// matched case-insensitively and stored as the project's own `owner/repo`.
+/// `unset` takes any key, so a stale row can still be removed (w13-6).
+fn existing_scope_key(st: &Store, scope: &str, key: String) -> Result<String, IpcError> {
+    let not_found = |what: &str, known: Vec<String>| {
+        let mut known = known;
+        known.sort();
+        known.truncate(20);
+        IpcError::new(
+            codes::E_NOTFOUND,
+            format!(
+                "no {what} {key:?}; known: {}",
+                if known.is_empty() {
+                    "none".to_string()
+                } else {
+                    known.join(", ")
+                }
+            ),
+        )
+    };
+    match scope {
+        "host" => {
+            if key == crate::service::projects::LOCAL_HOST || st.get_host_row(&key)?.is_some() {
+                return Ok(key);
+            }
+            let mut known: Vec<String> = st.list_hosts()?.into_iter().map(|h| h.alias).collect();
+            known.push(crate::service::projects::LOCAL_HOST.to_string());
+            Err(not_found("host", known))
+        }
+        "project" => {
+            let projects = st.list_projects()?;
+            let slugs: Vec<String> = projects
+                .iter()
+                .map(|p| format!("{}/{}", p.owner, p.repo))
+                .collect();
+            if slugs.contains(&key) {
+                return Ok(key);
+            }
+            match slugs.iter().find(|k| k.eq_ignore_ascii_case(&key)) {
+                Some(k) => Ok(k.clone()),
+                None => Err(not_found("project", slugs)),
+            }
+        }
+        "session" => {
+            let exists = key
+                .parse::<i64>()
+                .ok()
+                .map(|id| st.get_session_by_id(id))
+                .transpose()?
+                .flatten()
+                .is_some();
+            if exists {
+                Ok(key)
+            } else {
+                Err(IpcError::new(
+                    codes::E_NOTFOUND,
+                    format!("no session with id {key:?}"),
+                ))
+            }
+        }
+        _ => Ok(key),
     }
 }
 
@@ -842,6 +957,60 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(bogus.code, codes::E_INVALID);
+    }
+
+    #[test]
+    fn set_refuses_a_scope_key_that_names_nothing_and_canonicalises_a_project() {
+        let s = store();
+        let set = |scope: &str, key: &str| EnvVarsArgs {
+            action: "set".into(),
+            scope: Some(scope.into()),
+            scope_key: Some(key.into()),
+            name: Some("NODE_ENV".into()),
+            value: Some("test".into()),
+            r#ref: None,
+            secret: Some(false),
+        };
+        {
+            let st = s.lock().unwrap();
+            st.upsert_host("mercury").unwrap();
+            st.conn_for_test()
+                .execute(
+                    "INSERT INTO projects (owner, repo, base_path) \
+                     VALUES ('acme', 'api', '/p')",
+                    [],
+                )
+                .unwrap();
+        }
+        for (scope, key) in [
+            ("host", "merkury"),
+            ("project", "acme/web"),
+            ("session", "999"),
+        ] {
+            let e = run(&s, &set(scope, key), &MASTER).unwrap_err();
+            assert_eq!(e.code, codes::E_NOTFOUND, "{scope}:{key}");
+        }
+        assert_eq!(
+            run(&s, &set("host", "mercury"), &MASTER).unwrap()["scope_key"],
+            "mercury"
+        );
+        assert_eq!(
+            run(&s, &set("host", "local"), &MASTER).unwrap()["scope_key"],
+            "local"
+        );
+        assert_eq!(
+            run(&s, &set("project", "Acme/Api"), &MASTER).unwrap()["scope_key"],
+            "acme/api"
+        );
+        // A stale key can still be removed.
+        let unset = EnvVarsArgs {
+            action: "unset".into(),
+            scope: Some("host".into()),
+            scope_key: Some("merkury".into()),
+            name: Some("NODE_ENV".into()),
+            ..Default::default()
+        };
+        assert_eq!(run(&s, &unset, &MASTER).unwrap()["removed"], false);
     }
 
     fn person_set(key: Option<&str>, name: &str, value: &str, secret: bool) -> EnvVarsArgs {
@@ -1173,6 +1342,20 @@ mod tests {
             hosts_after_sweep(noted(&[("a", 0)]), &["a".to_string()], 100),
             noted(&[])
         );
+    }
+
+    /// Review w46-4: a merged alias's noted env files follow it, with the
+    /// newer of the two times.
+    #[test]
+    fn a_merged_hosts_env_file_record_follows_it() {
+        let s = Store::open_in_memory().unwrap();
+        write_noted(&s, &noted(&[("10.0.0.5", 50), ("mac1", 20), ("other", 5)])).unwrap();
+        rehome_noted_host(&s, "10.0.0.5", "mac1").unwrap();
+        assert_eq!(read_noted(&s), noted(&[("mac1", 50), ("other", 5)]));
+        // `into` had none of its own; an alias that was never noted is a no-op.
+        rehome_noted_host(&s, "other", "new").unwrap();
+        rehome_noted_host(&s, "absent", "new").unwrap();
+        assert_eq!(read_noted(&s), noted(&[("mac1", 50), ("new", 5)]));
     }
 
     #[test]

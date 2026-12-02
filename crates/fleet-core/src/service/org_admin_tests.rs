@@ -1397,6 +1397,45 @@ fn what_belongs_lists_the_accounts_its_hosts_use() {
     );
 }
 
+/// Review w43-5: the logins an org's work runs under are profiles as often
+/// as a host's own; and an account the org forbids says so, last.
+#[test]
+fn the_accounts_list_names_profiles_and_marks_a_forbidden_account() {
+    let (c, _) = company_with_sessions();
+    {
+        let s = c.st.lock().unwrap();
+        s.conn_for_test()
+            .execute_batch(
+                "INSERT INTO accounts (uuid, email) VALUES ('u-me', 'me@home.dev'), ('u-acme', 'ops@acme.dev'); \
+                 UPDATE hosts SET account_uuid = 'u-me' WHERE alias = 'ha';",
+            )
+            .unwrap();
+        s.set_host_profiles(
+            "ha",
+            &[crate::store::HostProfileRow {
+                name: "acme".into(),
+                account_uuid: Some("u-acme".into()),
+                email: None,
+                credential: None,
+            }],
+        )
+        .unwrap();
+        s.set_account_blocks("u-me", None, Some(&[c.acme])).unwrap();
+    }
+    let a = acme_for(&c, c.bob, "member").accounts.unwrap();
+    let got: Vec<(&str, Vec<String>, bool)> = a
+        .iter()
+        .map(|x| (x.name.as_str(), x.hosts.clone(), x.forbidden))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("ops@acme.dev", vec!["ha · acme".to_string()], false),
+            ("me@home.dev", vec!["ha".to_string()], true),
+        ]
+    );
+}
+
 // ---- M15 step G7.14: + Person, a device's app, a member's untrusted devices ----
 
 #[test]
@@ -1887,4 +1926,49 @@ fn list_people_fences_an_org_admin_by_ancestry_not_by_path() {
         .unwrap()
         .update_org(eu, Some("Acme/eu"), Some("#112233"), None)
         .expect("an existing name is left alone");
+}
+
+/// Review w13-6: an org's own writes of a per-org setting are audited under
+/// `<key>@org:<id>`; `org_setting_history` reads them where the authority
+/// is. An org admin reads their own org's, is refused another's, and a key
+/// an org cannot set is `E_INVALID`. It is a read and leaves no event.
+#[test]
+fn an_org_admin_reads_their_own_orgs_setting_history_only() {
+    let c = company();
+    let key = crate::service::settings::BUDGET_ORG_DAILY_USD;
+    for (org, value) in [(c.acme, "25"), (c.beta, "40")] {
+        let mut set = c.with_org("set_org_setting", org);
+        set.key = Some(key.into());
+        set.value = Some(value.into());
+        run(&set, &c.st, Me::LOCAL).unwrap();
+    }
+    let before = events(&c.st).len();
+    let mut read = c.with_org("org_setting_history", c.acme);
+    read.key = Some(key.into());
+    assert!(Action::parse("org_setting_history").unwrap().is_read());
+    let rows = run(&read, &c.st, c.jane()).unwrap();
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["after"], "25", "{:?}", rows[0]);
+    assert_eq!(events(&c.st).len(), before, "a read leaves no event");
+
+    let mut other = c.with_org("org_setting_history", c.beta);
+    other.key = Some(key.into());
+    assert_eq!(err_code(run(&other, &c.st, c.jane())), "E_FORBIDDEN");
+    // The fleet's admin reads any org's.
+    assert_eq!(
+        run(&other, &c.st, Me::LOCAL)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let mut fleet_key = c.with_org("org_setting_history", c.acme);
+    fleet_key.key = Some(crate::service::settings::GC_SWEEP_INTERVAL_SECS.into());
+    assert_eq!(err_code(run(&fleet_key, &c.st, c.jane())), "E_INVALID");
+    let mut no_key = c.with_org("org_setting_history", c.acme);
+    no_key.key = None;
+    assert_eq!(err_code(run(&no_key, &c.st, c.jane())), "E_INVALID");
 }

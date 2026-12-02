@@ -286,6 +286,9 @@ fn own_version() -> Result<Version, String> {
     parse_version_output(env!("CARGO_PKG_VERSION"))
 }
 
+/// How long a restart in place waits for the agent's children to go.
+const RESTART_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// The machine, for a pass that runs inside the process it updates.
 /// Downloads and unpacking are [`SystemdHost`]'s; restarting is an `exec`.
 pub struct ExecHost {
@@ -338,11 +341,35 @@ impl Host for ExecHost {
             return Ok(());
         }
         use std::os::unix::process::CommandExt as _;
+        // What the SIGTERM path does before it exits (review w32-3): an
+        // `exec` drops nothing, so a child still running would run on with
+        // no timeout and nobody reading it, and an upload would be cut
+        // mid-file. Bounded like that path.
+        let agent = self.status.agent();
+        if let Some(agent) = &agent {
+            let wait = || agent.stop_blocking(RESTART_STOP_WAIT);
+            // `block_in_place` panics on a current-thread runtime; the
+            // agent's own is multi-threaded, so the exec tasks reaping the
+            // children run on the other workers meanwhile.
+            let multi = tokio::runtime::Handle::try_current()
+                .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+            let stopped = if multi {
+                tokio::task::block_in_place(wait)
+            } else {
+                wait()
+            };
+            if !stopped {
+                tracing::warn!("[agent] children still running after 10 s; restarting anyway");
+            }
+        }
         tracing::info!(link = %self.link.display(), "[agent] restarting into the new build");
         // Only returns on failure.
         let e = std::process::Command::new(&self.link)
             .args(&self.args)
             .exec();
+        if let Some(agent) = &agent {
+            agent.resume();
+        }
         Err(format!("exec {}: {e}", self.link.display()))
     }
 
