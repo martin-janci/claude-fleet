@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases are cut with `scripts/release.sh` — see [docs/RELEASING.md](docs/RELEASING.md).
 Entries before 0.2.4 were plain version bumps and were not recorded individually.
 
-## [0.6.5] - 2026-11-21
+## [0.6.5] - 2026-12-03
 
 ### Added
 - **projects:** merge a repository registered twice into one project row
@@ -80,6 +80,18 @@ Entries before 0.2.4 were plain version bumps and were not recorded individually
 - **tasks:** task_report tool, an explicit way for a worker to finish its task
 - **missions:** failing CI on a mission's PRs holds Complete until a person overrides
 - **missions:** the planner waits out a usage limit instead of refusing
+- **hub:** tell every device which Writing help toggles are on (w19-2)
+- **voice:** a voice-only bearer for /voice/capture (w01-3)
+- **desktop:** notifications through the plugin, a summary after quiet hours (w11-11, w11-12)
+- **hub:** copy the database before a migration (w14-8)
+- **accounts:** a resume on another host keeps the past session's account (w06-7)
+- **release:** release.sh --tag-only finishes a merged release commit (w20-1)
+- **work:** Writing help toggles for the morning brief and dashboard summaries
+- **inbox:** a Read share is listed, never counted or notified (w08-3)
+- **accounts:** Remove on a login profile, Remove host's token checkbox, Mac own-login note
+- **projects:** merge_project carries picks, workspaces and agent inputs; dry_run (w05-8)
+- **accounts:** rank conflicted logins last, count per-model weekly windows
+- **accounts:** remove a login profile, and fleet's tokens on Remove host
 
 ### Changed
 - **deps:** take zip 9 through tauri-plugin-updater 2.14.1 (#1136)
@@ -115,6 +127,19 @@ Entries before 0.2.4 were plain version bumps and were not recorded individually
 - **missions:** a host is up until a probe goes unanswered
 - one project lookup in fleets.ts, one failure path in New session
 - **mcp:** raise the tool-definition budget to 880 bytes a tool
+- **repair:** the moved-repository pane stub accepts tmux -u
+- bring tests in line with the review-batch fixes
+- cargo fmt after merging the review batches
+- on APOLLO keep Docker layers and the pnpm store local
+- **runner:** give each APOLLO runner its own RUSTUP_HOME
+- run the Linux legs on APOLLO's self-hosted runners when they are up
+- **hub-e2e:** the stand-in Claude pane is not a bare shell
+- **pairing:** the redeem cases use people the route test has not made yet
+- settle the integrated suite (device ids as #id, settings help within 300 chars, page docs)
+- settle the integrated suite (round 3)
+- trust-prompt Enter on the send paths and steadier timing tests
+- settle the integrated suite for the second review round
+- **deps:** url 2.5.9 for RUSTSEC-2026-0592
 
 ### Fixed
 - **autofix:** the trust_prompt fix chooses the yes row, never a bare Enter
@@ -263,6 +288,140 @@ Entries before 0.2.4 were plain version bumps and were not recorded individually
 - **toolkit:** say what a device can do with the catalog, and list host-only skills
 - **new-session:** offer every extra fleet's machines, cloning the repo there first
 - one-line hub pin refusal; drop a duplicate test suite and repeated test setup
+- **terminal:** a Windows desktop attaches to its own WSL agent host through wsl.exe
+- **store:** migration 231 rebuilds session_events without a table rename
+- **desktop:** start-up, updates, presence and voice review fixes (batch C)
+- **accounts,prompts:** account rules on helper runs, readings' age, unmeasured logins, prompt retries (w01-1, w01-2, w01-3, w01-4, w07-1..7, w08-1, w08-2, w08-4..8, w14-2, w06-w19-4, w06-w07-6, w06-w13-6, w11-5)
+- **hub:** multi-user fences, audit privacy, log bounds, stop paths (w44-1..5, w45-1..3, w45-5, w45-6, w46-1, w46-3..5, w48-3, w49-3, w49-4)
+- **core,hub:** review wave fixes for devices, auth, net, ssh/tmux and the hub (batch C)
+- **core:** per-target gh auth, config CAS, env keys, tracker account, merge explain (w12-9, w13-2, w13-6, w16-6, w17-1, w17-8, w17-10, w22-4, w22-9)
+- **client:** paste, drop, text cuts, dropped-call outcome and frontend log lines (w48-1, w48-2, w48-4, w49-1, w45-4)
+- **new-session:** forbidden accounts follow the org a session there would have (w43-4)
+- **desktop:** notifications, Control, Today, accounts, hosts and stale confirms (w04, w25, w27, w31, w14-1, w14-7, w02-5, w02-6, w02-7, w16-5, w29-7)
+- **pages:** tokens cell picks its unit after rounding (w47-6)
+- agent cancel/stop/hello, 1M context window, nudge scope, write-back off, local host, voice off (w32, w47, w50)
+- **orgs:** placement, prefix history, spend and the forbid follow the ticket's and session's org (w43-1, w43-2, w43-3, w43-4, w43-5, w43-6)
+- **frontend:** work pages, forms and page records, time/size wording (w26, w29, w30)
+- **terminal:** self-heal no longer undoes a kill or loops on a dead host (w28-1, w28-2, w28-3, w28-4, w28-5)
+- **desktop:** runs rail, lanes and timeline, search hits of the previous query (w12-8, w22-5, w22-6, w22-7, w22-8, w34-3)
+- **hub:** the pre-migration copy survives a failed start; backups free space by arithmetic (w02-4, w03-1, w03-2, w03-3, w03-4, w03-5)
+- **move,queue:** a move outlives the tool deadline; sends cut off by a stop are not read as sent (w09-1, w09-3, w09-4, w09-5, w35-1, w35-3, w35-4, w35-6)
+- **recovery:** restart revives a reboot-lost row; clean-up respects queued prompts and fresh state (w10-1, w10-2, w10-4, w10-5, w10-6, w11-2, w11-3, w11-4, w11-5, w11-6, w11-8, w11-9)
+- **pane:** read stuck cues, the interrupt hint and context where Claude draws them (w02-1, w02-2, w02-3, w14-4, w14-5, w14-6, w14-8)
+- **catalog,prs:** gate the stand-alone asset tools, leave skill resources unsubstituted, shepherd readings (w13-1, w13-4, w13-5, w17-4, w17-5, w17-6, w17-7)
+- **trackers:** stale assigned items, cut listings, once-only writes, keep-alive after chunks (w16-1, w16-2, w16-3, w16-4, w16-5, w16-7, w16-8, w16-9, w35-2)
+- **runs,work:** run outcomes and reach, task paging, retention and mission steps (w22-1, w22-2, w22-3, w22-10, w22-11, w34-3, w34-4, w34-5, w23-1, w23-2, w23-3, w23-4, w23-5)
+- **store:** migration 231, event ids never reused, session references released on delete (w34-1, w34-2, w13-3, w17-3, w12-6, w35-5)
+- **search:** fence journal hits, rank before snippets, read on past fenced pages (w12-1, w12-2, w12-3, w12-4, w12-5, w12-7)
+- **repair:** a repository moved under a live pane is followed, not refused
+- **terminal:** the attach lets ssh ask about an unknown host key
+- **handover:** a request settled after the clock stepped back is not pending
+- **prompt:** the exited-agent refusal says force does not pass it (r5-03-7)
+- **start:** a start rule whose host is down refuses, naming the rule (r5-01-7)
+- **release:** the --tag-only test never touches the repository it runs in (w20-1)
+- **missions:** a paused mission waits only on its brake's own card (w03-7)
+- **sessions:** send when the limit resets waits only at the limit, not the pause line (w07-4)
+- **store:** make room only when it can succeed, undo a failed restore, quote on old bash (r5-05-1, r5-05-2, r5-05-3)
+- **prompt:** the exited-agent guard decides on tpgid and args, a drop needs the typing mark (r5-03-1, r5-03-2, r5-03-3, r5-03-5, r5-03-6)
+- **state:** stuck cues outside the input box, compacting ends on an idle pane (r5-04-3, r5-04-5, r5-04-6)
+- **transcript:** a wider read only for a turn cut at its start, remembered per conversation (r5-04-1, r5-04-2)
+- **desktop:** review r5 follow-ups for batch D (r5-07-1 … r5-07-5, r5-06-6, r5-03-4)
+- **sessions:** base branch, uninstall scope, repo identity, long names (r5-02-1..5)
+- **accounts:** logins and pairing codes after the r5 review (r5-01-1..6)
+- **desktop:** follow-up to the batch C review (r5-06-1 … r5-06-7)
+- **hub:** census on a copy, ~/ in send_file, device ids, copy (w07-5, w07-7, w16-7, w13-3, w01-3, w19-1)
+- **store:** open, migrate and restore without losing the database (w14-2, w14-3, w14-5, w14-6, w14-7, w01-8)
+- **transcript:** read a cut tail again wider (w10-1, w10-5)
+- **state:** pane words no longer beat the hooks (w08-1, w08-2, w08-3, w08-4, w08-5, w08-7, w08-9)
+- **prompt:** never type a prompt into an exited agent's shell (w09-1, w09-4, w09-5, w15-5, w16-4, w07-3, w15-4, w16-2, w17-2, w04-1)
+- **usage:** a limit stays shown while it lasts, one "% left", the hub's clock (w07-2, w07-9, w07-10, w15-3)
+- **people:** the redeem re-check judges the code's minter (w01-1)
+- **desktop:** whose wait a row is, one alert per cause, lists under search (w11-1, w11-2, w11-3, w11-7, w11-9, w11-10, w12-1..8, w03-5, w04-2)
+- **conversation:** client_msg_id on sends, the real prompt limit, stable thread rows, hub-gated toggles (w09-2, w09-3, w01-4, w09-6, w16-1, w04-4, w10-6, w10-7, w10-8, w03-6, w19-2, w06-5)
+- **desktop:** honest outcomes in kill, tour, settings, markdown, limits and re-provision (w04-1, w04-3, w04-5, w03-2, w07-5, w10-9, w10-10, w13-2, w15-6, w19-3)
+- **store:** references that outlived a removed or merged row (w02-5, w02-6, w02-7, w02-8, w13-4, w13-5, w01-5, w03-1, w03-4, w01-2, w16-3, w16-5)
+- **agent:** uninstall removes the agent's state and reports what it did not do (w01-6, w01-7)
+- **worktrees:** remote git scripts work on old git and start from what origin has (w02-1, w02-2, w02-3, w02-4, w17-1, w17-3)
+- **people:** a non-owner fleet admin cannot strip a person and pair as them (w01-1)
+- **accounts:** a login is never carried by name to a host that lacks it (w06-1, w06-2, w06-3, w06-4, w06-6)
+- **ci:** drift check reports clean and reaches stable releases, prune fails closed, nightly dispatch retries (w20-2, w20-3, w20-4, w20-5, w20-6, w20-8)
+- **hub:** safe restore steps in the rollback guide, VACUUM INTO backup, retention with a space in the path (w14-1, w14-4, w20-10)
+- **summaries:** catch-up summaries need their own toggle, not Jev's consent
+- **decide:** agents' reasons go to Jev only with the reply-text consent
+- **decide:** reply-text consent copy, the second opinion, summaries and Control's org
+- **share:** delete_worktree is an owner's call, as SESSION_REACH says
+- **agent-update:** the started binary, the proxy and a pre-config rollback
+- **missions:** a paused mission's open question waits on the person
+- **agents:** hung recoveries and orphaned pending actions
+- **trackers:** via-host timeouts and the write-back sync check
+- **routines:** stale runs, failed-run sessions and the seen list
+- **sessions:** codex rows, seed acks and ended conversations
+- **people:** a non-owner fleet admin hands devices only to people with no identity
+- **agents:** expire stale fleet-own proposals, dedupe queue_prompt retries
+- **people:** pairing defaults, person state, org member locks, enable_person
+- **provisioning:** partial rotations, unprovisioned hosts, tool PATH, add_host renames
+- **store:** record who created pinned dashboards and named tokens (migration 230)
+- **security:** redact more token shapes, scope the hook bearer to the voice relay
+- **lifecycle:** exit cleanup, undelivered start prompts, detached passes
+- **agent:** self-update, proxy fallback, upload cancel and uninstall
+- **desktop:** outbox, terminal, sharing, Today/Inbox, error copy
+- **worktrees:** run git in the right repository and keep slashed branches
+- **sharing,desktop:** veil form answerers, close review asks, hub copy
+- **store:** reused ids, host/project removal and missing row events
+- **files:** diffs and attachments on the host
+- **deps:** cookie 0.18.3 for RUSTSEC-2026-0594
+- **sessions:** lost rows, forms, moves and non-Claude agents
+- **projects:** let a merge through once the old checkout is gone, move repo-named settings
+- **accounts:** keep sign-in-again marks, read the host login live, guard login removal
+- **sessions:** Enter answers a trust prompt; lock re-entry reads as a bug
+- **trackers:** no double posts after a lost answer, no starved outbox, unarchive on start
+- **perf:** quiet polled reads, read-pool waiting missions, id-only session facts
+- **agents:** one card per call, revoked rules expire, operator gates
+- review-note veil on resolve, cancelled flow stays cancelled, voice busy 423, hidden-window polls, seed README (w03-2, w14-7, w19-4, w20-5, w20-6)
+- **hub:** agent link, hook-only relay token, backups and storage health
+- **routines:** retry and settle fixes, zone-aware schedules, close idle run sessions
+- **dashboards:** cut summary feeds, fence org-bound context, keep duplicate titles apart, doc filters (w14-2..5)
+- **security:** owner-only token minting, clipboard fence and secret redaction
+- **missions:** brake again after a resume, retry a failed planner, end grants with the mission
+- **update:** agent self-update, updater resume cap, proxy and channel push races
+- **terminal:** async pty_open, eof for a gone attach, no shell resurrection, overflow budget (w12-1..5)
+- **fleets:** re-list late, failed and removed extra fleets; narrow their bridge (w08-1..4)
+- **mcp:** trusted owner device for project setup commands and confirm approvals (w18-7, w18-8)
+- **review-notes:** veil co-grantees in list and the typed prompt (w01-5, w18-4)
+- **hub-storage:** find the tempdir's volume on Windows
+- **review20:** reconcile the batches' tests and one profile-sync edge
+- **accounts:** frontend follow-ups to batch A's account fixes
+- **account-switch:** re-check a planned switch right before its restart
+- **desktop:** review 20 batch F frontend fixes
+- **mcp:** dispatch_task refuses a forbidden worker login before its card
+- **move:** size only what the carry recreates, cut off without timeout (w07-2, w07-4)
+- **reconcile:** qualify the session's project in the worktree check, relink by key
+- **restore:** a lost session on a forbidden account is skipped, not failed
+- **catalog:** prune owed hosts and reset the early-retry backoff per episode (w07-1)
+- **projects:** merge notebooks and ticket space, refuse two checkouts or live sessions
+- **accounts:** summary, prompt tune and shell context help check the login
+- **provision:** write host files whole via stdin, tmp file and rename (w15-5)
+- **work:** never rerun a review or test run a person cancelled
+- **orchestrate:** planner, drafts and loop hold follow the account rules
+- **tmux:** C-locale macOS CPU and bounded local probes (w15-4, w15-7)
+- **grants:** close the review asks a move's share sweep revokes
+- **account-switch:** reach a setup token beside an expired login; durable backoff
+- **accounts:** login pickers count the org the host is filed under
+- **ssh:** read script output past a login banner (w15-2, w15-3)
+- **mcp:** close Control's write paths and let readonly devices read
+- **login-conflicts:** drop hidden hosts and token profiles from copied logins
+- **operator:** keep Control's token and its login configs intact on a birth
+- **accounts:** make sign-in again, new tokens and keys stick
+- **health:** judge claude_behind by health.version_max_age_secs
+- **loops:** report panicked and failed passes instead of a stale "ok"
+- **hub:** keep disk reads off the runtime workers
+- **hub:** watch store progress, bound the stop, and catch lock re-entry
+- **fleets:** keep a fleet removed while its Retry is connecting
+- **move:** carry prompt authors and kept review prompts, count mission spend once
+- **agent-install:** find a Homebrew tmux on Apple Silicon (w15-1)
+- **trust:** answer a person's Enter into the trust dialog with its yes row
+- **release:** list Linux tarballs before macOS ones in the manifest
+- **audit:** never keep a setup token in an mcp_call audit row
 
 ### Documentation
 - Plan first on the phone, in several repositories, and when a look fails
@@ -275,6 +434,11 @@ Entries before 0.2.4 were plain version bumps and were not recorded individually
 - **agents:** a rollout guide for the restated agents
 - **missions:** design for lanes — one lead session per lane, subagents inside, roadmap L0–L6
 
+- **release:** RELEASING.md matches the scripts (w20-9)
+- routines, operator gates, accounts and review notes match the code
+- **accounts:** conflicted logins rank last, per-model weekly windows
+- status entries for November's landed account and hub work; trace writers (w20-8, w20-9)
+- **contract:** log the additive wire changes since revision 18
 ## [0.6.4] - 2026-10-21
 
 ### Added
