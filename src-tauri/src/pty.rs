@@ -899,7 +899,15 @@ fn open_blocking(
     }
     // This machine may BE the session's host (an agent host the desktop
     // runs on): then attach locally, not over an ssh to itself.
-    let is_wsl = fleet_core::wsl::is_wsl_host(&args.host_alias);
+    // On Windows the agent of an agent host the desktop runs on lives in a
+    // WSL distribution, whose identity file the desktop's own home does not
+    // hold: ask the running distributions (`None` everywhere else).
+    let own_distro = if fleet_core::wsl::is_wsl_host(&args.host_alias) {
+        None
+    } else {
+        fleet_core::wsl::distro_hosting(&args.host_alias, &args.session_name)
+    };
+    let is_wsl = own_distro.is_some() || fleet_core::wsl::is_wsl_host(&args.host_alias);
     let host_alias = if is_wsl {
         args.host_alias.clone()
     } else {
@@ -919,12 +927,21 @@ fn open_blocking(
 
     #[cfg(windows)]
     log_conpty_once();
-    let argv = attach_argv(
-        &ssh.ssh_binary().to_string_lossy(),
-        &host_alias,
-        &args.session_name,
-        &mux_opts,
-    );
+    let argv = match own_distro.as_deref() {
+        Some(distro) => attach_argv_with(
+            Some(distro),
+            &ssh.ssh_binary().to_string_lossy(),
+            &host_alias,
+            &args.session_name,
+            &mux_opts,
+        ),
+        None => attach_argv(
+            &ssh.ssh_binary().to_string_lossy(),
+            &host_alias,
+            &args.session_name,
+            &mux_opts,
+        ),
+    };
     let mut cmd = CommandBuilder::new(&argv[0]);
     cmd.args(&argv[1..]);
     for (k, v) in attach_env(|k| std::env::var(k).ok()) {

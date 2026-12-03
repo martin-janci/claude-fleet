@@ -419,9 +419,20 @@ fn detect(_timeout: Duration) -> Listing {
 }
 
 /// Run a `--list`-shaped command with a deadline and parse what it printed.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn list_with_deadline(cmd: std::process::Command, timeout: Duration) -> Listing {
+    match run_with_deadline(cmd, timeout) {
+        None => Listing::NoAnswer,
+        Some((false, _)) => Listing::NonZero,
+        Some((true, out)) => Listing::Found(parse_list(&out)),
+    }
+}
+
+/// Run `cmd` with a deadline: whether it exited 0, and its stdout. `None`
+/// when it could not be run or overran (then it is killed, not left behind).
 /// stdout is read on its own thread so a full pipe never stalls the child.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn list_with_deadline(mut cmd: std::process::Command, timeout: Duration) -> Listing {
+fn run_with_deadline(mut cmd: std::process::Command, timeout: Duration) -> Option<(bool, Vec<u8>)> {
     use std::io::Read;
     let Ok(mut child) = cmd
         .env("WSL_UTF8", "1")
@@ -430,12 +441,12 @@ fn list_with_deadline(mut cmd: std::process::Command, timeout: Duration) -> List
         .stderr(std::process::Stdio::null())
         .spawn()
     else {
-        return Listing::NoAnswer;
+        return None;
     };
     let Some(mut stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();
-        return Listing::NoAnswer;
+        return None;
     };
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
@@ -452,15 +463,132 @@ fn list_with_deadline(mut cmd: std::process::Command, timeout: Duration) -> List
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Listing::NoAnswer;
+                return None;
             }
         }
     };
     let out = reader.join().unwrap_or_default();
-    if !status.success() {
-        return Listing::NonZero;
+    Some((status.success(), out))
+}
+
+/// Separates the identity file from tmux's answer in [`hosting_probe_script`]'s
+/// output.
+const PROBE_MARK: &str = "__fleet_wsl_hosting__";
+
+/// The script [`distro_hosting`] runs in a distribution: print the
+/// fleet-agent's identity file (when there is one), then whether this
+/// distribution's tmux has `session_name`, exactly.
+pub fn hosting_probe_script(session_name: &str) -> String {
+    format!(
+        "cat \"$HOME\"/{path} 2>/dev/null; printf '\\n{PROBE_MARK}'; \
+         if tmux has-session -t {target} 2>/dev/null; then printf yes; else printf no; fi",
+        path = fleet_proto::identity::RELATIVE_PATH,
+        target = crate::shell::quote(&crate::tmux::exact_session(session_name)),
+    )
+}
+
+/// What [`hosting_probe_script`] printed: the alias the distribution's
+/// fleet-agent says it is (`None` without a readable identity file), and
+/// whether its tmux has the session.
+pub fn read_hosting_probe(out: &str) -> (Option<String>, bool) {
+    let Some((id, has)) = out.rsplit_once(PROBE_MARK) else {
+        return (None, false);
+    };
+    (
+        fleet_proto::identity::parse(id).map(|id| id.host_alias),
+        has.trim() == "yes",
+    )
+}
+
+/// How long [`distro_hosting`] trusts what a distribution's identity file
+/// said, so attaching to some other host does not ask every distribution
+/// again each time.
+const IDENTITY_TTL: Duration = Duration::from_secs(60);
+
+/// Each running distribution's agent alias as last read: `(distribution,
+/// when, alias)`.
+static IDENTITIES: std::sync::Mutex<Vec<(String, Instant, Option<String>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Whether a distribution must be asked about `alias`: not when what it said
+/// within [`IDENTITY_TTL`] names another alias (or none).
+pub fn must_ask(cached: Option<(Instant, Option<&str>)>, alias: &str, now: Instant) -> bool {
+    match cached {
+        Some((at, said)) if now.saturating_duration_since(at) < IDENTITY_TTL => said == Some(alias),
+        _ => true,
     }
-    Listing::Found(parse_list(&out))
+}
+
+/// The running WSL distribution on THIS machine that is the fleet host
+/// `alias` and holds `session_name`: its fleet-agent's identity file names
+/// that alias and its tmux has the session. Blocking; never under a lock.
+///
+/// The case it exists for is a Windows desktop on a machine whose agent runs
+/// in WSL: the desktop's own home has no identity file (the agent's is in
+/// the distribution), so the attach went to `ssh <alias>`, which from the
+/// machine itself is a host key it never recorded, a login it may not have,
+/// or Windows' own sshd. Only RUNNING distributions are asked, so a stopped
+/// one is never booted, and only on Windows once detection is in use.
+pub fn distro_hosting(alias: &str, session_name: &str) -> Option<String> {
+    if !ENABLED.load(Ordering::Acquire) || alias == "local" || alias.starts_with(ALIAS_PREFIX) {
+        return None;
+    }
+    let Listing::Found(running) = list_running(Duration::from_secs(3)) else {
+        return None;
+    };
+    for distro in running {
+        let cached = {
+            let ids = IDENTITIES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            ids.iter()
+                .find(|(d, _, _)| *d == distro)
+                .map(|(_, at, said)| (*at, said.clone()))
+        };
+        if !must_ask(
+            cached.as_ref().map(|(at, said)| (*at, said.as_deref())),
+            alias,
+            Instant::now(),
+        ) {
+            continue;
+        }
+        let mut cmd = crate::proc::std_command(wsl_binary());
+        cmd.args(exec_args(&distro, &[&hosting_probe_script(session_name)]));
+        let Some((_, out)) = run_with_deadline(cmd, Duration::from_secs(5)) else {
+            continue;
+        };
+        let (said, has) = read_hosting_probe(&String::from_utf8_lossy(&out));
+        let hit = said.as_deref() == Some(alias) && has;
+        {
+            let mut ids = IDENTITIES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            ids.retain(|(d, _, _)| *d != distro);
+            ids.push((distro.clone(), Instant::now(), said));
+        }
+        if hit {
+            tracing::info!(
+                alias,
+                distro,
+                "[wsl] the host is this machine's own distribution; attaching through wsl.exe"
+            );
+            return Some(distro);
+        }
+    }
+    None
+}
+
+/// `wsl.exe --list --running --quiet` with a deadline.
+#[cfg(windows)]
+fn list_running(timeout: Duration) -> Listing {
+    let mut cmd = crate::proc::std_command(wsl_binary());
+    cmd.args(["--list", "--running", "--quiet"]);
+    list_with_deadline(cmd, timeout)
+}
+
+#[cfg(not(windows))]
+fn list_running(_timeout: Duration) -> Listing {
+    Listing::NoAnswer
 }
 
 /// The `wsl.exe` arguments that run `args` in `distro` the way `ssh` would
@@ -791,5 +919,84 @@ mod tests {
         assert!(!is_wsl_host("mefistos"));
         set_for_tests(Vec::new());
         assert!(!is_wsl_host("wsl-ubuntu"));
+    }
+
+    /// The probe's output names the distribution's agent alias and whether
+    /// its tmux has the session; anything else reads as "not this host".
+    #[test]
+    fn the_hosting_probe_reads_the_agent_alias_and_the_session() {
+        let id = r#"{"host_alias":"apollo","hub":"wss://hub/agent"}"#;
+        assert_eq!(
+            read_hosting_probe(&format!("{id}\n\n{PROBE_MARK}yes")),
+            (Some("apollo".into()), true)
+        );
+        assert_eq!(
+            read_hosting_probe(&format!("{id}\n{PROBE_MARK}no")),
+            (Some("apollo".into()), false)
+        );
+        // No identity file: the session alone never makes it this host.
+        assert_eq!(
+            read_hosting_probe(&format!("\n{PROBE_MARK}yes")),
+            (None, true)
+        );
+        assert_eq!(read_hosting_probe("garbage"), (None, false));
+        assert_eq!(
+            read_hosting_probe(&format!(r#"{{"host_alias":"-x"}}{PROBE_MARK}yes"#)),
+            (None, true),
+            "an alias the identity file may not carry"
+        );
+    }
+
+    /// The script really runs under `sh`: it prints the identity file under
+    /// `$HOME` and asks tmux (here a socket directory with no server) about
+    /// the session, quoting a hostile session name as one inert argument.
+    #[cfg(unix)]
+    #[test]
+    fn the_hosting_probe_script_runs_under_sh() {
+        let home = tempfile::tempdir().unwrap();
+        let id = r#"{"host_alias":"apollo","hub":""}"#;
+        let file = fleet_proto::identity::path(home.path());
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, id).unwrap();
+        let tmux_dir = tempfile::tempdir().unwrap();
+        let canary = home.path().join("pwned");
+        let name = format!("s'; touch {} #", canary.display());
+        let out = std::process::Command::new("sh")
+            .args(["-c", &hosting_probe_script(&name)])
+            .env("HOME", home.path())
+            .env("TMUX_TMPDIR", tmux_dir.path())
+            .env_remove("TMUX")
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            read_hosting_probe(&out),
+            (Some("apollo".into()), false),
+            "{out}"
+        );
+        assert!(!canary.exists(), "the session name ran as a command");
+    }
+
+    /// A distribution whose agent said, within the TTL, that it is another
+    /// host is not asked again; one it never answered for, or long ago, is.
+    #[test]
+    fn a_distribution_is_asked_again_only_when_it_may_be_the_host() {
+        let now = Instant::now();
+        assert!(must_ask(None, "apollo", now));
+        assert!(must_ask(Some((now, Some("apollo"))), "apollo", now));
+        assert!(!must_ask(Some((now, Some("mac"))), "apollo", now));
+        assert!(!must_ask(Some((now, None)), "apollo", now));
+        let stale = now - IDENTITY_TTL - Duration::from_secs(1);
+        assert!(must_ask(Some((stale, Some("mac"))), "apollo", now));
+    }
+
+    /// Off Windows (detection never enabled) nothing is asked.
+    #[test]
+    fn no_distribution_hosts_anything_where_detection_is_off() {
+        if !ENABLED.load(Ordering::Acquire) {
+            assert_eq!(distro_hosting("apollo", "s"), None);
+        }
+        assert_eq!(distro_hosting("local", "s"), None);
+        assert_eq!(distro_hosting("wsl-ubuntu", "s"), None);
     }
 }
