@@ -52,6 +52,7 @@ concurrency:
 # a morning:
 #
 #   job                  measured   ceiling
+#   placement           (new: APOLLO or hosted)  5
 #   changes             (new: the docs-only filter)  5
 #   version-consistency      0:10        15
 #   ag                       0:16        15
@@ -91,6 +92,57 @@ env:
   FLEET_SCALE_BUDGETS: "1"
 
 jobs:
+  # WHERE THE LINUX LEGS RUN: APOLLO WHEN IT IS UP, GITHUB OTHERWISE.
+  # APOLLO (the owner's 32-thread desktop) hosts self-hosted runners labelled
+  # `apollo`, in a WSL distro of their own (docs/self-hosted-runner.md). GitHub
+  # has no "use this runner if it is online, else that one": a job bound to a
+  # self-hosted label waits up to a day for it. So this job asks the API
+  # first and hands the heavy Linux legs (ag, rust, hub-headless, hub-image,
+  # frontend) a `runs-on` value: APOLLO's labels when at least one of its
+  # runners is online and idle, `ubuntu-24.04` in every other case. It runs
+  # beside `changes`, so it adds no time before them.
+  #
+  # Every doubt picks GitHub: a PR from a fork (its code never reaches the
+  # PC; secrets are withheld from forks anyway), no RUNNER_STATUS_TOKEN
+  # secret (a fine-grained PAT, Administration: read-only, on this repo —
+  # GITHUB_TOKEN cannot list runners), an API error, the repository variable
+  # CI_SELF_HOSTED set to `off` (the kill switch), or every APOLLO runner busy.
+  # If this job itself fails, its output is empty and the legs fall back to
+  # `ubuntu-24.04` through the `||` in their runs-on.
+  #
+  # The window it cannot close: APOLLO goes offline between this check and
+  # the job's pickup (a reboot, a crash). That job then waits for APOLLO to
+  # come back; cancel and re-run the workflow and it goes to GitHub.
+  placement:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      linux: ${{ steps.pick.outputs.linux }}
+    steps:
+      - id: pick
+        env:
+          GH_TOKEN: ${{ secrets.RUNNER_STATUS_TOKEN }}
+          FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+          SWITCH: ${{ vars.CI_SELF_HOSTED }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -uo pipefail
+          pick() { echo "linux=$1" >> "$GITHUB_OUTPUT"; echo "Linux legs run on $1: $2"; }
+          hosted='"ubuntu-24.04"'
+          if [ "$FORK" = true ]; then pick "$hosted" "a fork's pull request never runs on a self-hosted runner"; exit 0; fi
+          if [ "$SWITCH" = off ]; then pick "$hosted" "repository variable CI_SELF_HOSTED is off"; exit 0; fi
+          if [ -z "$GH_TOKEN" ]; then pick "$hosted" "no RUNNER_STATUS_TOKEN secret"; exit 0; fi
+          idle=$(curl -fsS --max-time 15 \
+              -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/$REPO/actions/runners?per_page=100" \
+            | jq '[.runners[] | select(.status == "online" and (.busy | not) and any(.labels[]; .name == "apollo"))] | length') \
+            || idle=""
+          case "$idle" in
+            ''|*[!0-9]*) pick "$hosted" "the runner API did not answer" ;;
+            0) pick "$hosted" "no idle APOLLO runner online" ;;
+            *) pick '["self-hosted","linux","apollo"]' "$idle idle APOLLO runner(s) online" ;;
+          esac
+
   # SKIP THE BUILD WHEN A PR TOUCHES ONLY PROSE THAT NOTHING READS. A PR that
   # changed one plan or the build audit still ran every leg below: ten jobs,
   # 10-14 minutes, the Windows and macOS runners among them (#432 changed one
@@ -257,14 +309,15 @@ jobs:
   # runs it under the stock /bin/bash 3.2 — the whole point of ag's
   # bash-3.2 rules — because the test pins PATH to $FAKE:/usr/bin:/bin.
   ag:
-    needs: changes
+    needs: [changes, placement]
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         os: ${{ fromJSON((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:all-os')) && '["macos-latest","ubuntu-24.04"]' || '["ubuntu-24.04"]') }}
-    runs-on: ${{ matrix.os }}
+    # The Linux leg goes where the `placement` job sent it (APOLLO or hosted).
+    runs-on: ${{ matrix.os == 'ubuntu-24.04' && fromJSON(needs.placement.outputs.linux || '"ubuntu-24.04"') || matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - name: ag launcher tests
@@ -283,7 +336,7 @@ jobs:
         run: shellcheck -s bash tools/voice/arecord scripts/voice-arecord-test.sh
 
   rust:
-    needs: changes
+    needs: [changes, placement]
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     # 90, not 60: the macOS leg's `cargo test --workspace` ran 43 and 56
     # minutes on main and was cancelled at 59:24 (run 45066155675). A cancelled
@@ -296,9 +349,22 @@ jobs:
       fail-fast: false
       matrix:
         os: ${{ fromJSON((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:all-os')) && '["macos-latest","ubuntu-24.04"]' || '["ubuntu-24.04"]') }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'ubuntu-24.04' && fromJSON(needs.placement.outputs.linux || '"ubuntu-24.04"') || matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      # ON APOLLO, target/ OUTLIVES THE RUN. A hosted runner starts empty and
+      # restores ~1.2 GB from rust-cache; a self-hosted one keeps its build
+      # directory, so the next run compiles only what changed. checkout's
+      # `git clean -ffdx` would delete a real target/, so it is a symlink to a
+      # directory per runner and per job (two runners never share one: two
+      # builds in one target/ corrupt each other). rust-cache is skipped
+      # there: restoring it would overwrite the warm directory with an older
+      # one. The host empties these directories weekly.
+      - name: Persistent target/ (self-hosted)
+        if: runner.environment == 'self-hosted'
+        run: |
+          d="$HOME/ci-target/$GITHUB_REPOSITORY/$RUNNER_NAME/$GITHUB_JOB"
+          mkdir -p "$d" && rm -rf target && ln -s "$d" target
       # Tauri 2 Linux prerequisites (https://v2.tauri.app/start/prerequisites/)
       # plus the gtk/soup/jsc dev packages its build scripts probe via
       # pkg-config. macOS runners ship everything needed. Keep this list in
@@ -328,6 +394,7 @@ jobs:
       # 1.2 GB duplicate of main's Linux cache and the repo sat at 9.9 GB of
       # GitHub's 10 GB, one save from evicting a cache main does use.
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
         with:
           workspaces: .
           cache-on-failure: true
@@ -471,14 +538,21 @@ jobs:
   # fleet-update (the update engine) is held to the same rule: fleet-updater
   # and, later, fleet-agent depend on it.
   hub-headless:
-    needs: changes
+    needs: [changes, placement]
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON(needs.placement.outputs.linux || '"ubuntu-24.04"') }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+      # See `rust` above: a warm target/ on APOLLO, rust-cache on hosted.
+      - name: Persistent target/ (self-hosted)
+        if: runner.environment == 'self-hosted'
+        run: |
+          d="$HOME/ci-target/$GITHUB_REPOSITORY/$RUNNER_NAME/$GITHUB_JOB"
+          mkdir -p "$d" && rm -rf target && ln -s "$d" target
       - uses: dtolnay/rust-toolchain@1.99.0
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
         with:
           workspaces: .
           key: hub-headless
@@ -578,13 +652,21 @@ jobs:
   # It reads the release builds' amd64 layer cache and writes none, so a PR
   # never evicts what the next tag build reuses.
   hub-image:
-    needs: changes
+    needs: [changes, placement]
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON(needs.placement.outputs.linux || '"ubuntu-24.04"') }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      # ON APOLLO THE LAYERS STAY IN THE LOCAL DAEMON. The `docker` driver
+      # builds in the host's own daemon, whose layer cache outlives the run,
+      # so only changed layers rebuild; the hosted default (a throwaway
+      # docker-container builder) reads the release layer cache from GHA
+      # instead. The `docker` driver cannot import a gha cache, hence the
+      # empty cache-from there. The host prunes images older than a week.
       - uses: docker/setup-buildx-action@v3
+        with:
+          driver: ${{ runner.environment == 'self-hosted' && 'docker' || 'docker-container' }}
       - name: Build crates/fleet-hub/Dockerfile
         uses: docker/build-push-action@v6
         with:
@@ -597,7 +679,7 @@ jobs:
           load: true
           push: false
           tags: fleet-hub:ci
-          cache-from: type=gha,scope=linux/amd64
+          cache-from: ${{ runner.environment == 'github-hosted' && 'type=gha,scope=linux/amd64' || '' }}
       - name: Run the image
         run: |
           set -euo pipefail
@@ -615,7 +697,7 @@ jobs:
           load: true
           push: false
           tags: fleet-updater:ci
-          cache-from: type=gha,scope=updater-linux/amd64
+          cache-from: ${{ runner.environment == 'github-hosted' && 'type=gha,scope=updater-linux/amd64' || '' }}
       - name: Run the updater image
         run: |
           set -euo pipefail
@@ -624,23 +706,25 @@ jobs:
           case "$out" in "fleet-updater "*) ;; *) echo "unexpected --version output"; exit 1 ;; esac
 
   frontend:
-    needs: changes
+    needs: [changes, placement]
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: ${{ fromJSON((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:all-os')) && '["macos-latest","ubuntu-24.04","windows-latest"]' || '["ubuntu-24.04"]') }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'ubuntu-24.04' && fromJSON(needs.placement.outputs.linux || '"ubuntu-24.04"') || matrix.os }}
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       # pnpm version comes from "packageManager" in package.json.
       - uses: pnpm/action-setup@v4
+      # On APOLLO pnpm's store is already on disk from the last run, so the
+      # GHA cache (a download and an upload of the whole store) is skipped.
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
-          cache: 'pnpm'
+          cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
       - run: pnpm install --frozen-lockfile
       - run: pnpm run check
       - run: pnpm run test
