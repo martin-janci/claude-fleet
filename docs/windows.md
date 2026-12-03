@@ -158,6 +158,15 @@ to trust its key. Answer `yes` once and the key is recorded in
 host the app listed through a hub or an agent before this machine ever
 dialled it.
 
+A session on THIS machine's own agent host never goes through `ssh`: when
+the fleet-agent runs in one of this machine's WSL distributions, the
+attach asks each running distribution for the agent's identity file
+(`~/.local/state/fleet-agent/identity.json`) and whether its tmux has the
+session, and attaches through `wsl.exe` when both say so. Without that,
+`ssh <alias>` from the machine itself reached either a host key it had
+never recorded or Windows' own sshd. A stopped distribution is not asked,
+so it is never booted for an attach.
+
 ## SSH without multiplexing
 
 On macOS and Linux, the app keeps one SSH connection per host open

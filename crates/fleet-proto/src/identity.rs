@@ -50,8 +50,14 @@ pub fn valid_alias(alias: &str) -> bool {
 /// Read the file under `home`. `None` when it is missing, unreadable, not
 /// JSON, or names an alias [`valid_alias`] refuses.
 pub fn read(home: &Path) -> Option<LocalIdentity> {
-    let text = std::fs::read_to_string(path(home)).ok()?;
-    let id: LocalIdentity = serde_json::from_str(&text).ok()?;
+    parse(&std::fs::read_to_string(path(home)).ok()?)
+}
+
+/// The file's content from its text, read some other way than [`read`] (a
+/// Windows desktop asks a WSL distribution for it). `None` when it is not
+/// JSON or names an alias [`valid_alias`] refuses.
+pub fn parse(text: &str) -> Option<LocalIdentity> {
+    let id: LocalIdentity = serde_json::from_str(text.trim()).ok()?;
     valid_alias(&id.host_alias).then_some(id)
 }
 
