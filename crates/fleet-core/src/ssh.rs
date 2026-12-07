@@ -2035,6 +2035,25 @@ impl SshExec for LocalExec {
     }
 }
 
+/// `SshExec` contract: ssh exiting 255 is a transport failure (the host was
+/// never reached, a refused or timed-out connect, a failed login, or the
+/// connection dropped) and comes back as `Ok(Output)`, not `Err`. That
+/// outcome as the error it is, `E_SSH` carrying ssh's own stderr, so the UI
+/// shows "couldn't reach the host" rather than ssh's raw line under a tmux
+/// code; `None` for any other exit. Only for a REMOTE run: a local script
+/// may exit 255 itself.
+pub fn host_unreached(host: &str, out: &Output) -> Option<IpcError> {
+    (out.status.code() == Some(255)).then(|| {
+        IpcError::new(
+            codes::E_SSH,
+            format!(
+                "ssh to {host} failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        )
+    })
+}
+
 /// ssh exiting 255 because its ControlMaster died under it (laptop sleep,
 /// roaming, the remote sshd restarting) — as opposed to 255 because the host
 /// is down. The former deserves a fresh master and one more try.

@@ -244,6 +244,15 @@ pub fn pane_is_attached(stdout: &str) -> bool {
     !matches!(stdout.trim().parse::<u32>(), Ok(0))
 }
 
+/// [`crate::ssh::run_shell`]'s ssh exit 255 as `E_SSH`. `local` runs bash
+/// here, whose own 255 is the script's, so it is left to the caller.
+fn unreached(host_alias: &str, out: &std::process::Output) -> Option<IpcError> {
+    if host_alias == "local" {
+        return None;
+    }
+    crate::ssh::host_unreached(host_alias, out)
+}
+
 /// `press_enter` on any executor: skip the pane when a person is attached
 /// to it (or the probe cannot tell), else send Enter. Autofix's stuck
 /// fixes (`service::autofix::stuck`) press through this too.
@@ -262,6 +271,9 @@ pub async fn press_enter_on(
     }
     let out =
         crate::ssh::run_shell(ssh, host_alias, &press_enter_script(tmux_name), timeout).await?;
+    if let Some(e) = unreached(host_alias, &out) {
+        return Err(e);
+    }
     if !out.status.success() {
         return Err(IpcError::new(
             codes::E_TMUX,
@@ -431,6 +443,9 @@ async fn answer_trust(
     let timeout = std::time::Duration::from_secs(10);
     let run = |script: String| async move {
         let out = crate::ssh::run_shell(ssh, host_alias, &script, timeout).await?;
+        if let Some(e) = unreached(host_alias, &out) {
+            return Err(e);
+        }
         if !out.status.success() {
             return Err(IpcError::new(
                 codes::E_TMUX,
@@ -1099,6 +1114,22 @@ mod tests {
             Reply::ok(first),
         );
         fake
+    }
+
+    /// The host stops answering after the attached probe (ssh exits 255):
+    /// answering the trust dialog fails as `E_SSH`, the transport, not as
+    /// `E_TMUX` carrying ssh's raw line.
+    #[tokio::test(start_paused = true)]
+    async fn a_host_lost_mid_trust_answer_is_e_ssh_not_e_tmux() {
+        use crate::ssh_fake::{FakeSsh, Match, Reply};
+        let fake = FakeSsh::new();
+        fake.on(Match::Any, Reply::Unreachable).on(
+            Match::script(&attached_probe_script("work-1")),
+            Reply::ok("0\n"),
+        );
+        let err = accept_trust_on(&fake, "h1", "work-1").await.unwrap_err();
+        assert_eq!(err.code, codes::E_SSH, "{err:?}");
+        assert!(err.message.contains("No route to host"), "{}", err.message);
     }
 
     /// The keys sent to the pane, in order.

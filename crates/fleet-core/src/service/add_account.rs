@@ -1153,6 +1153,11 @@ async fn login_code(args: &AddAccountArgs, ssh: &dyn SshExec) -> Result<(), IpcE
                 "run the command there and paste the code in that terminal",
             )
         })?;
+    if args.host_alias != "local" {
+        if let Some(e) = crate::ssh::host_unreached(&args.host_alias, &out) {
+            return Err(e);
+        }
+    }
     if !out.status.success() {
         return Err(IpcError::new(
             codes::E_TMUX,

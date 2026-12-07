@@ -331,17 +331,12 @@ async fn run_tmux_script(
             ),
         ));
     }
-    // `SshExec` contract: ssh exiting 255 without the typing mark never
-    // reached the host (refused, timed out, failed login) — `Ok`, not `Err`.
-    // A transport failure, not a tmux one, and nothing was typed.
-    if host_alias != "local" && out.status.code() == Some(255) {
-        return Err(IpcError::new(
-            codes::E_SSH,
-            format!(
-                "ssh to {host_alias} failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ),
-        ));
+    // ssh exiting 255 without the typing mark never reached the host: a
+    // transport failure, not a tmux one, and nothing was typed.
+    if host_alias != "local" {
+        if let Some(e) = crate::ssh::host_unreached(host_alias, &out) {
+            return Err(e);
+        }
     }
     if !out.status.success() {
         return Err(IpcError::new(
