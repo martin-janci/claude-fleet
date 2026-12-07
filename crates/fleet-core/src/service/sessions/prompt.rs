@@ -331,6 +331,18 @@ async fn run_tmux_script(
             ),
         ));
     }
+    // `SshExec` contract: ssh exiting 255 without the typing mark never
+    // reached the host (refused, timed out, failed login) — `Ok`, not `Err`.
+    // A transport failure, not a tmux one, and nothing was typed.
+    if host_alias != "local" && out.status.code() == Some(255) {
+        return Err(IpcError::new(
+            codes::E_SSH,
+            format!(
+                "ssh to {host_alias} failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        ));
+    }
     if !out.status.success() {
         return Err(IpcError::new(
             codes::E_TMUX,
@@ -1423,6 +1435,36 @@ mod prompt_tests {
         for want in ["force or not", "Restart", "terminal"] {
             assert!(e.message.contains(want), "{want}: {}", e.message);
         }
+    }
+
+    /// ssh exiting 255 before the typing script printed its mark never
+    /// reached the host (`SshExec` contract: `Ok`, not `Err`). That is a
+    /// transport failure, `E_SSH`, so the composer says "couldn't reach the
+    /// host" rather than showing ssh's raw line under `E_TMUX`; and nothing
+    /// was typed, so it is not a may-have-run code.
+    #[tokio::test]
+    async fn a_host_ssh_never_reached_is_a_transport_failure_not_a_tmux_one() {
+        use crate::ssh_fake::{FakeSsh, Match, Reply};
+        let fake = FakeSsh::new();
+        let connect_err = "ssh: connect to host 10.8.0.2 port 22: Connection timed out";
+        fake.on_host("h", Match::contains("tmux"), Reply::fail(255, connect_err));
+        let e = run_tmux_script("h", &fake, "tmux send-keys")
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, codes::E_SSH, "{}", e.message);
+        assert!(!codes::may_have_run(&e.code));
+        assert!(e.message.contains(connect_err), "{}", e.message);
+        // A tmux failure on a reached host is still E_TMUX.
+        let fake = FakeSsh::new();
+        fake.on_host(
+            "h",
+            Match::contains("tmux"),
+            Reply::fail(1, "can't find pane"),
+        );
+        let e = run_tmux_script("h", &fake, "tmux send-keys")
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, codes::E_TMUX);
     }
 
     #[test]
