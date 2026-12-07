@@ -1748,6 +1748,18 @@ impl crate::tmux::TmuxExec for RebootedTmux {
             .push(format!("respawn {name} running {cmd}"));
         Ok(())
     }
+    async fn respawn_pane_in(
+        &self,
+        name: &str,
+        cwd: &std::path::Path,
+        cmd: &str,
+    ) -> Result<(), IpcError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("respawn {name} in {} running {cmd}", cwd.display()));
+        Ok(())
+    }
     async fn capture_pane(&self, _: &str) -> Result<String, IpcError> {
         Ok(String::new())
     }
@@ -1765,9 +1777,13 @@ impl crate::tmux::TmuxExec for RebootedTmux {
 #[tokio::test]
 async fn a_restart_with_no_tmux_session_creates_one_instead_of_respawning() {
     let tmux = RebootedTmux::listing(&[]);
-    super::lifecycle::restart_unrepaired(&tmux, "fleet-operator", "cl --resume x", || async {
-        Ok("/home/u/.claude-fleet/operator".to_string())
-    })
+    super::lifecycle::restart_unrepaired(
+        &tmux,
+        "fleet-operator",
+        "cl --resume x",
+        true,
+        || async { Ok("/home/u/.claude-fleet/operator".to_string()) },
+    )
     .await
     .unwrap();
     assert_eq!(
@@ -1776,19 +1792,41 @@ async fn a_restart_with_no_tmux_session_creates_one_instead_of_respawning() {
     );
 }
 
-/// A tmux session that is still there keeps the plain respawn, and the cwd
-/// (which may cost an SSH round trip) is never resolved.
+/// A live tmux session with no directory of its own (an orphan) keeps the
+/// plain respawn where it ran, and the cwd (which may cost an SSH round
+/// trip) is never resolved.
 #[tokio::test]
-async fn a_restart_of_a_live_tmux_session_still_respawns_it() {
-    let tmux = RebootedTmux::listing(&["other", "fleet-operator"]);
-    super::lifecycle::restart_unrepaired(&tmux, "fleet-operator", "cl --resume x", || async {
-        panic!("the cwd is only resolved for a session that has to be created")
+async fn a_restart_of_a_live_orphan_respawns_it_where_it_ran() {
+    let tmux = RebootedTmux::listing(&["other", "orphan"]);
+    super::lifecycle::restart_unrepaired(&tmux, "orphan", "cl --resume x", false, || async {
+        panic!("the cwd is only resolved for a session with a directory of its own")
     })
+    .await
+    .unwrap();
+    assert_eq!(tmux.calls(), vec!["respawn orphan running cl --resume x"]);
+}
+
+/// A live tmux session whose directory fleet knows is respawned INTO it. A
+/// plain `respawn-pane` starts in the pane's original start directory, and
+/// Control's pane on apollo had one from another host
+/// (`/home/dev/.claude-fleet/operator`): tmux fell back to the home folder,
+/// Claude stopped at the home folder's trust dialog, and the Control that
+/// had just been moved there answered nobody (2026-12-07).
+#[tokio::test]
+async fn a_restart_of_a_live_session_with_its_own_directory_respawns_into_it() {
+    let tmux = RebootedTmux::listing(&["other", "fleet-operator"]);
+    super::lifecycle::restart_unrepaired(
+        &tmux,
+        "fleet-operator",
+        "cl --resume x",
+        true,
+        || async { Ok("/home/u/.claude-fleet/operator".to_string()) },
+    )
     .await
     .unwrap();
     assert_eq!(
         tmux.calls(),
-        vec!["respawn fleet-operator running cl --resume x"]
+        vec!["respawn fleet-operator in /home/u/.claude-fleet/operator running cl --resume x"]
     );
 }
 
@@ -1803,18 +1841,48 @@ fn record_operator(s: &crate::store::Store, host: &str) {
     .unwrap();
 }
 
-/// Which directory a gone session is re-created in: a system project's own
-/// path, else the operator's directory for the recorded operator (the live
-/// row had lost its project), else the host's home.
+/// Which directory a gone session is re-created in: the operator's own
+/// directory on THAT host for a row on the operator's project or the
+/// recorded operator, another system project's own path, else the host's
+/// home.
 #[test]
 fn a_gone_pane_is_recreated_in_its_system_dir_the_operator_dir_or_home() {
     use super::lifecycle::{gone_pane_cwd, GonePaneCwd};
     let s = crate::store::Store::open_in_memory().unwrap();
     s.upsert_host("mefistos").unwrap();
+    s.upsert_host("apollo").unwrap();
     record_operator(&s, "mefistos");
     let op = crate::service::operator::OPERATOR_TMUX_NAME;
+    // The operator's project has ONE path for the whole fleet: the directory
+    // on the host of its last birth.
+    let operator_pid = s
+        .upsert_system_project(
+            crate::service::operator::OPERATOR_OWNER,
+            crate::service::operator::OPERATOR_REPO,
+            "/home/dev/.claude-fleet/operator",
+        )
+        .unwrap();
+    // An earlier Control's row on another host, whose home is not that one.
+    s.upsert_session(
+        op,
+        "apollo",
+        Some(operator_pid),
+        None,
+        1,
+        1,
+        "running",
+        None,
+    )
+    .unwrap();
+    let row = s.get_session(op, "apollo").unwrap();
+    assert_eq!(
+        gone_pane_cwd(&s, row.as_ref(), "apollo", op).unwrap(),
+        GonePaneCwd::Operator,
+        "the operator's directory is resolved on the host being started, \
+         never taken from the host of its last birth"
+    );
     let pid = s
-        .upsert_system_project("fleet", "operator", "/home/u/.claude-fleet/operator")
+        .upsert_system_project("fleet", "other-system", "/home/u/.claude-fleet/operator")
         .unwrap();
 
     s.upsert_session(op, "mefistos", None, None, 1, 1, "running", None)

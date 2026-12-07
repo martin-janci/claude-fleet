@@ -2887,7 +2887,8 @@ pub async fn restart_session(
                 tmux.restart_session(&args.name, &pane_cmd).await?
             }
             None => {
-                restart_unrepaired(&*tmux, &args.name, &pane_cmd, || {
+                let own_dir = gone_cwd.is_own_dir();
+                restart_unrepaired(&*tmux, &args.name, &pane_cmd, own_dir, || {
                     resolve_gone_pane_cwd(gone_cwd, &args.host_alias, ssh.as_ref())
                 })
                 .await?
@@ -3148,23 +3149,40 @@ pub(super) fn restart_guard(
     guard_not_controller(s.get_controller()?.as_ref(), host_alias, name, force)
 }
 
-/// Where [`restart_session`] starts a NEW tmux session for a row repair
-/// declines (no project, a system project, no row at all) once its tmux
-/// session is gone. Decided under the store lock, resolved after it.
+/// Where [`restart_session`] starts the pane of a row repair declines (no
+/// project, a system project, no row at all): the directory a tmux session
+/// that is gone is created in, and the one a live pane is respawned into
+/// when it is the session's own ([`GonePaneCwd::is_own_dir`]). Decided under
+/// the store lock, resolved after it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum GonePaneCwd {
-    /// A system project's `base_path`: stored absolute, the cwd verbatim on
-    /// any host (`fetch_system_base_path`).
+    /// A system project's `base_path`: stored absolute
+    /// (`fetch_system_base_path`).
     Fixed(String),
     /// The UX agent's directory, [`crate::service::operator::OPERATOR_DIR`],
+    /// on the host being started: for a row on the operator's project, and
     /// for a recorded operator row that lost its project.
     Operator,
     /// The host's home directory: an orphan has no directory of its own.
     Home,
 }
 
-/// PURE (given the store): see [`GonePaneCwd`]. A system project wins over
-/// the operator check because it is the exact path the operator was born in.
+impl GonePaneCwd {
+    /// Whether fleet knows the directory this session belongs in, so a
+    /// restart puts it there even when its tmux session is alive.
+    pub(super) fn is_own_dir(&self) -> bool {
+        !matches!(self, GonePaneCwd::Home)
+    }
+}
+
+/// PURE (given the store): see [`GonePaneCwd`].
+///
+/// The operator's project is [`GonePaneCwd::Operator`], not its stored
+/// `base_path`: the fleet has ONE row for it, holding the directory on the
+/// host of its last birth, and Control moves between hosts whose homes
+/// differ. Taken verbatim, a `fleet-operator` row left on apollo was
+/// started in `/home/dev/.claude-fleet/operator`, another host's path;
+/// tmux fell back to the home folder there (2026-12-07).
 pub(super) fn gone_pane_cwd(
     s: &Store,
     row: Option<&SessionRow>,
@@ -3173,6 +3191,12 @@ pub(super) fn gone_pane_cwd(
 ) -> Result<GonePaneCwd, IpcError> {
     if let Some(pid) = row.and_then(|r| r.project_id) {
         if let Some(fixed) = fetch_system_base_path(s, pid)? {
+            let (owner, repo) = fetch_owner_repo(s, pid)?;
+            if owner == crate::service::operator::OPERATOR_OWNER
+                && repo == crate::service::operator::OPERATOR_REPO
+            {
+                return Ok(GonePaneCwd::Operator);
+            }
             return Ok(GonePaneCwd::Fixed(fixed));
         }
     }
@@ -3203,14 +3227,24 @@ pub(super) async fn resolve_gone_pane_cwd(
 /// tmux session to exist, and after a host reboot there is no tmux server at
 /// all: the respawn failed `error connecting to /tmp/tmux-1000/default`, and
 /// the agent panel's `lost` button with it (2026-10-06, `fleet-operator` on
-/// mefistos). A session tmux does not list is created instead, in `cwd()` —
-/// resolved only then, since it may cost an SSH round trip. A host whose
+/// mefistos). A session tmux does not list is created instead, in `cwd()`.
+///
+/// A live session is respawned INTO `cwd()` when that is its own directory
+/// (`own_dir`, [`GonePaneCwd::is_own_dir`]). A plain `respawn-pane` starts
+/// in the directory the pane was first created with, which tmux replaces
+/// with the home folder when it does not exist: Control, moved to apollo
+/// onto a pane first created in another host's path, started in the home
+/// folder, stopped at its trust dialog and answered nobody, while the move
+/// had already revoked the token of the Control it replaced (2026-12-07).
+/// An orphan (`own_dir` false) is relaunched where it ran, and `cwd()`,
+/// which may cost an SSH round trip, is not resolved for it. A host whose
 /// sessions cannot be listed keeps the plain respawn, which reports that
 /// host's own error.
 pub(super) async fn restart_unrepaired<F, Fut>(
     tmux: &dyn TmuxExec,
     name: &str,
     pane_cmd: &str,
+    own_dir: bool,
     cwd: F,
 ) -> Result<(), IpcError>
 where
@@ -3219,14 +3253,18 @@ where
 {
     let alive = match tmux.list_sessions().await {
         Ok(live) => live.iter().any(|t| t.name == name),
-        Err(_) => true,
+        Err(_) => return tmux.restart_session(name, pane_cmd).await,
     };
-    if alive {
+    if alive && !own_dir {
         return tmux.restart_session(name, pane_cmd).await;
     }
     let cwd = cwd().await?;
-    tmux.new_session(name, std::path::Path::new(&cwd), pane_cmd)
-        .await
+    let cwd = std::path::Path::new(&cwd);
+    if alive {
+        tmux.respawn_pane_in(name, cwd, pane_cmd).await
+    } else {
+        tmux.new_session(name, cwd, pane_cmd).await
+    }
 }
 
 /// The pane command to relaunch when (re)creating a session. `shell` → a bare
