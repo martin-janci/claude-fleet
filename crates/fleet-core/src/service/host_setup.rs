@@ -307,15 +307,13 @@ pub async fn run_check(
             ms,
             agents_accepted,
         ),
-        Ok(o) => row(
-            key,
-            "fail",
-            "SSH",
-            first_line(
-                &String::from_utf8_lossy(&o.stderr),
-                "the host did not answer",
-            ),
-        ),
+        Ok(o) => row(key, "fail", "SSH", {
+            // ssh's message is its LAST line; the first is a row of `@`
+            // when the host key changed (w33-5).
+            let stderr = String::from_utf8_lossy(&o.stderr);
+            crate::ssh_diag::failure_line(o.status.code(), &stderr)
+                .unwrap_or_else(|| first_line(&stderr, "the host did not answer"))
+        }),
         Err(e) => row(
             key,
             "fail",
@@ -348,6 +346,22 @@ mod tests {
         assert_eq!(c.state, "fail");
         assert_ne!(c.label, "tmux not installed");
         assert!(c.detail.contains("Connection reset"), "{}", c.detail);
+    }
+
+    #[tokio::test]
+    async fn a_changed_host_key_reads_as_ssh_s_verdict_not_its_banner() {
+        let fake = crate::ssh_fake::FakeSsh::new();
+        fake.set_default(crate::ssh_fake::Reply::fail(
+            255,
+            "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
+             @    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n\
+             @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
+             Host key verification failed.\n",
+        ));
+        let c = run_check(&fake, "box", "ssh", false).await.unwrap();
+        assert_eq!(c.state, "fail");
+        assert!(c.detail.starts_with("host key CHANGED"), "{}", c.detail);
+        assert!(!c.detail.contains("@@@"), "{}", c.detail);
     }
 
     #[test]
