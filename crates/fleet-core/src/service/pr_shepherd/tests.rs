@@ -39,6 +39,7 @@ fn cand(id: i64, ev: PrEvidence) -> Candidate {
         pr_url: Some(format!("https://github.com/o/r/pull/{id}")),
         evidence: ev,
         live: true,
+        paneless: false,
         busy: false,
         idle_since: Some(NOW - 600),
         is_controller: false,
@@ -159,8 +160,13 @@ fn the_budget_the_controller_and_a_dead_session_are_recorded_as_skips() {
     ctl.is_controller = true;
     let mut dead = cand(3, evidence("DIRTY", &[]));
     dead.live = false;
+    dead.paneless = true;
+    // w40-5: a session that is only not running now (a ghost) waits; a
+    // skip recorded for it would be final for this head.
+    let mut ghost = cand(4, evidence("DIRTY", &[]));
+    ghost.live = false;
     let p = plan(
-        &[cand(1, evidence("DIRTY", &[])), ctl, dead],
+        &[cand(1, evidence("DIRTY", &[])), ctl, dead, ghost],
         &rules("merge"),
         &seen,
         NOW,
@@ -645,4 +651,54 @@ fn merge_wait_names_what_keeps_a_pr_out_of_the_queue() {
         merge::plan_merges(&[green], &rules("merge"), &none, &never, NOW).len(),
         1
     );
+}
+
+/// w32-5: a merge call that met a passing failure is retried; a real
+/// refusal stays final for the head.
+#[test]
+fn a_passing_merge_failure_is_told_apart_from_a_refusal() {
+    assert!(super::merge_failure_is_passing(
+        "HTTP 502: Bad Gateway (https://api.github.com/graphql)"
+    ));
+    assert!(super::merge_failure_is_passing(
+        "GraphQL: Base branch was modified. Review and try the merge again."
+    ));
+    assert!(super::merge_failure_is_passing(
+        "API rate limit exceeded for user"
+    ));
+    assert!(!super::merge_failure_is_passing(
+        "GraphQL: Merge commits are not allowed on this repository."
+    ));
+}
+
+/// w40-4: what a tick planned is checked against the rule as it is now,
+/// before it goes out.
+#[test]
+fn a_planned_action_needs_its_rule_still_in_force() {
+    let (store, pid, _) = seeded(&evidence("CLEAN", &[]));
+    assert!(
+        !super::still_allowed(&store, pid, &["merge"], NOW),
+        "no rule"
+    );
+    grant(&store, pid, "nudge");
+    assert!(super::still_allowed(&store, pid, &["nudge", "merge"], NOW));
+    assert!(
+        !super::still_allowed(&store, pid, &["merge"], NOW),
+        "lowered below merge"
+    );
+}
+
+/// w40-1: a second session on a PR another session was nudged about in an
+/// earlier tick is recorded as skipped, not nudged again.
+#[test]
+fn a_pr_nudged_through_another_session_is_not_nudged_twice() {
+    let a = cand(1, evidence("DIRTY", &[]));
+    let mut b = cand(2, evidence("DIRTY", &[]));
+    b.pr_url = a.pr_url.clone();
+    let head = a.evidence.head_oid.clone().unwrap();
+    let mut seen = Seen::default();
+    seen.nudged_elsewhere.insert((2, head, "conflict"));
+    let p = plan(&[b], &rules("nudge"), &seen, NOW);
+    assert_eq!(p.len(), 1);
+    assert_eq!(p[0].action, Action::Record("skipped:other_session".into()));
 }
