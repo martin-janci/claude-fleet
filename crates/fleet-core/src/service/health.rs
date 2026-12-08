@@ -1667,6 +1667,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(host_thresholds(&s).version_max_age_secs, 259_200);
+        // w75-4, w48-5: below the 6 h version refresh the badge would blink,
+        // and a zero hooks threshold makes every busy host "hooks silent".
+        use crate::service::settings::{
+            set, HEALTH_HOOKS_SILENT_SECS, HEALTH_VERSION_MAX_AGE_SECS,
+        };
+        assert!(set(&s, HEALTH_VERSION_MAX_AGE_SECS, "7200").is_err());
+        assert!(set(&s, HEALTH_HOOKS_SILENT_SECS, "0").is_err());
+        assert!(set(&s, HEALTH_HOOKS_SILENT_SECS, "300").is_ok());
     }
 
     /// Idle, failed, stopped and blocked sessions call no hooks, so a host

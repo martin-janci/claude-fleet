@@ -4175,7 +4175,7 @@
       "key": "health.version_max_age_secs",
       "kind": {
         "max": 315360000,
-        "min": 0,
+        "min": 25200,
         "type": "secs"
       },
       "label": "Trust a host's Claude version for",
@@ -4246,7 +4246,7 @@
       "key": "health.hooks_silent_secs",
       "kind": {
         "max": 315360000,
-        "min": 0,
+        "min": 300,
         "type": "secs"
       },
       "label": "Hooks silent after",

@@ -1174,6 +1174,8 @@ async fn a_benchmarks_failures_never_stop_the_live_calls_but_its_spend_does() {
     // path is refused too — the setting is never spent twice a day.
     let live = decide(&ctx, request(Feature::WorkLink, Some(w.org))).await;
     assert_eq!(live.fallback, Some(Fallback::Budget));
+    // w75-3: health says so with the gate's own count, benchmark included.
+    assert!(health(&w.store.lock().unwrap(), NOON).unwrap().budget_spent);
     // With room left, the live path goes: its breaker is closed.
     w.set(settings::DECIDE_JEV_DAILY_TOKEN_BUDGET, "1300");
     let live = decide(&ctx, request(Feature::WorkLink, Some(w.org))).await;
