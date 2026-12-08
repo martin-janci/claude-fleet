@@ -352,6 +352,8 @@ describe('attachCommandFor', () => {
   const s = (host_alias: string, tmux_name = 'dev-foo') => ({ host_alias, tmux_name });
   it('attaches the exact session, through ssh for a host that is not this machine', () => {
     expect(attachCommandFor(s('local'), 'ssh', STANDALONE, false).command).toBe("tmux attach -t '=dev-foo'");
+    // Review w12-2: a name that is not a host alias gets no command.
+    expect(attachCommandFor(s('-oProxyCommand=x'), 'ssh', STANDALONE, false).command).toBeNull();
     expect(attachCommandFor(s('mefistos'), 'ssh', STANDALONE, false).command).toBe("ssh -t mefistos 'tmux attach -t '\\''=dev-foo'\\'''");
     expect(attachCommandFor(s('mefistos', "it's"), 'ssh', remote, false).command).toBe("ssh -t mefistos 'tmux attach -t '\\''=it'\\''\\'\\'''\\''s'\\'''");
     // On a Mac or Linux desktop a `wsl-` host is reached over ssh.

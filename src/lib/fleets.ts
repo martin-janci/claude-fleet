@@ -1138,6 +1138,12 @@ export function shq(s: string): string {
   return /^[A-Za-z0-9_.@%+:,/-][A-Za-z0-9_.@%+=:,/-]*$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
+/** The hub's own host-alias rule (`validate::host_alias_syntax`): letters,
+ *  digits, `.`, `_` and `-`, never a leading `-`. */
+export function isHostAliasSyntax(alias: string): boolean {
+  return alias.length > 0 && alias.length <= 255 && /^[A-Za-z0-9._][A-Za-z0-9._-]*$/.test(alias);
+}
+
 /** The command that attaches to an extra fleet's session from this machine.
  *  Works where this machine's ssh knows the host alias (design: Risks). The
  *  remote command is one quoted word: ssh hands it to the remote shell,
@@ -1152,6 +1158,11 @@ export function fleetAttachCommand(s: Pick<SessionRow, 'host_alias' | 'tmux_name
  *  machine's tmux (a different session that may share the name, typed into
  *  blind) and the copied `ssh -t local …` reaches nothing. */
 export function fleetAttachRefusal(s: Pick<SessionRow, 'host_alias'>): string | null {
+  // Another operator's hub names the alias: one that is not a plain alias
+  // (`-oProxyCommand=…`) would be an option to this machine's ssh when the
+  // copied command is pasted (review w12-2). `validate::host_alias_syntax`.
+  if (!isHostAliasSyntax(s.host_alias))
+    return `That hub names this session's host "${s.host_alias}", which is not a host alias this machine's ssh can be given, so it cannot be attached from here: use the Conversation and Snapshot tabs.`;
   // `wsl-<distro>` is the same hazard: `pty_open` resolves it to THIS
   // desktop's WSL distribution when it has one by that name (review w01-9).
   if (/^wsl-/.test(s.host_alias))

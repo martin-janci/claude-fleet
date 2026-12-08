@@ -1087,6 +1087,9 @@
             host_alias: sess.host_alias,
             cols: dim.cols,
             rows: dim.rows,
+            // Another fleet's session never attaches to this machine's own
+            // tmux or WSL under a shared alias (review w12-1).
+            away: !!sess.fleet,
           },
         });
       } catch (e) {

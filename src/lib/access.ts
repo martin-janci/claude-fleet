@@ -198,6 +198,10 @@ export function attachCommandFor(
       why: `${s.host_alias} reaches the hub through its fleet-agent, and this machine has no SSH route to it, so there is no command to attach it from another terminal.`,
     };
   if (s.host_alias === 'local') return { command: exact, why: null };
+  // A name that is not a host alias could be an ssh option once pasted
+  // (review w12-2).
+  if (!/^[A-Za-z0-9._][A-Za-z0-9._-]*$/.test(s.host_alias))
+    return { command: null, why: `"${s.host_alias}" is not a host alias ssh can be given, so there is no command to attach it from another terminal.` };
   if (windows && /^wsl-/.test(s.host_alias))
     return { command: null, why: `This session runs in WSL ("${s.host_alias}"): attach from a shell in that distribution with ${exact}.` };
   const host = /^[A-Za-z0-9_.@%+:,/-][A-Za-z0-9_.@%+=:,/-]*$/.test(s.host_alias) ? s.host_alias : quoteAlways(s.host_alias);
