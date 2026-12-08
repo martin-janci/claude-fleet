@@ -104,7 +104,9 @@ describe('ConversationHeader', () => {
   it('Escape returns focus to the switcher button', async () => {
     render(ConversationHeader, { session: session(), conversations: list, viewing: null, lastEvent: null, newerAvailable: false, onSelect: vi.fn() });
     await fireEvent.click(screen.getByTestId('conv-switcher'));
-    await fireEvent.keyDown(screen.getByTestId('conv-switcher-menu'), { key: 'Escape' });
+    // Taken by the switcher, so the page's Escape (leave Control) does not run (w41-3).
+    const taken = await fireEvent.keyDown(screen.getByTestId('conv-switcher-menu'), { key: 'Escape' });
+    expect(taken).toBe(false);
     expect(screen.queryByTestId('conv-switcher-menu')).toBeNull();
     expect(document.activeElement).toBe(screen.getByTestId('conv-switcher'));
   });

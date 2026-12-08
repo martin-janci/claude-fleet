@@ -130,10 +130,10 @@
   ul {
     margin: 0;
     padding-left: 1.2em;
-    font-size: 0.88em;
+    font-size: var(--text-xs);
   }
   li { margin: 0.1em 0; }
-  .mono { font-family: var(--mono); font-size: 0.8em; }
+  .mono { font-family: var(--mono); font-size: var(--text-code); }
   .followups li > span { margin-right: 0.4em; }
   .ghost {
     background: none;

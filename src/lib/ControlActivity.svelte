@@ -132,11 +132,13 @@
           onclick={() => toggle('suggested')}><span class="mark" aria-hidden="true">✦</span>{counts.suggested} suggested</button
         >
       {/if}
-      <span class="sr-only" role="status" aria-live="polite"
-        >{counts.needs > 0 ? `${counts.needs} need you. ` : ''}{waiting > 0 ? `${waiting} plan to review.` : ''}</span
-      >
     </div>
   {/if}
+  <!-- Always mounted, so the 0 → 1 change is spoken: a live region that
+       arrives with its text is not reliably read (review w42-5). -->
+  <span class="sr-only" role="status" aria-live="polite" data-testid="control-activity-live"
+    >{counts.needs > 0 ? `${counts.needs} need you. ` : ''}{waiting > 0 ? `${waiting} plan to review.` : ''}</span
+  >
 </div>
 
 <style>

@@ -23,6 +23,9 @@
     label,
     onclick,
     testid,
+    expanded,
+    haspopup,
+    pressed,
     children,
   }: {
     variant?: Variant;
@@ -41,6 +44,12 @@
     label?: string;
     onclick?: (e: MouseEvent) => void;
     testid?: string;
+    /** A trigger's state, for a screen reader (w41-7): `aria-expanded`. */
+    expanded?: boolean;
+    /** What it opens: `aria-haspopup`. */
+    haspopup?: 'menu' | 'dialog' | 'listbox' | true;
+    /** A toggle's state: `aria-pressed`. */
+    pressed?: boolean;
     children?: Snippet;
   } = $props();
 </script>
@@ -58,6 +67,9 @@
   {title}
   aria-label={label}
   aria-busy={busy ? 'true' : undefined}
+  aria-expanded={expanded}
+  aria-haspopup={haspopup}
+  aria-pressed={pressed}
   disabled={disabled || busy}
   {onclick}
   data-testid={testid}

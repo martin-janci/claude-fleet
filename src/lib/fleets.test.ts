@@ -676,3 +676,15 @@ describe('review w01: multi-hub gaps', () => {
     expect(nextFleetColor([fleet(PRIMARY), fleet('company', { color: '#E8833A' })])).toBe('#3fb27f');
   });
 });
+
+describe('fleetInk (w60-5)', () => {
+  it('reads at 4.5:1 or better on every palette colour', async () => {
+    const { fleetInk, hexLuminance, FLEET_PALETTE } = await import('./fleets');
+    for (const c of FLEET_PALETTE) {
+      const a = hexLuminance(c)!;
+      const b = hexLuminance(fleetInk(c))!;
+      const ratio = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+      expect(ratio, c).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+});

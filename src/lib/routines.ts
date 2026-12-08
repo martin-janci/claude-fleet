@@ -1072,9 +1072,10 @@ type RunListen = (event: string, on: (e: { payload: unknown }) => void) => Promi
 /**
  * Keep `failing` fresh for the Needs you badge, whatever view shows. Read it
  * now, then when a routine run records a step (`run:changed`, settled and at
- * most once a minute), and every 15 minutes in case an event was missed;
- * never while the window is hidden or behind another app, and once when it
- * returns if anything was skipped. An older hub answers E_INVALID for
+ * most once a minute), and every 15 minutes in case an event was missed.
+ * The 15-minute tick waits while the window is hidden or behind another app
+ * (and reads once when it returns); a run event reads at once even then, so
+ * a routine that fails at night is notified and badged (review w58-1). An older hub answers E_INVALID for
  * `failing`, which leaves it empty and stops the reads. Returns the stop.
  */
 export function trackFailingRoutines(
@@ -1098,7 +1099,7 @@ export function trackFailingRoutines(
       setFailing(r);
       if (!r.ok && r.error.code === 'E_INVALID') return stop();
     },
-    { every: deps.every ?? FAILING_EVERY_MS, doc: deps.doc, win: deps.win },
+    { every: deps.every ?? FAILING_EVERY_MS, doc: deps.doc, win: deps.win, pokeWhileAway: true },
   );
   let pending: ReturnType<typeof setTimeout> | null = null;
   let unlisten: (() => void) | null = null;

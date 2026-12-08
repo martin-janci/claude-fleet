@@ -232,7 +232,7 @@ describe('the Inbox', () => {
     vi.useRealTimers();
   });
 
-  it('a step while the window is blurred reads once on focus, not before', async () => {
+  it('a step while the window is blurred reads at once, so a failure is notified (review w58-1)', async () => {
     vi.useFakeTimers();
     const load = vi.fn().mockResolvedValue({ ok: true, value: [] });
     let emit: (e: { payload: unknown }) => void = () => {};
@@ -246,7 +246,8 @@ describe('the Inbox', () => {
     win.dispatchEvent(new Event('blur'));
     emit({ payload: { run_ref: 'routine:9' } });
     await vi.advanceTimersByTimeAsync(FAILING_GAP_MS * 2);
-    expect(load).toHaveBeenCalledTimes(1);
+    expect(load).toHaveBeenCalledTimes(2);
+    // Nothing was missed, so focus reads nothing more.
     win.dispatchEvent(new Event('focus'));
     await vi.advanceTimersByTimeAsync(0);
     expect(load).toHaveBeenCalledTimes(2);

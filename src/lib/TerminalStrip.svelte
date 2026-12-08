@@ -95,14 +95,22 @@
     await tick();
     menuEl?.querySelector<HTMLElement>('[role=menuitem]')?.focus();
   }
-  function closeMenu() {
+  let toggleEl = $state<HTMLButtonElement | null>(null);
+  /** Close the menu; from the keyboard, focus goes back to its ⋯ so the
+   *  next key does not land on <body> (review w41-2). */
+  function closeMenu(refocus = false) {
     menuFor = null;
+    if (refocus) toggleEl?.focus();
   }
   function menuKey(e: KeyboardEvent) {
     if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
-      closeMenu();
+      closeMenu(true);
+      return;
+    }
+    if (e.key === 'Tab') {
+      closeMenu(true);
       return;
     }
     if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
@@ -113,9 +121,21 @@
     items[e.key === 'ArrowDown' ? (i + 1) % items.length : (i - 1 + items.length) % items.length].focus();
   }
   function pick(fn: () => void) {
-    closeMenu();
+    // The ⋯ first: a dialog the item opens returns focus there.
+    closeMenu(true);
     fn();
   }
+  // A press anywhere else closes the menu, as ControlPlusMenu does.
+  $effect(() => {
+    if (menuFor === null) return;
+    function away(e: PointerEvent) {
+      const t = e.target as Node | null;
+      if (t && (menuEl?.contains(t) || toggleEl?.contains(t))) return;
+      closeMenu();
+    }
+    document.addEventListener('pointerdown', away, true);
+    return () => document.removeEventListener('pointerdown', away, true);
+  });
 
   const isMac = detectMac(typeof navigator === 'undefined' ? undefined : navigator);
   const newChord = shortcutLabel('new-terminal', isMac);
@@ -193,6 +213,7 @@
         aria-label="Shell {active} actions"
         title="Shell {active} actions"
         disabled={busy}
+        bind:this={toggleEl}
         onclick={() => (menuFor === active ? closeMenu() : void openMenu(active as number))}
         data-testid="terminal-menu-toggle">⋯</button
       >

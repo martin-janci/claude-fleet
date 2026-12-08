@@ -1292,7 +1292,7 @@
     padding: 0.15rem 0.5rem;
     border-radius: var(--radius-sm);
     background: var(--accent-soft);
-    color: var(--accent);
+    color: var(--fg); /* review w42-1 */
     white-space: nowrap;
   }
   .listwrap {

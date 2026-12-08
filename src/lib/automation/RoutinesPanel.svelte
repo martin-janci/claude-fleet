@@ -948,7 +948,7 @@
   .sub-line { grid-column: 2 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
   .why { margin-left: auto; }
   .why summary { cursor: pointer; }
-  .ai { display: inline-flex; align-items: center; gap: 4px; font-size: var(--text-2xs); line-height: 16px; font-weight: 500; color: var(--accent); padding: 0 6px; border-radius: var(--radius-sm); background: var(--accent-soft); }
+  .ai { display: inline-flex; align-items: center; gap: 4px; font-size: var(--text-2xs); line-height: 16px; font-weight: 500; color: var(--fg); padding: 0 6px; border-radius: var(--radius-sm); background: var(--accent-soft); } /* review w42-1 */
   .ai::before { content: '✦'; font-size: var(--text-2xs); }
   .prompt { white-space: pre-wrap; margin: 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--bg-pane); color: var(--fg-2); line-height: 18px; }
   .note { margin: 0; font-size: var(--text-xs); color: var(--fg-muted); }

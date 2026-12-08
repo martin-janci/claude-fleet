@@ -70,12 +70,16 @@
   import { selectSessionExplicitly } from './selection';
   import { sidebarView } from './work_view';
   import { waitsOnMeOf } from './access';
+  import { settingsOpen } from './app_views';
 
   /** Open a session of this window's fleet from a toast or a notification:
    *  the live row, if it is still there (review w11-4, w11-12). */
   function openRow(id: number) {
     const row = get(sessions).find((r) => r.id === id);
-    if (row) selectSessionExplicitly(row);
+    if (!row) return;
+    // Settings covers the session pane: close it, so the click shows the row (w58-3).
+    settingsOpen.set(false);
+    selectSessionExplicitly(row);
   }
 
   /** What quiet hours held back from the Desktop column (review w11-12). */
@@ -107,12 +111,20 @@
 
   /** Latest announcement for the live region (screen readers read changes). */
   let announcement = $state('');
+  /** The polite region: a session that comes to need you, fails, finishes
+   *  or is blocked, said while the window has focus too (w42-3). */
+  let politeNews = $state('');
+  /** `text`, changed from `was` when they read the same, so a repeated
+   *  sentence is still a DOM change a screen reader speaks (w42-4). */
+  function fresh(text: string, was: string): string {
+    return text !== '' && text === was.replace(/\u00a0$/, '') && !was.endsWith('\u00a0') ? `${text}\u00a0` : text;
+  }
   let prev: Map<number, StuckKind> | null = null;
 
   function announce(rows: SessionRow[]) {
     const friendly = get(showFriendlyNames);
     const messages = rows.map((r) => stuckMessage(r, friendly));
-    announcement = messages.join('. ');
+    announcement = fresh(messages.join('. '), announcement);
     if (get(notifyStuckToast)) {
       rows.forEach((r, i) =>
         push({
@@ -126,15 +138,16 @@
       );
     }
     // A stuck session is Blocked in the hub's notifications matrix (11.9):
-    // the desktop column and quiet hours decide the OS notification.
-    for (let i = 0; i < rows.length; i++) {
+    // the desktop column and quiet hours decide the OS notification. Like
+    // every other matrix post, only while the window is away (w58-2).
+    const away = typeof document !== 'undefined' && !document.hasFocus();
+    for (let i = 0; i < rows.length && away; i++) {
       const id = rows[i].id;
       desktop('blocked', 'Orbit Fleet: session stuck', messages[i], `stuck-${id}`, () => openRow(id), {
         name: friendly && rows[i].friendly_name ? rows[i].friendly_name! : rows[i].tmux_name,
         waiting: () => (prev?.has(id) ? 1 : 0),
       });
     }
-    const away = typeof document !== 'undefined' && !document.hasFocus();
     if (away && notificationAllowed('sound', 'blocked', get(fleetSettings))) playChime();
   }
 
@@ -188,6 +201,8 @@
   }
   /** Failed routine runs already announced or known. */
   const seenRuns = new Set<number>();
+  /** Runs this window may have posted an OS notification for. */
+  const postedRuns = new Set<number>();
   /** Runs that failed before the app opened are in the Inbox, not news. */
   const openedAt = Math.floor(Date.now() / 1000);
 
@@ -237,11 +252,13 @@
       withdraw(before, prevStates, (state, id) => `${state}-${id}`);
       const friendly = get(showFriendlyNames);
       let chimed = false;
+      const spoken: string[] = [];
       const { single, causes } = coalesceByCause(newlyNotifiable(before, rows, opts, beforeOwn ?? undefined), rows, opts);
       for (const { row, state } of single) {
         const name = friendly && row.friendly_name ? row.friendly_name : row.tmux_name;
         const id = row.id;
         const waiting = () => (prevStates && notifyStateOf(prevStates.get(id) ?? 'idle') === state ? 1 : 0);
+        spoken.push(`${name} ${TITLES[state]}`);
         chimed =
           notifyMatrix(state, `${name} ${TITLES[state]}`, row.host_alias, `${state}-${id}`, !chimed, () => openRow(id), {
             name,
@@ -262,15 +279,25 @@
         const names = held.map((r) => (friendly && r.friendly_name ? r.friendly_name : r.tmux_name));
         const body = names.length > 3 ? `${names.slice(0, 3).join(', ')} and ${names.length - 3} more` : names.join(', ');
         const title = causeTitle(cause, held.length, accountName);
+        spoken.push(title);
         chimed =
           notifyMatrix('blocked', title, body, `blocked-${cause.key}`, !chimed, () => sidebarView.set('inbox'), {
             name: title,
             waiting: () => causeCounts.get(cause.key) ?? 0,
           }) || chimed;
       }
+      if (spoken.length > 0) politeNews = fresh(spoken.join('. '), politeNews);
     });
     const unsubRuns = failing.subscribe((list) => {
       let chimed = false;
+      // A run that left `failing` (retried, fixed, dismissed): take its
+      // notification down, as a stuck row's is (w58-4).
+      const failingNow = new Set(list.map((f) => f.run.id));
+      for (const id of postedRuns) {
+        if (failingNow.has(id)) continue;
+        postedRuns.delete(id);
+        closeOsNotification(`routine-${id}`);
+      }
       for (const f of list) {
         if (seenRuns.has(f.run.id)) continue;
         seenRuns.add(f.run.id);
@@ -281,6 +308,7 @@
         const title = `Routine ${f.routine.name} failed`;
         // A failed routine is listed in the Inbox, with its Fix and Retry.
         const runId = f.run.id;
+        postedRuns.add(runId);
         chimed =
           notifyMatrix('routine_failed', title, f.run.reason ?? '', `routine-${runId}`, !chimed, () => sidebarView.set('inbox'), {
             name: `Routine ${f.routine.name}`,
@@ -383,6 +411,7 @@
 <!-- Assertive: a stuck session is the one thing the operator must not miss.
      Visually hidden; the sidebar chip + toast carry the visual signal. -->
 <div class="sr-only" role="alert" aria-live="assertive" data-testid="stuck-announcer">{announcement}</div>
+<div class="sr-only" role="status" aria-live="polite" data-testid="attention-announcer">{politeNews}</div>
 
 <style>
   .sr-only {
