@@ -793,6 +793,7 @@ async fn remove_login(
         }
     }
     s.forget_login_fingerprints(&args.host_alias, Some(&args.profile))?;
+    crate::service::login_health::forget(&s, &args.host_alias, Some(&args.profile));
     // The ended and lost rows that ran under it (the guard above counts
     // only live ones) let go of the name: a Resume or a Restore of one
     // would otherwise recreate the profile empty and sit at `/login`
@@ -1484,7 +1485,11 @@ async fn add_api_key(
                 s.set_account_nickname(&uuid, Some(&kept))?;
             }
         }
-        sweep_unused_accounts(&s)?;
+        // The day's spend follows too, once no other login keeps the old
+        // key (review w17-6): its limit must not restart from $0.
+        if sweep_unused_accounts(&s)?.contains(&old) {
+            s.merge_usage_daily_account(&old, &uuid)?;
+        }
     }
     let limit = daily_limit_usd(&s, &uuid);
     Ok(ApiKeyAdded {
@@ -1862,6 +1867,7 @@ async fn add_setup_token(
 /// its signed-out note goes, through `login_health::record`, which also
 /// keeps panes that still show the old error from bringing it back.
 fn signed_in_by_hand(s: &Store, args: &AddAccountArgs, now: i64) -> Result<(), IpcError> {
+    crate::service::login_health::note_credential_replaced(s, &args.host_alias, &args.profile, now);
     crate::service::login_health::record(
         s,
         &[crate::service::login_health::Observation {

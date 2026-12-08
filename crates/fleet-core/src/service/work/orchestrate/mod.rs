@@ -553,6 +553,11 @@ fn grant_placement(
         named.as_deref(),
         crate::store::now_unix(),
     ) {
+        // With no project yet the pick read no forbids, and a login it
+        // returns is taken as one the caller named (never stepped off):
+        // only the grant's own login rides, and the start picks on the
+        // landing host with the resolved project (review w16-1).
+        Some(c) if project_id.is_none() => (Some(c.host_alias), named),
         Some(c) => (Some(c.host_alias), named.or(c.profile)),
         None => (hosts.first().cloned(), named),
     }

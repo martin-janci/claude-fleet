@@ -570,12 +570,21 @@ impl Store {
         rows.collect()
     }
 
-    /// What rule `rule_id`'s jobs cost that were last written at `since`
-    /// or later, in micro-USD (a job's cost lands when it is finished).
+    /// What rule `rule_id`'s jobs spent at `since` or later, in micro-USD.
+    ///
+    /// Each try's cost on the day it was spent: the `settle` step of the
+    /// job's run trace (`service::agents::trace::ended`) carries that try's
+    /// cost and when it ended. `agent_jobs.cost_micros` is the job's whole
+    /// cost over every try, and its `updated_at` moves on each claim and
+    /// deferral, so summing that counted an expensive retried job again on
+    /// every day it was touched, and held the instance for good (review
+    /// w74-1).
     pub fn agent_rule_cost_since(&self, rule_id: i64, since: i64) -> Result<i64, rusqlite::Error> {
         self.conn.query_row(
-            "SELECT COALESCE(SUM(cost_micros), 0) FROM agent_jobs \
-             WHERE rule_id = ?1 AND updated_at >= ?2",
+            "SELECT COALESCE(SUM(t.cost_micros), 0) FROM run_trace t \
+             JOIN agent_jobs j ON j.id = CAST(substr(t.run_ref, 7) AS INTEGER) \
+             WHERE t.at >= ?2 AND t.phase = 'settle' AND t.run_ref LIKE 'agent:%' \
+               AND j.rule_id = ?1",
             params![rule_id, since],
             |r| r.get(0),
         )
@@ -1180,6 +1189,66 @@ mod tests {
             s.claim_agent_jobs(&["review"], 2060, 1, 60).unwrap().len(),
             1
         );
+    }
+
+    /// w74-1: a try's cost counts on the day it was spent, not again on
+    /// each later day the job is claimed or deferred.
+    #[test]
+    fn a_rules_day_spend_counts_each_try_on_its_own_day() {
+        let s = Store::open_in_memory().unwrap();
+        let rid = s.grant_agent_rule(&rule("review", "gh:o/r")).unwrap();
+        s.record_agent_poll(rid, 1000, None, &[job(rid, "gh:o/r#1", "k1")])
+            .unwrap();
+        let settle = |s: &Store, id: i64, at: i64, cost: i64| {
+            let r = format!("agent:{id}");
+            s.insert_run_trace(&crate::store::NewRunTrace {
+                run_ref: &r,
+                attempt: 1,
+                parent_ref: None,
+                at,
+                phase: "settle",
+                kind: "error",
+                actor: "hub",
+                summary: "Failed",
+                data: None,
+                duration_ms: None,
+                cost_micros: Some(cost),
+                decision_id: None,
+            })
+            .unwrap();
+        };
+        let day2 = 100_000;
+        let j = &s.claim_agent_jobs(&["review"], 1000, 1, 60).unwrap()[0];
+        s.finish_agent_job(
+            j.id,
+            &AgentJobEnd::Retry {
+                at: day2,
+                error_kind: "transient".into(),
+                error: "max_turns".into(),
+            },
+            5_400_000,
+            1010,
+        )
+        .unwrap();
+        settle(&s, j.id, 1010, 5_400_000);
+        assert_eq!(s.agent_rule_cost_since(rid, 0).unwrap(), 5_400_000);
+        // Day 2: the job is claimed again and deferred; nothing was spent.
+        let j = &s.claim_agent_jobs(&["review"], day2, 1, 60).unwrap()[0];
+        s.finish_agent_job(
+            j.id,
+            &AgentJobEnd::Retry {
+                at: day2 + 60,
+                error_kind: "deferred".into(),
+                error: "budget".into(),
+            },
+            0,
+            day2 + 5,
+        )
+        .unwrap();
+        assert_eq!(s.agent_rule_cost_since(rid, day2).unwrap(), 0);
+        settle(&s, j.id, day2 + 100, 700_000);
+        assert_eq!(s.agent_rule_cost_since(rid, day2).unwrap(), 700_000);
+        assert_eq!(s.agent_rule_cost_since(rid + 1, 0).unwrap(), 0);
     }
 
     #[test]

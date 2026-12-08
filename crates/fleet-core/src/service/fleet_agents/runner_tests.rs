@@ -3606,21 +3606,18 @@ async fn a_spent_day_budget_holds_the_next_run_until_tomorrow() {
     };
     let (job, out) = run_at("abc", 600_000).await;
     assert!(matches!(out, RunOutcome::Done { .. }), "{out:?}");
-    f.store
-        .lock()
-        .unwrap()
-        .finish_agent_job(
-            job.id,
-            &crate::store::AgentJobEnd::Final {
-                state: "done",
-                result: None,
-                error_kind: None,
-                error: None,
-            },
-            600_000,
-            now,
-        )
-        .unwrap();
+    {
+        let s = f.store.lock().unwrap();
+        let end = crate::store::AgentJobEnd::Final {
+            state: "done",
+            result: None,
+            error_kind: None,
+            error: None,
+        };
+        s.finish_agent_job(job.id, &end, 600_000, now).unwrap();
+        // The day's spend is read from the try's settle step (w74-1).
+        crate::service::agents::trace::ended(&s, &job, &out, &end, 0, now);
+    }
     let (_, out) = run_at("def", 0).await;
     let tomorrow = crate::service::routines::cron::local_day_start(now, 0) + 86_400;
     match out {
