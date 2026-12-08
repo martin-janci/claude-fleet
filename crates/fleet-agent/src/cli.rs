@@ -9,7 +9,7 @@ use crate::conn::Endpoint;
 use crate::install::{Layout, Plan, Scope, SystemdStatus};
 use crate::launchd;
 use clap::{Args, Parser, Subcommand};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -281,6 +281,26 @@ fn install_config(args: &InstallArgs, stdin: &mut dyn std::io::Read) -> Result<C
     })
 }
 
+/// A re-install keeps what the config at `path` held beyond the flags
+/// (w76-2): `report_errors`, and the proxy, CA bundle and hook port when
+/// their flag was not given (`--proxy ""` still clears the proxy). A config
+/// that is missing or unreadable keeps nothing.
+fn keep_existing(config: &mut Config, args: &InstallArgs, path: &Path) {
+    let Ok(old) = config::load(path) else {
+        return;
+    };
+    config.report_errors = old.report_errors;
+    if args.proxy.is_none() {
+        config.proxy = old.proxy;
+    }
+    if args.ca_file.is_none() {
+        config.ca_file = old.ca_file;
+    }
+    if args.hook_port.is_none() {
+        config.hook_port = old.hook_port;
+    }
+}
+
 /// What `install` needs on macOS.
 #[derive(Debug, Clone)]
 pub struct LaunchdEnv {
@@ -307,7 +327,7 @@ pub fn launchd_plan(
                 .into(),
         );
     }
-    let config = install_config(args, stdin)?;
+    let mut config = install_config(args, stdin)?;
     let home = env.home.clone().ok_or("install needs $HOME")?;
     let config_home = env
         .config_home
@@ -323,6 +343,7 @@ pub fn launchd_plan(
         }
         layout.config_path = path.clone();
     }
+    keep_existing(&mut config, args, &layout.config_path);
     Ok(launchd::Plan {
         binary: env.binary.clone(),
         home,
@@ -350,7 +371,7 @@ pub fn install_plan(
     if !env.systemd.available() {
         return Err(env.systemd.refusal());
     }
-    let config = install_config(args, stdin)?;
+    let mut config = install_config(args, stdin)?;
     let (scope, mut layout, owner) = if args.user {
         let home = env
             .config_home
@@ -382,6 +403,7 @@ pub fn install_plan(
     if let Some(path) = &args.config {
         layout.config_path = path.clone();
     }
+    keep_existing(&mut config, args, &layout.config_path);
     Ok(Plan {
         scope,
         binary: env.binary.clone(),
@@ -563,6 +585,71 @@ mod tests {
         assert_eq!(plan.binary, PathBuf::from("/usr/local/bin/fleet-agent"));
         assert_eq!(plan.config.token, "t");
         assert!(plan.start);
+    }
+
+    /// w76-2: installing again keeps what the config held beyond the flags.
+    #[test]
+    fn a_reinstall_keeps_report_errors_and_the_proxy_from_the_existing_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let cfg = path.to_str().unwrap();
+        let first = install_args(&[
+            "install",
+            "--hub",
+            "https://hub.example",
+            "--token",
+            "t",
+            "--config",
+            cfg,
+            "--proxy",
+            "http://proxy.corp:3128",
+        ]);
+        let mut plan = install_plan(
+            &first,
+            &env(true, Some("alice")),
+            uid_1000,
+            &mut std::io::empty(),
+        )
+        .unwrap();
+        plan.config.report_errors = false;
+        config::write(&path, &plan.config, None).unwrap();
+        let again = install_args(&[
+            "install",
+            "--hub",
+            "https://hub.example",
+            "--token",
+            "t",
+            "--config",
+            cfg,
+        ]);
+        let plan = install_plan(
+            &again,
+            &env(true, Some("alice")),
+            uid_1000,
+            &mut std::io::empty(),
+        )
+        .unwrap();
+        assert!(!plan.config.report_errors);
+        assert_eq!(plan.config.proxy.as_deref(), Some("http://proxy.corp:3128"));
+        let cleared = install_args(&[
+            "install",
+            "--hub",
+            "https://hub.example",
+            "--token",
+            "t",
+            "--config",
+            cfg,
+            "--proxy",
+            "",
+        ]);
+        let plan = install_plan(
+            &cleared,
+            &env(true, Some("alice")),
+            uid_1000,
+            &mut std::io::empty(),
+        )
+        .unwrap();
+        assert_eq!(plan.config.proxy.as_deref(), Some(""));
     }
 
     /// The guard fires before anything else: no Plan is built, so nothing

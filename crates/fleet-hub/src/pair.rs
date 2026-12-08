@@ -486,7 +486,12 @@ pub async fn pair(
     }
     let v = call_tool(&conn, "pair_client", args).await?;
     let url = v["url"].as_str().unwrap_or_default();
-    out::line(&render_qr(url)?);
+    // A peer or updater code is not redeemed by the app (w76-6): no QR, and
+    // the next step names the command that takes it.
+    let by_app = !matches!(mode, Some("peer") | Some("updater"));
+    if by_app {
+        out::line(&render_qr(url)?);
+    }
     out::line(url);
     out::line("");
     out::line(&format!(
@@ -515,8 +520,22 @@ pub async fn pair(
         "expires: in {} s — the code works once, and a hub restart voids it",
         v["expires_in_s"].as_u64().unwrap_or(0)
     ));
-    out::line("Scan it with the claude-fleet app on the device you are pairing.");
+    out::line(&next_step(mode, url));
     Ok(ExitCode::SUCCESS)
+}
+
+/// What to do with a pairing `url` minted for `mode`.
+fn next_step(mode: Option<&str>, url: &str) -> String {
+    match mode {
+        Some("peer") => {
+            let (base, code) = url
+                .split_once("/pair#")
+                .unwrap_or((url, "<the code after # above>"));
+            format!("On the other hub: fleet-hub peer add {base} {code}")
+        }
+        Some("updater") => format!("On this machine: sudo fleet-hub update pair '{url}'"),
+        _ => "Scan it with the claude-fleet app on the device you are pairing.".into(),
+    }
 }
 
 /// `fleet-hub client list [--include-revoked]`.
@@ -775,6 +794,18 @@ pub async fn client_revoke(
 
 #[cfg(test)]
 mod tests {
+    /// w76-6: a peer or updater code names the command that takes it.
+    #[test]
+    fn a_peer_or_updater_code_names_its_next_step() {
+        assert_eq!(
+            super::next_step(Some("peer"), "https://hub.example/pair#ABCDEFGH"),
+            "On the other hub: fleet-hub peer add https://hub.example ABCDEFGH"
+        );
+        assert!(super::next_step(Some("updater"), "https://h/pair#X")
+            .contains("sudo fleet-hub update pair 'https://h/pair#X'"));
+        assert!(super::next_step(None, "u").contains("claude-fleet app"));
+    }
+
     use super::*;
 
     /// A data dir holding a migrated `state.db` with a master token and a

@@ -197,7 +197,7 @@ pub fn render_unit(scope: &Scope, binary: &Path, config_path: &Path) -> Result<S
 
 /// A path as a unit line may hold it: absolute, and nothing systemd would
 /// split, expand or read as a new directive. Refused rather than escaped.
-fn unit_path(path: &Path, what: &str) -> Result<String, String> {
+pub(crate) fn unit_path(path: &Path, what: &str) -> Result<String, String> {
     let text = path
         .to_str()
         .ok_or_else(|| format!("{what} path is not UTF-8: {}", path.display()))?;
@@ -284,7 +284,11 @@ pub fn install(
         for (name, body) in [
             (
                 crate::update::UPDATE_SERVICE,
-                crate::update::render_update_service(&plan.scope, &plan.binary)?,
+                crate::update::render_update_service(
+                    &plan.scope,
+                    &plan.binary,
+                    &plan.layout.config_path,
+                )?,
             ),
             (
                 crate::update::UPDATE_TIMER,
@@ -465,7 +469,7 @@ pub fn uninstall(
     let _ = writeln!(
         out,
         "the agent is uninstalled; the sessions it started keep running. \
-         Remove the host on the hub too (fleet-hub host remove, or Hosts in the app)"
+         Remove the host on the hub too (Hosts in the app, or the remove_host tool)"
     );
     Ok(())
 }
