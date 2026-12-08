@@ -1003,3 +1003,53 @@ fn backups_are_pruned_to_the_newest() {
         ]
     );
 }
+
+/// Review w13-1: the restore may run as root in a folder the hub's user
+/// owns. A link planted at the copy's name is replaced, never written
+/// through, and a backup that is a link is refused.
+#[test]
+fn a_restore_follows_no_link_the_hubs_user_planted() {
+    let d = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("state.db"), "141").unwrap();
+    std::fs::create_dir(d.path().join("backups")).unwrap();
+    let b = d.path().join("backups/pre-0.5.4-1.db");
+    std::fs::write(&b, "140").unwrap();
+    let victim = outside.path().join("ld.so.preload");
+    std::fs::write(&victim, "root's").unwrap();
+    std::os::unix::fs::symlink(&victim, d.path().join("state.db.restore")).unwrap();
+    restore_db(d.path(), &b, "0.5.4").unwrap();
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "root's");
+    assert_eq!(
+        std::fs::read_to_string(d.path().join("state.db")).unwrap(),
+        "140"
+    );
+    assert!(!std::fs::symlink_metadata(d.path().join("state.db"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+
+    let secret = outside.path().join("shadow");
+    std::fs::write(&secret, "secret").unwrap();
+    let linked = d.path().join("backups/pre-0.5.5-1.db");
+    std::os::unix::fs::symlink(&secret, &linked).unwrap();
+    assert!(restore_db(d.path(), &linked, "0.5.5").is_err());
+    assert_eq!(
+        std::fs::read_to_string(d.path().join("state.db")).unwrap(),
+        "140"
+    );
+}
+
+/// Review w13-1: pruning does not follow a `backups` folder that is a link.
+#[test]
+fn pruning_follows_no_linked_backups_folder() {
+    let d = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    for n in ["pre-1.db", "pre-2.db", "pre-3.db"] {
+        std::fs::write(outside.path().join(n), n).unwrap();
+    }
+    let dir = d.path().join("backups");
+    std::os::unix::fs::symlink(outside.path(), &dir).unwrap();
+    prune_backups(&dir, 1, &dir.join("pre-3.db"));
+    assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 3);
+}

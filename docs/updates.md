@@ -583,6 +583,13 @@ same pass itself, on the same schedule, and installs what the hub decides
 (launchd has no such timer), containers, agents started by hand or by an
 entrypoint loop, and agents installed without `--auto-update`.
 
+The pass runs only where the agent's own user may replace the binary it was
+started as. A system install (`sudo install … /usr/local/bin/fleet-agent`,
+then `sudo fleet-agent install` without `--auto-update`) runs the agent as
+a user who cannot write `/usr/local/bin`, so it logs once that self-update
+is off and leaves the binary alone: install such hosts with `--auto-update`
+(a root timer) or as `--user` to keep them updated.
+
 - **Restart** is the process `exec`ing the new build in place: same pid,
   arguments and environment. The new build resumes the attempt from the
   state file, must be connected within the soak, and otherwise points

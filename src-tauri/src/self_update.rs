@@ -148,8 +148,14 @@ impl SequenceStore for FileSequences {
         let e = m.entry(track).or_insert(0);
         if sequence > *e {
             *e = sequence;
+            // Beside it, then renamed (review w13-6): a crash mid-write must
+            // not leave a truncated file that reads as "nothing seen" and
+            // lets an older signed listing be replayed.
+            let tmp = self.path.with_extension("json.tmp");
             if let Ok(b) = serde_json::to_vec(&*m) {
-                let _ = std::fs::write(&self.path, b);
+                if std::fs::write(&tmp, b).is_ok() {
+                    let _ = std::fs::rename(&tmp, &self.path);
+                }
             }
         }
     }
