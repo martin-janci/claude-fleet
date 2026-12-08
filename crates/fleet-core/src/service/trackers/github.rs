@@ -562,6 +562,16 @@ impl GitHub {
         category: &str,
         name: Option<&str>,
     ) -> Result<WriteOutcome, TrackerError> {
+        // GitHub's DUPLICATE reason needs the original issue, which a drop
+        // on the column does not name; closing it as completed instead would
+        // record the wrong reason (w39-5).
+        if category == "done"
+            && name.is_some_and(|n| super::same_status_name(n, "Closed as duplicate"))
+        {
+            return Err(TrackerError::Unsupported(
+                "closing as a duplicate needs the original issue: close it on GitHub".into(),
+            ));
+        }
         let r = match external_id {
             Some(id) => ItemRef::Id(id.to_string()),
             None => ItemRef::parse(key),

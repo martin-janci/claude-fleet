@@ -244,9 +244,12 @@ impl Store {
             "UPDATE work_item_comments SET deleted_at = ?1 WHERE id = ?2",
             rusqlite::params![now_unix(), id],
         )?;
+        // A post the drain is sending right now (w39-2) stays: it may land,
+        // and its answer must find the row to settle.
         tx.execute(
-            "DELETE FROM tracker_writes WHERE op = 'comment' AND url = ?1 AND state = 'pending'",
-            [super::comment_write_url(id)],
+            "DELETE FROM tracker_writes WHERE op = 'comment' AND url = ?1 AND state = 'pending' \
+               AND COALESCE(last_error, '') <> ?2",
+            rusqlite::params![super::comment_write_url(id), super::WRITE_SENDING],
         )?;
         tx.commit()?;
         self.emit_work_item(c.item_id, Default::default())?;
