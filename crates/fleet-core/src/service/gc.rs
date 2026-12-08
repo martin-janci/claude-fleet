@@ -21,8 +21,8 @@
 //! A work session past its TTL whose worktree is dirty (or whose inspection
 //! failed) goes through the existing safe-remove flow (Claude is asked to
 //! commit + push and the Stop hook finishes the job); a clean one is plainly
-//! killed. Every action writes a `gc_killed` timeline event first; the kill
-//! paths emit the row events. The planner is pure and the executor injectable.
+//! killed. Every action that went through writes a `gc_killed` timeline
+//! event; the kill paths emit the row events. The planner is pure and the executor injectable.
 
 use crate::ipc_error::IpcError;
 use crate::service::safe_kill::SafeKillInspection;
@@ -179,6 +179,15 @@ fn sessions_with_queued_prompts(s: &Store) -> HashSet<i64> {
 fn note_gc_killed(s: &Store, session_id: i64, detail: &str) {
     if let Err(e) = s.insert_session_event(session_id, "gc_killed", Some(detail)) {
         tracing::warn!(session_id, error = %e, "[gc] session_event insert failed");
+    }
+}
+
+/// [`note_gc_killed`] after a plain kill, while the row still exists.
+fn note_gc_killed_if_present(store: &Mutex<Store>, session_id: i64, detail: &str) {
+    if let Ok(s) = store.lock() {
+        if s.get_session_by_id(session_id).ok().flatten().is_some() {
+            note_gc_killed(&s, session_id, detail);
+        }
     }
 }
 
@@ -349,11 +358,15 @@ pub struct GcReport {
     /// sweeps above; `#[serde(default)]` for the same wire reason.
     #[serde(default)]
     pub swept_agent_actions: usize,
+    /// Fleet-agent records past their `expires_at` swept this sweep (review
+    /// w27-2: nothing deleted them). Ungated; `#[serde(default)]` as above.
+    #[serde(default)]
+    pub swept_agent_records: usize,
 }
 
 /// Run one sweep against `exec`. Reads rows/hosts/controller under one brief
-/// lock, then acts off-lock. The `gc_killed` timeline entry is written before
-/// each action (a plain kill reaps the row, and its events, moments later).
+/// lock, then acts off-lock. The `gc_killed` timeline entry is written after
+/// each action that went through, while its row is still there.
 pub async fn sweep_with(
     store: &Mutex<Store>,
     exec: &dyn GcExec,
@@ -448,13 +461,11 @@ pub async fn sweep_with(
                 {
                     continue;
                 }
-                // A plain kill reaps the row, so its event is written
-                // first. A safe-kill request leaves the row: its event is
-                // written once the request went out, so a request that
-                // failed does not read "gc_killed" (review w11-8).
-                if !via_claude {
-                    note_gc_killed(&s, p.session_id, &detail);
-                }
+                // Every action's event is written once it went through, so
+                // a kill that failed does not read "gc_killed" (reviews
+                // w11-8, w06-7). A plain kill ghosts the row and the reap
+                // comes later; the event is written only while the row is
+                // there, never onto an id another session may take.
             }
             let result = if via_claude {
                 exec.safe_kill(&p.host_alias, &p.tmux_name).await
@@ -468,7 +479,15 @@ pub async fn sweep_with(
                     }
                     report.safe_kill_requested += 1;
                 }
-                Ok(()) => report.killed += 1,
+                Ok(()) => {
+                    note_gc_killed_if_present(store, p.session_id, &detail);
+                    report.killed += 1;
+                }
+                // The kill landed and only the reconcile after it failed.
+                Err(e) if crate::service::sessions::kill_landed(&e) => {
+                    note_gc_killed_if_present(store, p.session_id, &detail);
+                    report.killed += 1;
+                }
                 Err(e) => {
                     report.failed += 1;
                     tracing::warn!(
@@ -542,6 +561,13 @@ pub async fn sweep_with(
     // end `expired`, so a stale card leaves the Inbox (w15-4).
     expire_stale_fleet_actions(store, now);
     report.swept_agent_actions = sweep_agent_actions(store, now);
+    report.swept_agent_records = match store.lock() {
+        Ok(s) => s.sweep_agent_records(now).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "[gc] agent record sweep failed");
+            0
+        }),
+        Err(_) => 0,
+    };
     // The admin audit log: `auth.audit_retention_days` (0 = forever). One
     // statement under one brief lock, like the decision record's.
     report.swept_admin_events = sweep_admin_events(store, now);
@@ -796,6 +822,7 @@ pub async fn maybe_sweep(store: &Arc<Mutex<Store>>, ssh: &Arc<SshClient>) -> Opt
             swept_admin_events = report.swept_admin_events,
             swept_routine_runs = report.swept_routine_runs,
             swept_agent_actions = report.swept_agent_actions,
+            swept_agent_records = report.swept_agent_records,
             "[gc] sweep"
         );
     }
@@ -1085,6 +1112,7 @@ mod tests {
 
     struct FakeExec {
         dirty: bool,
+        kill_fails: bool,
         kills: AtomicUsize,
         safe_kills: AtomicUsize,
         inspects: AtomicUsize,
@@ -1102,6 +1130,9 @@ mod tests {
         }
         async fn kill(&self, _h: &str, _t: &str) -> Result<(), IpcError> {
             self.kills.fetch_add(1, Ordering::SeqCst);
+            if self.kill_fails {
+                return Err(IpcError::new(crate::ipc_error::codes::E_SSH, "refused"));
+            }
             Ok(())
         }
     }
@@ -1109,6 +1140,7 @@ mod tests {
     fn fake(dirty: bool) -> FakeExec {
         FakeExec {
             dirty,
+            kill_fails: false,
             kills: AtomicUsize::new(0),
             safe_kills: AtomicUsize::new(0),
             inspects: AtomicUsize::new(0),
@@ -1172,6 +1204,7 @@ mod tests {
                 swept_admin_events: 0,
                 swept_routine_runs: 0,
                 swept_agent_actions: 0,
+                swept_agent_records: 0,
             }
         );
         assert_eq!(exec.inspects.load(Ordering::SeqCst), 1);
@@ -1259,6 +1292,7 @@ mod tests {
                 swept_admin_events: 0,
                 swept_routine_runs: 0,
                 swept_agent_actions: 0,
+                swept_agent_records: 0,
             }
         );
         assert_eq!(exec.kills.load(Ordering::SeqCst), 0);
@@ -1299,6 +1333,53 @@ mod tests {
                 "{status}: no false kill recorded"
             );
         }
+    }
+
+    /// Review w27-2: an agent record past its `expires_at` is swept; one
+    /// without an expiry stays.
+    #[tokio::test]
+    async fn sweep_removes_expired_agent_records() {
+        let store = Mutex::new(Store::open_in_memory().unwrap());
+        {
+            let s = store.lock().unwrap();
+            for (key, expires_at) in [("old", Some(5_000)), ("kept", None)] {
+                let rec = crate::store::NewAgentRecord {
+                    namespace: "ns".into(),
+                    kind: "k".into(),
+                    key: key.into(),
+                    value: "{}".into(),
+                    expires_at,
+                    written_by_job: None,
+                };
+                s.put_agent_record(&rec, 1_000).unwrap();
+            }
+        }
+        let report = sweep_with(&store, &fake(false), &CFG, 10_000).await;
+        assert_eq!(report.swept_agent_records, 1);
+        let left: i64 = store
+            .lock()
+            .unwrap()
+            .conn_ref()
+            .query_row("SELECT COUNT(*) FROM agent_records", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 1);
+    }
+
+    /// Review w06-7: a plain kill that failed records `gc_failed` only, not
+    /// a `gc_killed` about a session that still runs.
+    #[tokio::test]
+    async fn a_failed_plain_kill_is_not_recorded_as_killed() {
+        let store = Mutex::new(Store::open_in_memory().unwrap());
+        let id = seed_idle_work(&store, 0);
+        let exec = FakeExec {
+            kill_fails: true,
+            ..fake(false)
+        };
+        let report = sweep_with(&store, &exec, &CFG, 10_000).await;
+        assert_eq!((report.killed, report.failed), (0, 1));
+        let events = store.lock().unwrap().list_session_events(id, 10).unwrap();
+        assert!(events.iter().all(|e| e.kind != "gc_killed"), "{events:?}");
+        assert!(events.iter().any(|e| e.kind == "gc_failed"), "{events:?}");
     }
 
     /// The mail-retention sweep runs alongside the session-idle one, on the
@@ -1353,6 +1434,7 @@ mod tests {
                 swept_admin_events: 0,
                 swept_routine_runs: 0,
                 swept_agent_actions: 0,
+                swept_agent_records: 0,
             }
         );
         let s = store.lock().unwrap();
@@ -1417,6 +1499,7 @@ mod tests {
                 swept_admin_events: 0,
                 swept_routine_runs: 0,
                 swept_agent_actions: 0,
+                swept_agent_records: 0,
             },
             "the retention sweep must run regardless of gc.enabled"
         );

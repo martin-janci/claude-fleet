@@ -959,6 +959,14 @@ pub(super) fn revoke_client_token_row(
     if n == 0 {
         return Ok(0);
     }
+    // Every live named token this device minted goes with it (migration
+    // 232, review w06-23): a stolen laptop's token must not outlive the
+    // laptop's revoke.
+    conn.execute(
+        "UPDATE control_tokens SET revoked_at = ?2 \
+         WHERE created_by_device = ?1 AND revoked_at IS NULL",
+        rusqlite::params![id, at],
+    )?;
     // The client's update state (migration 079, target `client:<id>`) goes
     // with it: a revoked id never reports again, so its observed row would
     // count in `update_status` forever and its pin would steer nothing. The

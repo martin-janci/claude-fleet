@@ -1370,6 +1370,7 @@ mod tests {
                 hosts: None,
                 expires_at: None,
                 created_by_person: None,
+                created_by_device: None,
             })
             .unwrap();
             s.revoke_client_token("old").unwrap();

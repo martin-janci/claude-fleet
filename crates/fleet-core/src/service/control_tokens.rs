@@ -133,8 +133,13 @@ pub enum Minter {
     Admin,
     /// The owner's own trusted, full paired device: read or act, never
     /// admin, which would hand a device the fleet-admin tools it is refused.
-    /// `person` is the device's, recorded as the token's creator.
-    OwnerDevice { person: Option<i64> },
+    /// `person` is the device's, recorded as the token's creator; `device`
+    /// is the device's `client_tokens.id`, whose revoke revokes the token
+    /// (review w06-23).
+    OwnerDevice {
+        person: Option<i64>,
+        device: Option<i64>,
+    },
 }
 
 /// Create a named token. `E_VALIDATE` for a bad name, scope, expiry or host
@@ -201,7 +206,11 @@ pub fn create(
         hosts: hosts.as_deref(),
         expires_at,
         created_by_person: match minter {
-            Minter::OwnerDevice { person } => person,
+            Minter::OwnerDevice { person, .. } => person,
+            Minter::Admin => None,
+        },
+        created_by_device: match minter {
+            Minter::OwnerDevice { device, .. } => device,
             Minter::Admin => None,
         },
     })?;
@@ -268,6 +277,32 @@ mod tests {
         assert!(!json.contains(&c.token), "the list never carries the token");
     }
 
+    /// Review w06-23: revoking the device that minted a token revokes the
+    /// token; another device's token and the master's stay.
+    #[test]
+    fn revoking_a_device_revokes_the_tokens_it_created() {
+        let st = store();
+        let (laptop, phone) = {
+            let s = lock(&st).unwrap();
+            (
+                s.insert_client_token("laptop", "sha-l", "full").unwrap().id,
+                s.insert_client_token("phone", "sha-p", "full").unwrap().id,
+            )
+        };
+        for (name, device) in [("from-laptop", laptop), ("from-phone", phone)] {
+            let minter = Minter::OwnerDevice {
+                person: None,
+                device: Some(device),
+            };
+            create(&st, minter, &args(name, "act"), 0).unwrap();
+        }
+        create(&st, Minter::Admin, &args("ops", "read"), 0).unwrap();
+        lock(&st).unwrap().revoke_client_token("laptop").unwrap();
+        let mut live: Vec<String> = list(&st).unwrap().into_iter().map(|r| r.name).collect();
+        live.sort();
+        assert_eq!(live, ["from-phone", "ops"]);
+    }
+
     /// Round-2 review w11-1: a token a person's device created is revoked
     /// when that person is disabled; the master's and others' stay.
     #[test]
@@ -276,7 +311,10 @@ mod tests {
         let ada = lock(&st).unwrap().create_person("ada", None).unwrap().id;
         create(
             &st,
-            Minter::OwnerDevice { person: Some(ada) },
+            Minter::OwnerDevice {
+                person: Some(ada),
+                device: None,
+            },
             &args("adas", "act"),
             0,
         )
@@ -292,7 +330,10 @@ mod tests {
         let st = store();
         let e = create(
             &st,
-            Minter::OwnerDevice { person: None },
+            Minter::OwnerDevice {
+                person: None,
+                device: None,
+            },
             &args("root", "admin"),
             0,
         )
@@ -300,7 +341,10 @@ mod tests {
         assert_eq!(e.code, codes::E_FORBIDDEN);
         assert!(create(
             &st,
-            Minter::OwnerDevice { person: None },
+            Minter::OwnerDevice {
+                person: None,
+                device: None,
+            },
             &args("ci", "act"),
             0
         )

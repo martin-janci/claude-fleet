@@ -111,6 +111,9 @@ pub struct NewControlToken<'a> {
     /// The person whose device creates it (migration 230); `None` for the
     /// master token or the operator. Disabling them revokes it.
     pub created_by_person: Option<i64>,
+    /// The paired device that creates it (migration 232); `None` for the
+    /// master token. Revoking that device revokes it.
+    pub created_by_device: Option<i64>,
 }
 
 impl Store {
@@ -134,8 +137,9 @@ impl Store {
         self.conn
             .execute(
                 "INSERT INTO control_tokens \
-                   (name, token_sha256, scope, hosts, expires_at, created_at, created_by_person) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                   (name, token_sha256, scope, hosts, expires_at, created_at, created_by_person, \
+                    created_by_device) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 rusqlite::params![
                     name,
                     new.token_sha256,
@@ -143,7 +147,8 @@ impl Store {
                     hosts,
                     new.expires_at,
                     now_unix(),
-                    new.created_by_person
+                    new.created_by_person,
+                    new.created_by_device
                 ],
             )
             .map_err(|e| match e {
@@ -247,6 +252,7 @@ mod tests {
             hosts,
             expires_at: None,
             created_by_person: None,
+            created_by_device: None,
         }
     }
 
