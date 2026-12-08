@@ -792,6 +792,29 @@ const DOWN_REWARN_SECS: i64 = 600;
 /// one 20 s tick, so a real outage is written on the pass after next.
 const AGENT_REDIAL_GRACE_SECS: i64 = 30;
 
+/// How far past a dismissal a background agent's transcript must have been
+/// written to revive it: the slack between the host's clock (the mtime) and
+/// the hub's (the dismissal), as the transcript matcher allows.
+const DISMISS_SKEW_SECS: i64 = 120;
+
+/// The grace in the first [`AGENT_STARTUP_WINDOW_SECS`] of this process
+/// (review w25-4): an agent that lost the hub while it restarted is in its
+/// redial backoff, up to 60 s a step, so 30 s flipped hosts unreachable
+/// after every restart. The backoff cap plus a tick.
+const AGENT_STARTUP_GRACE_SECS: i64 = 90;
+const AGENT_STARTUP_WINDOW_SECS: i64 = 300;
+
+/// [`AGENT_REDIAL_GRACE_SECS`], or [`AGENT_STARTUP_GRACE_SECS`] for an
+/// outage that began within [`AGENT_STARTUP_WINDOW_SECS`] of `first`, when
+/// this process first looked at a host.
+fn agent_redial_grace(first: i64, since: i64) -> i64 {
+    if since - first < AGENT_STARTUP_WINDOW_SECS {
+        AGENT_STARTUP_GRACE_SECS
+    } else {
+        AGENT_REDIAL_GRACE_SECS
+    }
+}
+
 /// What one failed probe does.
 #[derive(Debug, PartialEq, Eq)]
 enum DownLog {
@@ -813,21 +836,29 @@ struct Down {
     error: String,
 }
 
-/// The hosts this process has seen fail their probe, and when it last said so.
+/// The hosts this process has seen fail their probe, and when it last said
+/// so; and when it first looked at any (the startup grace's clock).
 #[derive(Debug, Default)]
-struct DownHosts(std::sync::Mutex<std::collections::HashMap<String, Down>>);
+struct DownHosts(
+    std::sync::Mutex<std::collections::HashMap<String, Down>>,
+    std::sync::OnceLock<i64>,
+);
 
 impl DownHosts {
     /// `agent_offline`: the probe failed because no agent is connected,
     /// which a redial may fix within [`AGENT_REDIAL_GRACE_SECS`].
     fn note_down(&self, alias: &str, error: &str, agent_offline: bool, now: i64) -> DownLog {
+        let first = *self.1.get_or_init(|| now);
         let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let d = map.entry(alias.to_string()).or_insert_with(|| Down {
             since: now,
             warned_at: None,
             error: error.to_string(),
         });
-        if agent_offline && d.warned_at.is_none() && now - d.since < AGENT_REDIAL_GRACE_SECS {
+        if agent_offline
+            && d.warned_at.is_none()
+            && now - d.since < agent_redial_grace(first, d.since)
+        {
             return DownLog::Hold;
         }
         if d.error == error && d.warned_at.is_some_and(|w| now - w < DOWN_REWARN_SECS) {
@@ -1699,8 +1730,10 @@ pub(super) fn reconcile_agent_rows(
         if let Some(&at) = dismissed.get(session_id) {
             match last_activity {
                 // Revive only on known evidence: with the mtimes unknown the
-                // dismissal stays in force.
-                Some(t) if mtimes.is_some() && t > at => {
+                // dismissal stays in force. The mtime is the host's clock
+                // and the dismissal the hub's: a host a minute ahead read
+                // the agent's last write as new activity (review w30-5).
+                Some(t) if mtimes.is_some() && t > at + DISMISS_SKEW_SECS => {
                     if let Err(e) = s.clear_agent_dismissal(host_alias, session_id) {
                         tracing::warn!(
                             host = %host_alias,
@@ -2130,6 +2163,15 @@ pub(crate) async fn reconcile_sessions_with(
 
 /// Write one host's probe, logging (not propagating) a failed write, and
 /// remember it as the newest written for its host.
+/// Whether a probe of `probe`'s host that started after it was written.
+fn newer_probe_written(deps: &ReconcileDeps, probe: &HostProbe) -> bool {
+    deps.late
+        .lock()
+        .ok()
+        .and_then(|l| l.written.get(&probe.host.alias).copied())
+        .is_some_and(|w| w > probe.started_at)
+}
+
 fn write_host_probe(
     store: &Mutex<Store>,
     deps: &ReconcileDeps,
@@ -2137,6 +2179,13 @@ fn write_host_probe(
     projects: &[crate::store::ProjectRow],
 ) -> Result<(), IpcError> {
     let mut s = lock(store)?;
+    // A newer probe of this host already written (a single-host reconcile
+    // after a start or rename, or a late probe) wins: checked under the
+    // store guard every writer holds, so no older view lands after it
+    // (review w21-2).
+    if newer_probe_written(deps, probe) {
+        return Ok(());
+    }
     // Per-host isolation: one host's DB write failure (e.g. an FK
     // violation on a stale account_uuid) must NOT abort reconcile
     // for every other host. The host's whole write is one
@@ -2237,15 +2286,8 @@ pub(super) async fn reconcile_sessions_within(
         Err(_) => (Vec::new(), Default::default()),
     };
     for probe in late_done {
-        let newer = deps
-            .late
-            .lock()
-            .ok()
-            .and_then(|l| l.written.get(&probe.host.alias).copied())
-            .is_some_and(|w| w > probe.started_at);
-        if !newer {
-            write_host_probe(store, deps, &probe, &projects)?;
-        }
+        // `write_host_probe` skips one a newer probe was written over.
+        write_host_probe(store, deps, &probe, &projects)?;
     }
     let mut set = tokio::task::JoinSet::new();
     let mut pending: HashMap<tokio::task::Id, String> = HashMap::new();
@@ -2528,6 +2570,9 @@ pub(super) async fn reconcile_one_host_with(
     // 3. Apply writes under one brief lock, via the SAME per-host write path
     //    as the multi-host reconcile (single transaction + emit-after-commit).
     let mut s = lock(store)?;
+    if newer_probe_written(deps, &probe) {
+        return Ok(());
+    }
     let projects = s.list_projects()?;
     let written = reconcile_write_one_host(&mut s, &probe, &projects);
     // Newer than any probe of this host a full pass parked as late: that
@@ -2863,6 +2908,12 @@ mod down_log_tests {
         let d = DownHosts::default();
         let e = "no fleet-agent is connected for host mefistos";
         let off = |at| d.note_down("mefistos", e, true, at);
+        // Right after this process started (review w25-4): the agent may
+        // be in a 60 s redial backoff, so the grace is 90 s.
+        assert_eq!(off(700), DownLog::Hold);
+        assert_eq!(off(760), DownLog::Hold);
+        assert_eq!(off(795), DownLog::Warn { down_for: 95 });
+        assert_eq!(d.note_up("mefistos", 800), Some(100));
         assert_eq!(off(1000), DownLog::Hold);
         assert_eq!(off(1020), DownLog::Hold);
         // It redialed: nothing was reported, so nothing is said.

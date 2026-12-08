@@ -675,6 +675,12 @@ where
         if !idle_for_prompt(&row) {
             return Ok(None);
         }
+        // A safe remove is in flight (review w06-5): the tree is about to
+        // go, so a prompt typed now is marked typed and lost. It waits, and
+        // goes with the row or out once the request fails.
+        if row.safe_kill_state.as_deref() == Some("requested") {
+            return Ok(None);
+        }
         // A host that does not answer keeps its last-known rows, so a
         // session last seen idle still reads idle: the prompt waits, with no
         // attempt counted, and goes out on the first pass after it is back.
@@ -945,6 +951,44 @@ mod tests {
             .list_deferred_prompts(Some(id))
             .unwrap()
             .is_empty());
+    }
+
+    /// Review w06-5: an idle session whose safe remove is in flight keeps
+    /// its queued prompt; typed now, it would be marked typed and lost.
+    #[tokio::test]
+    async fn a_session_being_removed_keeps_its_queued_prompt() {
+        let (store, id) = store_with("working");
+        let r = queue_prompt_with(args(id, "later"), &store, now_unix(), |_, _| async {
+            panic!("working")
+        })
+        .await
+        .unwrap();
+        assert!(r.queued_id.is_some());
+        set_status(&store, id, "idle");
+        store
+            .lock()
+            .unwrap()
+            .conn_ref()
+            .execute(
+                "UPDATE sessions SET safe_kill_state = 'requested' WHERE id = ?1",
+                [id],
+            )
+            .unwrap();
+        let out = deliver_due_with(&store, id, now_unix(), |_, _| async {
+            panic!("typed into a tree being removed")
+        })
+        .await
+        .unwrap();
+        assert!(out.is_none());
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .list_deferred_prompts(Some(id))
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[tokio::test]

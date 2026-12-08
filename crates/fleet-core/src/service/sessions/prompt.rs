@@ -175,6 +175,9 @@ pub fn build_send_script_guarded(
             "if [ \"$(tmux display-message -p -t {pane_q} '#{{session_name}}' 2>/dev/null)\" = {name_q} ]; then t={pane_q}; fi; "
         ));
     }
+    // Out of copy mode first (review w37-1), or the paste arrives without
+    // brackets and the Enter is eaten by the mode.
+    script.push_str(&crate::tmux::leave_pane_mode("\"$t\""));
     script.push_str(&format!("printf %s {TYPING_MARK}; "));
     if body.is_empty() {
         if submit {
@@ -914,7 +917,10 @@ pub async fn send_prompt(
                     format!("session {} not found", args.tmux_name),
                 )
             })?;
+            // Check and press in the typing lane (review w24-4).
+            let _lane = super::deferred::typing_lane(store, id).await;
             super::check_expected_dialog(store, ssh, id, expect, key).await?;
+            return send_keys(&args.host_alias, &args.tmux_name, key, store, ssh).await;
         }
         return send_keys(&args.host_alias, &args.tmux_name, key, store, ssh).await;
     }

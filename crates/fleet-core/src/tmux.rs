@@ -1843,10 +1843,24 @@ impl NamedKey {
 /// pattern, so a key aimed at a dead/renamed session could otherwise land on
 /// an unrelated one whose name merely starts with it.
 pub fn send_named_key(tmux_name: &str, key: NamedKey) -> String {
+    let t = quote(&exact_pane(tmux_name));
     format!(
-        "tmux send-keys -t {} {}",
-        quote(&exact_pane(tmux_name)),
+        "{}tmux send-keys -t {t} {}",
+        leave_pane_mode(&t),
         key.tmux_name()
+    )
+}
+
+/// Shell prefix that takes the pane `target` (already shell-quoted, or a
+/// `"$t"` expansion) out of copy mode or any other pane mode before keys are
+/// typed (review w37-1). In a mode, `paste-buffer -p` sends no bracketed
+/// paste and `send-keys` feeds the mode's key table: a prompt's Enter, a
+/// dialog digit or Escape is eaten while the send reports success. A person
+/// who scrolled up in the Terminal tab leaves the pane in copy mode.
+pub fn leave_pane_mode(target: &str) -> String {
+    format!(
+        "if [ \"$(tmux display-message -p -t {target} '#{{pane_in_mode}}' 2>/dev/null)\" = 1 ]; \
+         then tmux send-keys -t {target} -X cancel 2>/dev/null; fi; "
     )
 }
 
@@ -4278,7 +4292,8 @@ mod tests {
         assert_eq!(
             send_named_key("my session", NamedKey::Escape),
             format!(
-                "tmux send-keys -t {} Escape",
+                "{}tmux send-keys -t {} Escape",
+                leave_pane_mode(&crate::shell::quote(&exact_pane("my session"))),
                 crate::shell::quote(&exact_pane("my session"))
             )
         );
@@ -4310,7 +4325,8 @@ mod tests {
             assert_eq!(
                 send_named_key("s", key),
                 format!(
-                    "tmux send-keys -t {} {name}",
+                    "{}tmux send-keys -t {} {name}",
+                    leave_pane_mode(&crate::shell::quote(&exact_pane("s"))),
                     crate::shell::quote(&exact_pane("s"))
                 )
             );
@@ -4364,7 +4380,8 @@ mod tests {
         assert_eq!(
             send_named_key("my session", NamedKey::parse("3").expect("3")),
             format!(
-                "tmux send-keys -t {} 3",
+                "{}tmux send-keys -t {} 3",
+                leave_pane_mode(&crate::shell::quote(&exact_pane("my session"))),
                 crate::shell::quote(&exact_pane("my session"))
             )
         );

@@ -2174,6 +2174,22 @@ pub(super) async fn kill_session_with(
         // so there is nothing to kill. Finish the bookkeeping below instead
         // of failing with "can't find session" and leaving the row stuck.
         Err(e) if crate::tmux::session_already_gone(&e.message) => {
+            // Renamed while this kill ran (review w24-1): the session lives
+            // on under its new name, and the bookkeeping below is by id, so
+            // it would mark the live session killed. Nothing was killed.
+            let renamed = lock(store)?
+                .get_session_by_id(id)?
+                .map(|r| r.tmux_name)
+                .filter(|n| *n != args.name);
+            if let Some(now_named) = renamed {
+                return Err(IpcError::new(
+                    codes::E_CONFLICT,
+                    format!(
+                        "{} was renamed to {now_named} while being killed; nothing was killed",
+                        args.name
+                    ),
+                ));
+            }
             tracing::info!(session_id = id, error = %e.message, "[kill] tmux already gone");
             true
         }

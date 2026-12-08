@@ -1429,8 +1429,14 @@ fn dismissed_agent_is_skipped_until_newer_activity() {
     assert!(s.get_session(&tmux_name, "local").unwrap().is_none());
     assert!(s.dismissed_agents("local").unwrap().contains_key(BG_ID));
 
+    // 90 s past it, inside the host/hub clock slack (review w30-5) →
+    // still dismissed.
+    let skew = std::collections::HashMap::from([(BG_ID.to_string(), 190)]);
+    reconcile_agent_rows(&s, "local", &[], &[], &agents, Some(&skew), 200, 200).unwrap();
+    assert!(s.get_session(&tmux_name, "local").unwrap().is_none());
+
     // Newer activity → row reappears and the dismissal is cleared.
-    let newer = std::collections::HashMap::from([(BG_ID.to_string(), 150)]);
+    let newer = std::collections::HashMap::from([(BG_ID.to_string(), 700)]);
     reconcile_agent_rows(&s, "local", &[], &[], &agents, Some(&newer), 200, 200).unwrap();
     let row = s
         .get_session(&tmux_name, "local")
@@ -1922,7 +1928,7 @@ fn failed_mtime_call_keeps_dismissals_in_force() {
         "background",
         BG_ID,
         r#""state":"blocked""#,
-        Some(150 * 1000),
+        Some(400 * 1000),
     )];
     s.dismiss_agent("local", BG_ID, 100).unwrap();
     reconcile_agent_rows(&s, "local", &[], &[], &agents, None, 200, 200).unwrap();
@@ -2137,7 +2143,26 @@ fn send_script_targets_the_known_pane_id_and_falls_back_to_the_exact_session() {
     assert!(s.starts_with("set -o pipefail; t='=dev-foo:'; if [ \"$(tmux display-message -p -t '%17' '#{session_name}' 2>/dev/null)\" = 'dev-foo' ]; then t='%17'; fi; "), "{s}");
     let s = build_send_script("dev-foo", None, "x", "fleet-1", true);
     assert!(s.starts_with("set -o pipefail; t='=dev-foo:'; "), "{s}");
-    assert!(!s.contains("display-message"), "{s}");
+    assert!(!s.contains("#{session_name}"), "{s}");
+}
+
+/// Review w37-1: a pane left in copy mode (a person scrolled up) eats the
+/// paste's brackets and the Enter. Every send leaves the mode first, before
+/// anything is typed.
+#[test]
+fn send_script_leaves_copy_mode_before_typing() {
+    for body in ["x", ""] {
+        let s = build_send_script("dev-foo", Some("%17"), body, "fleet-1", true);
+        let cancel = s.find("-X cancel").unwrap_or_else(|| panic!("{s}"));
+        assert!(s.contains("'#{pane_in_mode}'"), "{s}");
+        let typed = s
+            .find("send-keys -t \"$t\" Enter")
+            .unwrap_or_else(|| panic!("{s}"));
+        assert!(cancel < typed, "{s}");
+        if let Some(paste) = s.find("paste-buffer") {
+            assert!(cancel < paste, "{s}");
+        }
+    }
 }
 
 /// Minor 8: without `pipefail`, `printf … | base64 -d | tmux load-buffer -`
@@ -9189,6 +9214,99 @@ impl TmuxExec for TimedOutKillTmux {
     async fn host_identity(&self) -> Option<crate::tmux::HostIdentity> {
         Some(boot_a_pid(None))
     }
+}
+
+/// A host where the session was renamed `x` → `y` just before the kill
+/// reached it: tmux answers "can't find session: x".
+struct RenamedMidKillTmux {
+    store: Arc<Mutex<Store>>,
+}
+
+#[async_trait::async_trait]
+impl TmuxExec for RenamedMidKillTmux {
+    async fn list_sessions(&self) -> Result<Vec<crate::tmux::TmuxSession>, IpcError> {
+        Ok(vec![tmux_session("y")])
+    }
+    async fn new_session(&self, _n: &str, _c: &std::path::Path, _p: &str) -> Result<(), IpcError> {
+        Ok(())
+    }
+    async fn kill_session(&self, n: &str) -> Result<(), IpcError> {
+        self.store
+            .lock()
+            .unwrap()
+            .conn_ref()
+            .execute(
+                "UPDATE sessions SET tmux_name = 'y' WHERE tmux_name = ?1",
+                [n],
+            )
+            .unwrap();
+        Err(IpcError::new(
+            codes::E_TMUX,
+            format!("can't find session: {n}"),
+        ))
+    }
+    async fn rename_session(&self, _o: &str, _n: &str) -> Result<(), IpcError> {
+        Ok(())
+    }
+    async fn restart_session(&self, _n: &str, _p: &str) -> Result<(), IpcError> {
+        Ok(())
+    }
+    async fn capture_pane(&self, _n: &str) -> Result<String, IpcError> {
+        Ok(String::new())
+    }
+    async fn capture_pane_scrollback(&self, _n: &str, _l: u32) -> Result<String, IpcError> {
+        Ok(String::new())
+    }
+    async fn list_claude_agents(&self) -> Option<Vec<crate::claude_agents::ClaudeAgentRow>> {
+        Some(Vec::new())
+    }
+    async fn host_identity(&self) -> Option<crate::tmux::HostIdentity> {
+        Some(boot_a_pid(None))
+    }
+}
+
+/// Review w24-1: a kill that raced a rename finds no session under the old
+/// name. It must not report success nor mark the live, renamed row killed.
+#[tokio::test]
+async fn a_kill_that_raced_a_rename_kills_nothing_and_says_so() {
+    let store = Arc::new(Mutex::new(Store::open_in_memory().expect("store")));
+    let id = {
+        let s = store.lock().unwrap();
+        s.upsert_host("mefistos").unwrap();
+        s.upsert_session("x", "mefistos", None, None, 1, 1, "running", None)
+            .unwrap()
+    };
+    let for_tmux = Arc::clone(&store);
+    let deps = ReconcileDeps::fake(
+        move |_| {
+            Box::new(RenamedMidKillTmux {
+                store: Arc::clone(&for_tmux),
+            })
+        },
+        std::time::Duration::from_secs(5),
+    );
+    let ssh = Arc::new(SshClient::new());
+    let e = kill_session_with(
+        KillSessionArgs {
+            host_alias: "mefistos".into(),
+            name: "x".into(),
+            force: false,
+        },
+        &store,
+        &ssh,
+        &deps,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code, codes::E_CONFLICT, "{}", e.message);
+    let row = store
+        .lock()
+        .unwrap()
+        .get_session_by_id(id)
+        .unwrap()
+        .expect("row");
+    assert_eq!(row.tmux_name, "y");
+    assert!(row.lost_reason.is_none(), "{row:?}");
 }
 
 /// Review w27-6: a kill whose transport timed out (sent, outcome unknown)

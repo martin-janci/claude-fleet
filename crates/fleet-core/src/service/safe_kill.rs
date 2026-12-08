@@ -157,7 +157,7 @@ pub fn build_safe_kill_prompt(nonce: &str) -> String {
     format!(
         "I want to safely remove this session. Make sure ALL work in this \
          worktree is preserved: every change must be either committed and \
-         pushed to `main`, or committed on a feature branch with an open PR. \
+         pushed to the repository's default branch, or committed on a feature branch with an open PR. \
          When you are fully done:\n\
          \n\
          - If everything is safely persisted, end your reply with the \
@@ -389,7 +389,7 @@ if [ ! -d "$wt/.git" ] && [ ! -f "$wt/.git" ]; then
   printf 'ERR\x1enot a git worktree: %s\n' "$wt" 1>&2
   exit 2
 fi
-porcelain=$(git -C "$wt" status --porcelain=v1 2>/dev/null) || {{
+porcelain=$(git -c core.quotePath=false -C "$wt" status --porcelain=v1 2>/dev/null) || {{
   printf 'git status failed in %s\n' "$wt" 1>&2
   exit 3
 }}
@@ -410,9 +410,11 @@ printf '\n%s\n%s\x1e%s\x1e%s\x1e%s' {marker} "$porcelain" "$branch" "$upstream" 
 /// The `git status --porcelain` for the post-READY check, behind an
 /// [`OUT_MARKER`] line like [`inspect_script`]'s, so a login banner is not
 /// counted as an uncommitted entry (review w15-2). The exit status is git's.
+/// `core.quotePath=false` here and in [`inspect_script`]: a non-ASCII path
+/// is listed as itself, not as `"\303\244"` octal (review w38-7).
 fn dirty_check_script(wt: &str) -> String {
     format!(
-        "printf '\\n%s\\n' {} && git -C {} status --porcelain",
+        "printf '\\n%s\\n' {} && git -c core.quotePath=false -C {} status --porcelain",
         quote(OUT_MARKER),
         quote(wt)
     )
@@ -731,6 +733,10 @@ pub(crate) fn git_for_worktree(host_alias: &str, base: &str, wt: &str) -> (Strin
 
 /// PURE: the script that removes the linked worktree `wt` (see
 /// [`git_for_worktree`]); `--force` only when the work in it is discarded.
+/// How long `git worktree remove` may take: deleting a large tree is disk
+/// bound, far past a probe's 30 s.
+const WORKTREE_REMOVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
 pub(crate) fn worktree_remove_script(
     host_alias: &str,
     base: &str,
@@ -994,7 +1000,19 @@ async fn finalize_safe_kill(
     // `git status --porcelain` on a non-existent path errors out, which we
     // treat as failure too.
     if let Some(ref wt) = worktree_path {
-        let out = run_shell(ssh, host_alias, &dirty_check_script(wt)).await?;
+        // A failed call settles the request as failed (review w06-10): a
+        // bare `?` left the pill "in progress" until the request timed out.
+        let out = match run_shell(ssh, host_alias, &dirty_check_script(wt)).await {
+            Ok(out) => out,
+            Err(e) => {
+                mark_failed(
+                    store,
+                    session_id,
+                    &format!("dirty check failed: {}", e.message),
+                );
+                return Ok(());
+            }
+        };
         if !out.status.success() {
             let detail = format!(
                 "dirty check failed: {}",
@@ -1024,7 +1042,19 @@ async fn finalize_safe_kill(
     // path regardless of which checkout the user invoked from.
     if let (Some(ref wt), Some(ref base)) = (&worktree_path, &project_base) {
         let rm_cmd = worktree_remove_script(host_alias, base, wt, false);
-        let out = run_shell(ssh, host_alias, &rm_cmd).await?;
+        // Its own clock: a multi-GB `node_modules` / `target` tree on a slow
+        // disk outlives 30 s (review w06-10).
+        let out =
+            match crate::ssh::run_shell(ssh.as_ref(), host_alias, &rm_cmd, WORKTREE_REMOVE_TIMEOUT)
+                .await
+            {
+                Ok(out) => out,
+                Err(e) => {
+                    let detail = format!("git worktree remove failed: {}", e.message);
+                    mark_failed(store, session_id, &detail);
+                    return Ok(());
+                }
+            };
         if !out.status.success() {
             let detail = format!(
                 "git worktree remove failed: {}",
