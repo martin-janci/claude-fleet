@@ -1861,6 +1861,50 @@ mod tests {
             );
         }
 
+        // w02-4: a code minted through org_admin outlives neither the
+        // minter's trust nor a demotion of the minting device.
+        let (desk, trusted_role) = {
+            use crate::store::{Principal, RoleRef, ROLE_FLEET_TRUSTED};
+            let s = store.lock().unwrap();
+            let d = s
+                .insert_client_token("owner-desk", &"f".repeat(64), "full")
+                .unwrap()
+                .id;
+            s.set_client_person("owner-desk", Some(OWNER)).unwrap();
+            let role = s
+                .role(RoleRef::Realm(ROLE_FLEET_TRUSTED))
+                .unwrap()
+                .unwrap()
+                .id;
+            s.map_role(Principal::Person(OWNER), role).unwrap();
+            (d, role)
+        };
+        let by_desk = |name: &'static str| {
+            pairings.mint(pairing::MintRequest {
+                minter: pairing::Minter {
+                    device: Some(desk),
+                    via: "org_admin",
+                    ..mint_req("x", "full", true).minter
+                },
+                ..mint_req(name, "full", true)
+            })
+        };
+        let kept = by_desk("while-trusted");
+        let untrusted = by_desk("after-untrust");
+        let ok = round_trip(addr, &pair_req(&kept.code, "phone.invalid")).await;
+        assert!(ok.contains("200 OK"), "{ok}");
+        store
+            .lock()
+            .unwrap()
+            .unmap_role(crate::store::Principal::Person(OWNER), trusted_role)
+            .unwrap();
+        let refused = round_trip(addr, &pair_req(&untrusted.code, "phone.invalid")).await;
+        assert!(refused.contains("403"), "{refused}");
+        assert!(
+            body_of(&refused).contains("stopped being trusted"),
+            "{refused}"
+        );
+
         // Review r5-01-6: the three outcomes of the redeem-time check on a
         // code a person minted under fleet authority. Ada is a fleet admin
         // and not the owner; erin gains a device between mint and redeem.

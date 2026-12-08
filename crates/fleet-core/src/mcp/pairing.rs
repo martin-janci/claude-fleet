@@ -683,6 +683,7 @@ pub async fn handle_pair(
         // name taken. The code is spent either way.
         s.atomically(|s| {
             require_minter_still_may(s, &req)?;
+            crate::store::refuse_reserved_client_name(&req.name)?;
             let row = s.insert_client_token(&req.name, &hash, &req.mode)?;
             // The org binding rides on the code too (work graph M14).
             let row = match req.org_id {
@@ -964,6 +965,20 @@ fn require_minter_still_may(
     };
     if !still {
         return refuse("the person who minted it stopped being an admin");
+    }
+    // Minting through `org_admin` needed a trusted full device: trust is
+    // the person's realm role (`auth::apply_realm`), and taking it away
+    // must stop a code minted before (review w02-4).
+    if let Some(device) = req.minted_by_device {
+        let full = s
+            .client_token_row(device)?
+            .is_some_and(|r| r.mode == "full");
+        let trusted = s
+            .people_with_realm_role(crate::store::ROLE_FLEET_TRUSTED)?
+            .contains(&minter);
+        if !(full && trusted) {
+            return refuse("the device that minted it stopped being trusted");
+        }
     }
     Ok(())
 }

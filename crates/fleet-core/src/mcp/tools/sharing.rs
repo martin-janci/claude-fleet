@@ -319,7 +319,7 @@ impl FleetTools {
                     "review_request",
                     p.confirm_nonce.as_deref(),
                     &format!(
-                        "ask {} to review session {sid} (shares it)",
+                        "ask {} to review session {sid} (shares it so they can drive it)",
                         p.person.as_deref().unwrap_or("?")
                     ),
                 )?;
@@ -395,12 +395,12 @@ impl FleetTools {
                         format!("no open access request {id} on a session of yours"),
                     ))
                 };
-                let session_id = s
+                let ask = s
                     .access_request(id)
                     .map_err(to_mcp_err)?
                     .filter(|r| r.resolved_at.is_none())
-                    .map(|r| r.session_id)
                     .ok_or_else(not_found)?;
+                let session_id = ask.session_id;
                 resolve_row_and_gate(
                     &s,
                     &caller,
@@ -414,11 +414,28 @@ impl FleetTools {
                 // sec-access-5: the operator's grant widens who drives the
                 // owner's session, so a person approves it on a card.
                 let s = if action == "grant" && caller.is_operator() {
+                    // The card says who gets what (review w07-4): the
+                    // summary is what the person approves and `consume`
+                    // binds, so the asker and the level are in it.
+                    let who = s
+                        .get_person(ask.person_id)
+                        .ok()
+                        .flatten()
+                        .map_or_else(|| format!("person {}", ask.person_id), |p| p.name);
+                    let what = s
+                        .get_session_by_id(session_id)
+                        .ok()
+                        .flatten()
+                        .map_or_else(String::new, |r| format!(" ({})", r.tmux_name));
+                    let summary = format!(
+                        "let {who} {} session {session_id}{what} (access request {id})",
+                        ask.level
+                    );
                     drop(s);
                     self.confirm_gate(
                         "access_requests",
                         p.confirm_nonce.as_deref(),
-                        &format!("grant access request {id} on session {session_id}"),
+                        &summary,
                         &caller,
                     )?;
                     lock(&self.store).map_err(to_mcp_err)?

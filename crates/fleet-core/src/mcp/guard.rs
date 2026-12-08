@@ -293,7 +293,7 @@ pub const TOOL_POLICIES: &[ToolPolicy] = &[
     },
     ToolPolicy {
         name: "discover_hosts",
-        access: Access::Client,
+        access: Access::Person,
         readonly: true,
         confirm: false,
         deadline: Deadline::Quick,

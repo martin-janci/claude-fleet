@@ -310,3 +310,21 @@ fn paired_client_is_not_serializable() {
     );
     assert!(Probe::<String>(std::marker::PhantomData).is_serialize());
 }
+
+/// Review w12-4: a token no request header can carry is refused before
+/// anything is stored, not saved to fail every later call.
+#[test]
+fn a_token_no_header_can_carry_is_refused_at_pairing() {
+    for token in ["abc def", "abc\r\nX-Evil: 1"] {
+        let e = read_pair_response(
+            "https://fleet.example.com",
+            answer(
+                200,
+                json!({ "token": token, "name": "laptop", "mode": "full" }),
+            ),
+        )
+        .expect_err(token);
+        assert_eq!(e.code, codes::E_PARSE, "{token:?}");
+        assert!(e.message.contains("cannot use"), "{}", e.message);
+    }
+}

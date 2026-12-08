@@ -774,6 +774,7 @@ impl FleetTools {
         // escape) into the hub's log through it. The validator also returns
         // the trimmed form, which is what gets stored.
         let name = crate::store::validate_client_name(&p.name).map_err(to_mcp_err)?;
+        crate::store::refuse_reserved_client_name(&name).map_err(to_mcp_err)?;
         let mode = p.mode.unwrap_or_else(|| "full".to_string());
         crate::store::validate_client_mode(&mode).map_err(to_mcp_err)?;
         if mode == "peer" && p.trusted {
@@ -1960,11 +1961,28 @@ pub(super) fn settings_writer(caller: &Caller, who: &SettingsWho) -> Result<(), 
             "E_FORBIDDEN",
             format!(
                 "this device may read the fleet's settings and propose a change; to change them, \
-                 the hub's operator trusts it: fleet-hub client trust {}",
-                caller.client.as_ref().map_or("<name>", |c| c.name.as_str())
+                 the hub's operator trusts it: {}",
+                trust_command(caller)
             ),
             None,
         )),
+    }
+}
+
+/// The command that trusts `caller`'s device, as a refusal shows it
+/// (review w19-2): the name is shell-quoted when it holds anything but
+/// `[A-Za-z0-9._-]`, so "Martin's Pixel" pastes as one argument and a
+/// plain name reads as before.
+pub(super) fn trust_command(caller: &Caller) -> String {
+    let name = caller.client.as_ref().map_or("<name>", |c| c.name.as_str());
+    let plain = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if plain || name == "<name>" {
+        format!("fleet-hub client trust {name}")
+    } else {
+        format!("fleet-hub client trust {}", crate::shell::quote(name))
     }
 }
 
@@ -1979,8 +1997,8 @@ pub(super) fn org_admin_writer(caller: &Caller) -> Result<(), McpError> {
         "E_FORBIDDEN",
         format!(
             "this device may read the company's orgs, devices and people; to change them, \
-             the hub's operator trusts it (a full device): fleet-hub client trust {}",
-            caller.client.as_ref().map_or("<name>", |c| c.name.as_str())
+             the hub's operator trusts it (a full device): {}",
+            trust_command(caller)
         ),
         None,
     ))
@@ -2036,8 +2054,8 @@ pub(super) fn owner_device_admin(caller: &Caller, what: &str) -> Result<(), McpE
         "E_FORBIDDEN",
         format!(
             "{what} from a device needs the hub's operator to trust it (a full device): \
-             fleet-hub client trust {}",
-            caller.client.as_ref().map_or("<name>", |c| c.name.as_str())
+             {}",
+            trust_command(caller)
         ),
         None,
     ))
@@ -2060,8 +2078,8 @@ pub(super) fn confirm_approver(caller: &Caller) -> Result<(), McpError> {
         "E_FORBIDDEN",
         format!(
             "approving a waiting call needs a trusted full device (this one may deny it): \
-             fleet-hub client trust {}",
-            caller.client.as_ref().map_or("<name>", |c| c.name.as_str())
+             {}",
+            trust_command(caller)
         ),
         None,
     ))
