@@ -252,10 +252,11 @@ pub fn restore_db(data: &Path, backup: &Path, failed_version: &str) -> Result<()
     Ok(())
 }
 
-/// Keep the newest `keep` `pre-*.db` backups (and always `just_made`). The
-/// hub's own `pre-migrate-*.db` copies sit in the same folder and have their
-/// own retention (`hub_storage`): they are neither counted nor removed here
-/// (review w03-3).
+/// Keep the newest `keep` `pre-<version>*.db` backups (and always
+/// `just_made`). Only the updater's own names count: `pre-` and a version,
+/// which starts with a digit. The hub's own `pre-migrate-*.db` copies and a
+/// person's `pre-upgrade-*.db` sit in the same folder and are neither
+/// counted nor removed here (reviews w03-3, w28-3).
 pub fn prune_backups(dir: &Path, keep: usize, just_made: &Path) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
@@ -265,7 +266,9 @@ pub fn prune_backups(dir: &Path, keep: usize, just_made: &Path) {
         .map(|e| e.path())
         .filter(|p| {
             p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                n.starts_with("pre-") && !n.starts_with("pre-migrate-") && n.ends_with(".db")
+                n.strip_prefix("pre-")
+                    .is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()))
+                    && n.ends_with(".db")
             })
         })
         .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p)))

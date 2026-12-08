@@ -496,8 +496,8 @@ renaming it out of `.part`. It never overwrites an existing file. It does
 not prune: retention stays with `backup.sh`.
 
 ```bash
-docker compose exec fleet-hub fleet-hub backup --prefix pre-0.3.4 --json
-# {"path":"/var/lib/fleet-hub/backups/pre-0.3.4-20260930-101200.db","schema":73,"bytes":524288}
+docker compose exec fleet-hub fleet-hub backup --prefix manual-0.3.4 --json
+# {"path":"/var/lib/fleet-hub/backups/manual-0.3.4-20260930-101200.db","schema":73,"bytes":524288}
 ```
 
 The default path is `<data dir>/backups/<prefix>-<UTC stamp>.db`, the same

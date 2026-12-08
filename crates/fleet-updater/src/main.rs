@@ -105,6 +105,7 @@ fn usage() -> ExitCode {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    listen_for_stop();
     let mut standalone = env("FLEET_UPDATER_STANDALONE").is_some_and(|v| v == "1" || v == "true");
     let mut cmd = None;
     let mut pair_code = None;
@@ -358,6 +359,8 @@ async fn run<R: Runtime>(
         if o != Outcome::Nothing {
             log!("{o:?}; next pass in {} s", wait.as_secs());
         }
+        // `shutdown` below resolves at once for a stop asked during the
+        // pass, so it ends here rather than after `wait`.
         tokio::select! {
             poked = common::sleep_or_poked(&trigger, wait) => {
                 if poked {
@@ -426,19 +429,41 @@ async fn pair(arg: &str) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-async fn shutdown() {
-    use tokio::signal::unix::{signal, SignalKind};
-    match signal(SignalKind::terminate()) {
-        Ok(mut term) => {
-            tokio::select! {
-                _ = term.recv() => {}
-                _ = tokio::signal::ctrl_c() => {}
+/// The stop signal, listened for ONCE from the start (review w22-2). A
+/// listener made per `select!` was not there during the first pass (so
+/// SIGTERM killed an install mid-way) and was dropped during every later
+/// pass (so the signal was swallowed and the stop waited for SIGKILL). Now
+/// a pass in flight finishes, and the loop stops right after it.
+static STOP: std::sync::OnceLock<tokio::sync::watch::Receiver<bool>> = std::sync::OnceLock::new();
+
+fn listen_for_stop() {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    if STOP.set(rx).is_err() {
+        return;
+    }
+    tokio::spawn(async move {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = term.recv() => {}
+                    _ = tokio::signal::ctrl_c() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
             }
         }
-        Err(_) => {
-            let _ = tokio::signal::ctrl_c().await;
-        }
-    }
+        let _ = tx.send(true);
+    });
+}
+
+/// Resolves once a stop was asked for, at once when it already was.
+async fn shutdown() {
+    let Some(mut rx) = STOP.get().cloned() else {
+        return std::future::pending().await;
+    };
+    let _ = rx.wait_for(|stop| *stop).await;
 }
 
 #[cfg(test)]

@@ -430,7 +430,7 @@ fleet-updater pair <url-or-code>   redeem `fleet-hub pair --mode updater`'s code
 | `FLEET_UPDATER_STATE_DIR` | `/var/lib/fleet-updater` | the state file, the replay guard, failed logs |
 | `FLEET_UPDATER_READY_TIMEOUT_SECS` | `90` | time to become ready |
 | `FLEET_UPDATER_SOAK_SECS` | `120` | time to stay ready |
-| `FLEET_UPDATER_KEEP_BACKUPS` | `3` | `pre-*.db` backups kept in the data volume |
+| `FLEET_UPDATER_KEEP_BACKUPS` | `3` | the updater's own `pre-<version>-*.db` backups kept in the data volume; `pre-migrate-*`, `pre-upgrade-*` and other names are not counted or removed |
 | `FLEET_UPDATER_INTERVAL_SECS` | `21600` | the longest wait between checks |
 | `FLEET_UPDATER_STANDALONE` | off | read the channel instead of a hub |
 | `FLEET_UPDATER_TRACK` / `_MODE` / `_PIN` | `stable` / `notify` / — | the standalone policy |

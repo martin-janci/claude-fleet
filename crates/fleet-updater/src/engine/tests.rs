@@ -986,6 +986,10 @@ fn backups_are_pruned_to_the_newest() {
             .unwrap();
     }
     std::fs::write(d.path().join("manual.db"), "x").unwrap();
+    // A person's copy named like the docs suggest, and the hub's own
+    // (review w28-3): neither is the updater's to count or remove.
+    std::fs::write(d.path().join("pre-upgrade-x.db"), "x").unwrap();
+    std::fs::write(d.path().join("pre-migrate-231.db"), "x").unwrap();
     prune_backups(d.path(), 3, &d.path().join("pre-0.5.4-x.db"));
     let mut left: Vec<String> = std::fs::read_dir(d.path())
         .unwrap()
@@ -999,7 +1003,9 @@ fn backups_are_pruned_to_the_newest() {
             "manual.db",
             "pre-0.5.2-x.db",
             "pre-0.5.3-x.db",
-            "pre-0.5.4-x.db"
+            "pre-0.5.4-x.db",
+            "pre-migrate-231.db",
+            "pre-upgrade-x.db"
         ]
     );
 }

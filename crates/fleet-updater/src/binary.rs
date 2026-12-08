@@ -823,6 +823,17 @@ impl<H: Host> BinaryUpdater<H> {
                 self.state.restored = false;
                 self.state.candidate_schema = None;
                 self.set_phase(UpdatePhase::Idle);
+                // The failed build's folder goes once `current` is back on
+                // the previous one: it is in `bad`, never run again, and
+                // `prune_versions` runs only after a success (review w66-4).
+                if let Some(c) = cand.as_ref().filter(|c| c.version != prev.version) {
+                    let dir = self.version_dir(&c.version);
+                    if let Err(e) = std::fs::remove_dir_all(&dir) {
+                        if e.kind() != std::io::ErrorKind::NotFound {
+                            self.log(&format!("removing {}: {e}", dir.display()));
+                        }
+                    }
+                }
                 Outcome::RolledBack {
                     to: prev.version,
                     data_restored: restored,
