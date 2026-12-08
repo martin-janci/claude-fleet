@@ -316,6 +316,10 @@ pub fn spawn_reconcile_tick(
                 // account at its limit or under it again, written once per
                 // change. Reads rows only; cheap.
                 service::fleet_events::maybe_run(store);
+                // An open PR no live session shows any more is re-read now
+                // and then (review w06-17), or it would read "Open" for good.
+                // Detached, single-flight, every 10 minutes at most.
+                service::prs::maybe_refresh_orphans(store, ssh);
                 // Control's recommended option goes out once nobody answered
                 // for `control.auto_continue_minutes` (F17): here, not in a
                 // window, so it runs with none open and only once.

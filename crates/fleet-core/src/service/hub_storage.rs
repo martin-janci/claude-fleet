@@ -151,8 +151,15 @@ fn backup_dirs(data_dir: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// The newest `*.db` file's modification time across `dirs`.
-pub fn newest_backup(dirs: &[PathBuf]) -> Option<i64> {
+/// A backup stamped this far past `now` is a clock that was wrong when it
+/// was written, not a fresh copy (review w28-4).
+const BACKUP_FUTURE_SLACK_SECS: i64 = 3_600;
+
+/// The newest `*.db` file's modification time across `dirs`, files stamped
+/// more than [`BACKUP_FUTURE_SLACK_SECS`] after `now` left out: one such
+/// file kept the daily backup from ever being due and the stale warning
+/// silent.
+pub fn newest_backup(dirs: &[PathBuf], now: i64) -> Option<i64> {
     dirs.iter()
         .filter_map(|d| std::fs::read_dir(d).ok())
         .flatten()
@@ -161,6 +168,7 @@ pub fn newest_backup(dirs: &[PathBuf]) -> Option<i64> {
         .filter_map(|e| e.metadata().ok()?.modified().ok())
         .filter_map(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs() as i64)
+        .filter(|t| *t <= now + BACKUP_FUTURE_SLACK_SECS)
         .max()
 }
 
@@ -199,7 +207,10 @@ fn refresh_in_background(dir: &Path) {
     let spawned = std::thread::Builder::new()
         .name("hub-storage-reading".into())
         .spawn(move || {
-            let reading = (disk_space(&dir), newest_backup(&backup_dirs(&dir)));
+            let reading = (
+                disk_space(&dir),
+                newest_backup(&backup_dirs(&dir), crate::store::now_unix()),
+            );
             *READING.lock().unwrap_or_else(|p| p.into_inner()) =
                 Some((Instant::now(), crate::store::now_unix(), reading));
             READING_IN_FLIGHT.store(false, Ordering::Release);
@@ -253,7 +264,7 @@ pub fn disk_space(dir: &Path) -> Option<(u64, u64)> {
 /// older than [`BACKUP_EVERY_SECS`], then keep the newest [`KEEP_DAILY`]
 /// daily ones. `Ok(None)` when none was due.
 pub fn backup_if_due(data_dir: &Path, now: i64) -> Result<Option<BackupInfo>, String> {
-    if newest_backup(&backup_dirs(data_dir)).is_some_and(|t| now - t < BACKUP_EVERY_SECS) {
+    if newest_backup(&backup_dirs(data_dir), now).is_some_and(|t| now - t < BACKUP_EVERY_SECS) {
         return Ok(None);
     }
     let dir = data_dir.join("backups");
@@ -915,6 +926,30 @@ mod tests {
         ));
     }
 
+    /// Review w28-4: a backup stamped a month ahead (a wrong clock when it
+    /// was written) does not count as the newest.
+    #[test]
+    fn a_backup_from_the_future_is_not_the_newest() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = crate::store::now_unix();
+        let at = |name: &str, t: i64| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, b"x").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(t as u64))
+                .unwrap();
+        };
+        at("old.db", now - 86_400);
+        at("future.db", now + 30 * 86_400);
+        assert_eq!(
+            newest_backup(&[dir.path().to_path_buf()], now),
+            Some(now - 86_400)
+        );
+    }
+
     #[test]
     fn a_daily_backup_is_taken_once_a_day_and_pruned() {
         let dir = tempfile::tempdir().unwrap();
@@ -937,7 +972,7 @@ mod tests {
             "{name}"
         );
         assert!(backup_if_due(&data, now).unwrap().is_none(), "one a day");
-        assert!(newest_backup(&backup_dirs(&data)).is_some_and(|t| (now - t).abs() < 60));
+        assert!(newest_backup(&backup_dirs(&data), now).is_some_and(|t| (now - t).abs() < 60));
 
         let backups = data.join("backups");
         for stamp in ["20200101-000000", "20200102-000000", "20200103-000000"] {

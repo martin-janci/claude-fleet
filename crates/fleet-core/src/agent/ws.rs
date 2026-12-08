@@ -457,6 +457,14 @@ pub(crate) async fn handle_agent(
     // Every provisioned host holds a token for its hooks, SSH hosts
     // included; only an agent host's may become an agent.
     if !is_agent_host(&store, &alias) {
+        // Mid-install (review w25-1): `fleet-agent install` starts the
+        // agent before the hub flips the host to the agent transport, and a
+        // 403 naming "not an agent host" makes the agent back off for its
+        // longest step. A 503 keeps it on its short redial.
+        if install_running(&store, &alias) {
+            tracing::info!(host = %alias, "[agent] upgrade before its install finished; retry");
+            return (StatusCode::SERVICE_UNAVAILABLE, INSTALL_IN_PROGRESS).into_response();
+        }
         tracing::warn!(host = %alias, "[agent] refused an upgrade: not an agent host");
         return (StatusCode::FORBIDDEN, NOT_AN_AGENT_HOST).into_response();
     }
@@ -481,6 +489,20 @@ pub(crate) async fn handle_agent(
 }
 
 /// Is `alias` a host on the agent transport?
+/// The 503 body while the host's agent install runs: names no refusal the
+/// agent reads as permanent.
+const INSTALL_IN_PROGRESS: &str = "the agent install on this host is still running; retry";
+
+/// Whether the newest agent install job of `alias` is still running.
+fn install_running(store: &Mutex<Store>, alias: &str) -> bool {
+    store
+        .lock()
+        .ok()
+        .and_then(|s| s.agent_installs(Some(alias), 1).ok())
+        .and_then(|rows| rows.into_iter().next())
+        .is_some_and(|r| r.state == "running")
+}
+
 fn is_agent_host(store: &Mutex<Store>, alias: &str) -> bool {
     store
         .lock()
@@ -1895,6 +1917,22 @@ mod tests {
         assert_eq!(status, 403);
         assert_eq!(body, NOT_AN_AGENT_HOST);
         assert!(hub.registry.snapshot().is_empty());
+    }
+
+    /// Review w25-1: while the host's agent install runs, the agent it
+    /// started is told to retry soon (503), not that it is no agent host.
+    #[tokio::test]
+    async fn an_agent_dialing_mid_install_is_told_to_retry() {
+        let hub = hub().await;
+        hub.store
+            .lock()
+            .unwrap()
+            .insert_agent_install("mefistos", "0.6.5")
+            .unwrap();
+        let (status, body) = dial_refused(hub.addr, MEFISTOS_TOKEN).await;
+        assert_eq!(status, 503);
+        assert_eq!(body, INSTALL_IN_PROGRESS);
+        assert!(!body.contains("not an agent host"));
     }
 
     #[tokio::test]

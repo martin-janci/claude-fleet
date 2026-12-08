@@ -210,7 +210,7 @@ impl LocalSync {
                 let Ok(_slot) = me.slots.clone().acquire_owned().await else {
                     return;
                 };
-                me.pass_locked(row.id).await;
+                me.pass_caught(row.id).await;
                 drop(guard);
             });
         }
@@ -228,7 +228,7 @@ impl LocalSync {
     pub async fn sync_now(&self, id: i64) -> Result<LocalWorkspaceRow, IpcError> {
         let lock = self.pass_lock(id);
         let _guard = lock.lock().await;
-        self.pass_locked(id).await;
+        self.pass_caught(id).await;
         self.row(id)
     }
 
@@ -236,6 +236,36 @@ impl LocalSync {
         lock(&self.store)?
             .local_workspace(id)?
             .ok_or_else(|| IpcError::new(codes::E_NOTFOUND, format!("no local workspace {id}")))
+    }
+
+    /// [`Self::pass_locked`], with a panic caught (review w22-5): reported as
+    /// the loop's error, the link backed off and its row saying so, instead
+    /// of a pass that dies every 5 s while the loop reads "ok".
+    async fn pass_caught(&self, id: i64) {
+        if let Err(why) =
+            crate::service::loops::caught("the local sync pass", self.pass_locked(id)).await
+        {
+            tracing::error!(id, "{why}");
+            crate::service::loops::report(
+                "local_sync",
+                Err::<(), _>(why.clone()),
+                Some(PASS_INTERVAL),
+            );
+            self.due.insert(id, Instant::now() + OFFLINE_BACKOFF);
+            if let Ok(s) = lock(&self.store) {
+                if let Ok(Some(row)) = s.local_workspace(id) {
+                    let status = LocalWorkspaceStatus {
+                        state: "error",
+                        last_error: Some(why.as_str()),
+                        pending_local: row.pending_local,
+                        pending_remote: row.pending_remote,
+                        skipped: row.skipped,
+                        synced_at: None,
+                    };
+                    let _ = s.set_local_workspace_status(id, &status);
+                }
+            }
+        }
     }
 
     /// Run one pass and record how it ended. The caller holds the link's

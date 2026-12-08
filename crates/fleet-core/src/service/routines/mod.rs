@@ -252,7 +252,8 @@ pub struct RoutineInput {
     pub event_host: Option<String>,
     // The guards (G3.8): plain comments, not doc comments, so they stay
     // out of the served schema's budget; docs/control-api.md says them.
-    // The IANA zone the schedule runs in (else `utc_offset_min`).
+    // The IANA zone the schedule runs in (else `utc_offset_min`). Absent
+    // on a change keeps the routine's own; "" clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_zone: Option<String>,
     // Stop the turn and fail the run after this many seconds.
@@ -486,6 +487,22 @@ fn check(
     before: Option<&RoutineRow>,
 ) -> Result<(RoutineFields, Option<i64>), IpcError> {
     let invalid = |m: String| IpcError::new(codes::E_INVALID, m);
+    // A change that leaves the schedule's zone and offset out keeps them
+    // (review w30-2): a caller that did not know them (Control, a phone)
+    // moved a 09:00 Bratislava routine to 09:00 UTC. `time_zone: ""`
+    // still clears the zone.
+    let kept;
+    let input = match before {
+        Some(b) if input.time_zone.is_none() || input.utc_offset_min.is_none() => {
+            kept = RoutineInput {
+                time_zone: input.time_zone.clone().or_else(|| b.time_zone.clone()),
+                utc_offset_min: input.utc_offset_min.or(Some(b.utc_offset_min)),
+                ..input.clone()
+            };
+            &kept
+        }
+        _ => input,
+    };
     let name = input.name.trim();
     if name.is_empty() {
         return Err(invalid("a routine needs a name".into()));

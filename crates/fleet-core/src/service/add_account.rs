@@ -386,10 +386,8 @@ fn to_value<T: Serialize>(v: T) -> serde_json::Value {
     serde_json::to_value(v).unwrap_or(serde_json::Value::Null)
 }
 
-fn lock(store: &Mutex<Store>) -> Result<std::sync::MutexGuard<'_, Store>, IpcError> {
-    store
-        .lock()
-        .map_err(|_| IpcError::new(codes::E_LOCK, "store lock poisoned"))
+fn lock(store: &Mutex<Store>) -> Result<crate::ipc_error::LockGuard<'_, Store>, IpcError> {
+    crate::ipc_error::lock(store)
 }
 
 /// The actions `again` applies to: the login pane's.

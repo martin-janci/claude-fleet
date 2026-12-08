@@ -1124,9 +1124,7 @@ pub fn check_account_headroom(
     now: i64,
 ) -> Result<Headroom, IpcError> {
     let ((host, pause_at, accounts), forbidden, flagged) = {
-        let s = store
-            .lock()
-            .map_err(|_| IpcError::new(codes::E_INTERNAL, "store lock poisoned"))?;
+        let s = crate::ipc_error::lock(store)?;
         (
             host_and_line(&s, args)?,
             crate::service::project_accounts::forbidden_accounts_on(
@@ -1163,9 +1161,7 @@ pub fn served_check_account_headroom(
     store: &Mutex<Store>,
     now: i64,
 ) -> Result<Headroom, IpcError> {
-    let s = store
-        .lock()
-        .map_err(|_| IpcError::new(codes::E_INTERNAL, "store lock poisoned"))?;
+    let s = crate::ipc_error::lock(store)?;
     let (host, pause_at, _) = host_and_line(&s, args)?;
     let forbidden = crate::service::project_accounts::forbidden_accounts_on(
         &s,

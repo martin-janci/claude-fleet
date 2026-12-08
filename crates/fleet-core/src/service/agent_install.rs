@@ -261,10 +261,8 @@ fn line_value<'a>(out: &'a str, key: &str) -> Option<&'a str> {
         .map(str::trim)
 }
 
-fn lock(store: &Mutex<Store>) -> Result<std::sync::MutexGuard<'_, Store>, IpcError> {
-    store
-        .lock()
-        .map_err(|_| IpcError::new(codes::E_INTERNAL, "store lock poisoned"))
+fn lock(store: &Mutex<Store>) -> Result<crate::ipc_error::LockGuard<'_, Store>, IpcError> {
+    crate::ipc_error::lock(store)
 }
 
 /// What a started job needs, resolved before anything is written.

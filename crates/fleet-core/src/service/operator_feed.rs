@@ -912,7 +912,17 @@ pub async fn run_with(
         let mut events = s
             .operator_feed_events(cursor, Some(op.id), &KINDS, READ_LIMIT)
             .unwrap_or_default();
-        state.cursor = Some(events.last().map_or(cursor, |e| e.id));
+        // Caught up (fewer than a page): the cursor moves past every event
+        // already written, relevant or not, so the next pass does not
+        // rescan them (review w61-1, the feed's twin of r16's routine fix).
+        // The store is locked for the pass: nothing is written in between.
+        let caught_up = i64::try_from(events.len()).unwrap_or(i64::MAX) < READ_LIMIT;
+        let newest = if caught_up {
+            s.newest_session_event_id().unwrap_or(cursor)
+        } else {
+            cursor
+        };
+        state.cursor = Some(events.last().map_or(cursor, |e| e.id).max(newest));
         // F10: only the sessions Control still follows ([`told_of`]). Read
         // once per pass: the sweep's conditions reuse it, and with nothing
         // read and the sweep off nobody needs it.

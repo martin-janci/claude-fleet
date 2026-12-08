@@ -5590,3 +5590,33 @@ async fn a_failed_runs_idle_session_is_closed_after_a_day() {
         .tmux_name;
     assert_eq!(closed, vec![name], "the oldest goes; the three newest stay");
 }
+
+/// Review w30-2: a change that leaves out the zone and the offset keeps the
+/// routine's own; `time_zone: ""` clears the zone.
+#[test]
+fn a_change_without_the_zone_keeps_it() {
+    let f = fx();
+    let ana = person(&f.store, None, f.ana);
+    let r = new_routine(
+        &f,
+        RoutineInput {
+            time_zone: Some("Europe/Bratislava".into()),
+            utc_offset_min: Some(60),
+            ..input(&f)
+        },
+    );
+    let renamed = RoutineInput {
+        name: "Renamed".into(),
+        ..input(&f)
+    };
+    let saved = save(&f.store, &ana, Some(r.id), &renamed).unwrap();
+    assert_eq!(saved.time_zone.as_deref(), Some("Europe/Bratislava"));
+    assert_eq!(saved.utc_offset_min, 60);
+    let cleared = RoutineInput {
+        time_zone: Some(String::new()),
+        ..renamed
+    };
+    let saved = save(&f.store, &ana, Some(r.id), &cleared).unwrap();
+    assert_eq!(saved.time_zone, None);
+    assert_eq!(saved.utc_offset_min, 60);
+}
