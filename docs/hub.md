@@ -22,6 +22,11 @@ cp fleet-hub.env.example fleet-hub.env
 # own domain (both point DNS at this machine; Caddy gets a cert automatically)
 ```
 
+**Docker Compose 2.24 or newer.** The compose files (this one and
+`behind-proxy/`) use `env_file` entries with `required: false`, which older
+Compose rejects as a schema error for the whole file, so the hub would not
+start at all. `docker compose version` says which you have.
+
 **The image.** The compose file pins one release —
 `ghcr.io/martin-janci/fleet-hub:0.2.41`-shaped, not `:latest`. `docker compose
 pull` then fetches exactly that version, so the hub you are running is the one
@@ -583,6 +588,11 @@ fleet.example.com {
     }
 }
 ```
+
+Your proxy must also let `/mcp` request bodies of about 24 MiB through: a
+task attachment crosses as base64 in one call, and the hub reads up to
+~23.4 MiB there (nginx's default `client_max_body_size` is 1 MiB, so set
+`client_max_body_size 24m;` for `/mcp`).
 
 The bare site address lets your Caddy obtain the certificate and terminate
 TLS for the `https://` public URL; an `http://` prefix would switch that off
@@ -2122,7 +2132,7 @@ docker compose exec fleet-hub fleet-hub pair --name new-laptop
 If the master token itself is lost or was exposed, `fleet-hub token regenerate`
 mints a fresh one — the running daemon keeps accepting the old one until it is
 restarted, so restart the hub and reconfigure every MCP client afterwards.
-Pairing needs a running hub; `client revoke`, `client bind-person` and
+Pairing and `client revoke` need a running hub; `client bind-person` and
 `session claim` do not.
 
 So recovery needs shell on the hub's machine, as the user the daemon runs as —

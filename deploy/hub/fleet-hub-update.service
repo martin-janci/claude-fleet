@@ -19,6 +19,10 @@ Wants=network-online.target
 Type=oneshot
 EnvironmentFile=/etc/fleet-hub.env
 Environment=FLEET_HUB_DATA_DIR=/var/lib/fleet-hub
+# update_now's trigger goes first (w77-3): a pass that fails before taking it
+# would leave it, and fleet-hub-update.path would restart this unit until
+# systemd's start limit disables the path for good.
+ExecStartPre=-/bin/rm -f /var/lib/fleet-hub/update-now
 ExecStart=/usr/local/bin/fleet-hub update apply
 # A pass that installs waits for readiness and the soak; give it room.
 TimeoutStartSec=30min

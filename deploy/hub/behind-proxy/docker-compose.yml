@@ -68,6 +68,7 @@ services:
     restart: unless-stopped
     # An install in flight finishes (or rolls back) before the updater stops.
     stop_grace_period: 5m
+    # `required: false` needs Docker Compose 2.24 or newer (docs/hub.md).
     env_file:
       # FLEET_HUB_PUBLIC_URL: the updater sends its host as `Host:`, the one
       # name the hub's DNS-rebinding guard always accepts.

@@ -4,8 +4,10 @@
 #
 #   scripts/updater-e2e.sh            # or: scripts/ci-local.sh --updater-e2e
 #
-# It starts containers named updater-e2e-* and a registry on 127.0.0.1:5055,
-# and removes them when it ends.
+# It starts containers named updater-e2e-<pid>-* and a registry on a free
+# 127.0.0.1 port, and removes them when it ends. The names and ports are per
+# run: two runs on one Docker daemon (two CI jobs on one self-hosted box)
+# must not remove or collide with each other's containers.
 #
 # A local registry holds four images of a stand-in hub (a shell script that
 # answers `serve`, `healthcheck --ready --json` and `backup --json` the way
@@ -39,8 +41,10 @@ for c in docker minisign python3 cargo; do
 done
 docker info >/dev/null 2>&1 || { echo "updater-e2e: no Docker daemon" >&2; exit 1; }
 
-PORT="${UPDATER_E2E_REGISTRY_PORT:-5055}"
-HUB_PORT="${UPDATER_E2E_HUB_PORT:-5056}"
+free_port() { python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()'; }
+N="updater-e2e-$$"
+PORT="${UPDATER_E2E_REGISTRY_PORT:-$(free_port)}"
+HUB_PORT="${UPDATER_E2E_HUB_PORT:-$(free_port)}"
 REG="localhost:$PORT"
 REPO_IMG="$REG/fleet-hub-e2e"
 BASE="${UPDATER_E2E_BASE:-registry:2}"
@@ -48,7 +52,7 @@ T="$(mktemp -d "${TMPDIR:-/tmp}/updater-e2e.XXXXXX")"
 HUB_PID=""
 
 cleanup() {
-  docker rm -f updater-e2e-hub updater-e2e-registry >/dev/null 2>&1 || true
+  docker rm -f "$N-hub" "$N-registry" >/dev/null 2>&1 || true
   if [ -n "$HUB_PID" ]; then kill "$HUB_PID" 2>/dev/null || true; fi
   # Files the containers wrote are root's; let a container remove them.
   docker run --rm -v "$T:/t" --entrypoint /bin/sh "$BASE" -c 'rm -rf /t/*' >/dev/null 2>&1 || true
@@ -72,8 +76,8 @@ E2E_KEY="$(sed -n 2p "$T/e2e.pub")"
 
 # ── registry and images ──
 docker image inspect "$BASE" >/dev/null 2>&1 || docker pull -q "$BASE" >/dev/null
-docker rm -f updater-e2e-registry >/dev/null 2>&1 || true
-docker run -d --name updater-e2e-registry -p "127.0.0.1:$PORT:5000" "$BASE" >/dev/null
+docker rm -f "$N-registry" >/dev/null 2>&1 || true
+docker run -d --name "$N-registry" -p "127.0.0.1:$PORT:5000" "$BASE" >/dev/null
 for _ in $(seq 1 30); do
   python3 -c "import urllib.request; urllib.request.urlopen('http://$REG/v2/')" 2>/dev/null && break
   sleep 1
@@ -259,19 +263,19 @@ open(f"{T}/decision.json", "w").write(json.dumps(decision))
 PY
 }
 
-image_id() { docker inspect --format '{{.Image}}' updater-e2e-hub; }
-running() { [ "$(docker inspect --format '{{.State.Running}}' updater-e2e-hub)" = true ]; }
+image_id() { docker inspect --format '{{.Image}}' "$N-hub"; }
+running() { [ "$(docker inspect --format '{{.State.Running}}' "$N-hub")" = true ]; }
 db() { cat "$T/data/state.db"; }
 last_report() { tail -n1 "$T/reports.jsonl"; }
 
 scenario() { # variant schema_to expected-exit
   local v="$1" schema_to="$2" want_rc="$3"
   say "── scenario: $v"
-  docker rm -f updater-e2e-hub >/dev/null 2>&1 || true
+  docker rm -f "$N-hub" >/dev/null 2>&1 || true
   docker run --rm -v "$T:/t" --entrypoint /bin/sh "$BASE" -c 'rm -rf /t/data /t/state /t/reports.jsonl' >/dev/null
   mkdir -p "$T/data" "$T/state"
   echo 140 >"$T/data/state.db"
-  docker run -d --name updater-e2e-hub --restart unless-stopped \
+  docker run -d --name "$N-hub" --restart unless-stopped \
     -e FLEET_HUB_BIND=0.0.0.0 -v "$T/data:/var/lib/fleet-hub" "$REPO_IMG@${DIGEST[old]}" >/dev/null
   OLD_ID="$(image_id)"
   decide "$v" "$schema_to"
@@ -281,7 +285,7 @@ scenario() { # variant schema_to expected-exit
   FLEET_UPDATER_HUB_URL="http://127.0.0.1:$HUB_PORT" \
   FLEET_UPDATER_TOKEN_FILE="$T/paired-state/token" \
   FLEET_HUB_PUBLIC_URL=https://fleet.e2e.test \
-  FLEET_UPDATER_HUB_CONTAINER=updater-e2e-hub \
+  FLEET_UPDATER_HUB_CONTAINER="$N-hub" \
   FLEET_UPDATER_HUB_DATA="$T/data" \
   FLEET_UPDATER_STATE_DIR="$T/state" \
   FLEET_UPDATER_READY_TIMEOUT_SECS=20 \
@@ -298,9 +302,9 @@ scenario good 141 0
 [ "$(image_id)" != "$OLD_ID" ] || fail "good: still the old image"
 [ "$(db)" = 141 ] || fail "good: schema $(db), expected 141"
 last_report | grep -q '"phase":"success"' || fail "good: last report is not success: $(last_report)"
-docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' updater-e2e-hub | grep -qx 'FLEET_HUB_BIND=0.0.0.0' \
+docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$N-hub" | grep -qx 'FLEET_HUB_BIND=0.0.0.0' \
   || fail "good: the container lost its own environment"
-[ "$(docker inspect --format '{{.HostConfig.RestartPolicy.Name}}' updater-e2e-hub)" = unless-stopped ] \
+[ "$(docker inspect --format '{{.HostConfig.RestartPolicy.Name}}' "$N-hub")" = unless-stopped ] \
   || fail "good: the container lost its restart policy"
 ls "$T/data/backups"/pre-0.5.4-*.db >/dev/null || fail "good: no pre-update backup"
 say "good: ok"
