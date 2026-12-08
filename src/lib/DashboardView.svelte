@@ -86,7 +86,7 @@
 
   function clock(unix: number | null): string {
     if (unix == null) return '—';
-    return new Date(unix * 1000).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+    return new Date(unix * 1000).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
   }
 
   function day(unix: number): string {

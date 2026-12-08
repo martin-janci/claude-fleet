@@ -35,7 +35,7 @@ const ROWS: ReadonlyArray<{ id: GetStartedId; label: string; minutes: number }> 
   { id: 'host', label: 'Add a host', minutes: 2 },
   { id: 'account', label: 'Sign in a Claude account', minutes: 1 },
   { id: 'session', label: 'Start your first session', minutes: 1 },
-  { id: 'github', label: 'Connect GitHub for PRs', minutes: 2 },
+  { id: 'github', label: 'Connect GitHub issues', minutes: 2 },
   { id: 'phone', label: 'Pair your phone', minutes: 1 },
   { id: 'routine', label: 'Turn on a routine', minutes: 2 },
 ];

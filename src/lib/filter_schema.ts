@@ -43,7 +43,7 @@ export const SESSION_FILTER_SCHEMA: Record<SessionControlId, FilterControl> = {
   search: { label: 'Search', place: 'row', testid: 'sidebar-search' },
   'needs-you': { label: 'Needs you', place: 'Quick', testid: 'needs-you-filter' },
   scope: { label: 'Organisation', place: 'Scope', testid: 'filter-scope', when: 'two or more organisations' },
-  host: { label: 'Machine', place: 'Scope', testid: 'filter-host-all' },
+  host: { label: 'Host', place: 'Scope', testid: 'filter-host-all' },
   agent: { label: 'Agent', place: 'Scope', testid: 'filter-agent-any' },
   recency: { label: 'Last active', place: 'Time', testid: 'recency-all' },
   'wf-tracker': { label: 'Tracker', place: 'Work', testid: 'wf-tracker-all', when: 'two or more trackers' },

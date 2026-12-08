@@ -19,7 +19,8 @@
   const banner = $derived(bannerFor(u, $dismissedUpdate));
   const progress = $derived($updateProgress);
   const percent = $derived(
-    progress && progress.total ? Math.min(100, Math.round((progress.downloaded / progress.total) * 100)) : null,
+    // Floored: 100% only once it is all here (review w57-7).
+    progress && progress.total ? Math.min(100, Math.floor((progress.downloaded / progress.total) * 100)) : null,
   );
 
   async function act() {

@@ -301,7 +301,22 @@
   const AWAY_ONLY = 'Not available for another fleet’s session yet';
   /** What a reference in a sent message may name: only read in the chat
    *  look, and only when a host opens them. */
-  const refs = $derived(chatLook && onOpenRef ? refIndex($sessions, $hostRows.map((h) => h.alias)) : null);
+  // A row flush anywhere in the fleet hands `$sessions` a new array; only a
+  // change to what a reference reads (ids, names, host aliases) rebuilds the
+  // index, so every prompt bubble does not re-segment on each flush (w63-3).
+  const refSig = $derived(
+    chatLook && onOpenRef
+      ? $sessions.map((s) => `${s.id}\u0001${s.tmux_name}\u0001${s.friendly_name ?? ''}`).join('\u0002') +
+          '\u0003' +
+          $hostRows.map((h) => h.alias).join('\u0002')
+      : '',
+  );
+  const refs = $derived.by(() => {
+    if (!refSig) return null;
+    return untrack(() => refIndex($sessions, $hostRows.map((h) => h.alias)));
+  });
+  const liveIdSig = $derived(onOpenRef ? $sessions.map((s) => s.id).join(',') : '');
+  const liveIds = $derived(new Set(liveIdSig ? liveIdSig.split(',').map(Number) : []));
   const workedOn = (n: number) => `Worked on ${n} ${n === 1 ? 'thing' : 'things'}`;
 
   // Raw: replaced whole on each read and never mutated, so a deep proxy only
@@ -931,9 +946,22 @@
     });
   }
 
-  const thread = $derived(
-    conv ? buildThread(conv.turns, events, { blocked: viewing === null && indicator?.kind === 'blocked' }, conv.truncated) : [],
-  );
+  // Primitives, so a probe's new `indicator` object (a new spinner, every
+  // 2 s while a turn runs) does not rebuild the whole thread (w63-2).
+  const liveBlocked = $derived(viewing === null && indicator?.kind === 'blocked');
+  const indicatorKind = $derived(viewing === null ? (indicator?.kind ?? null) : null);
+  const thread = $derived(conv ? buildThread(conv.turns, events, { blocked: liveBlocked }, conv.truncated) : []);
+  /** `groupItems` per items array: a reused turn hands its rows the same
+   *  groups, so its ToolLines keep their `line` (w63-2). */
+  const groupsMemo = new WeakMap<object, ReturnType<typeof groupItems>>();
+  function groupsOf(items: Parameters<typeof groupItems>[0]): ReturnType<typeof groupItems> {
+    let g = groupsMemo.get(items);
+    if (!g) {
+      g = groupItems(items);
+      groupsMemo.set(items, g);
+    }
+    return g;
+  }
 
   // The `{#each}` key of each row: the turn itself, not its place (w10-6).
   const threadKeys = $derived(rowIdentities(thread));
@@ -1088,7 +1116,7 @@
       // `defaultPrevented`: Svelte delegates `onkeydown` to the document, so
       // this listener runs before the handler that would mark it handled.
       if (e.key === 'Escape') {
-        if (findOpen && !slashOpen && !turnsOpen) {
+        if (findOpen && !slashOpen && !turnsOpen && !backgroundOpen && !header?.switcherOpen()) {
           e.preventDefault();
           closeFind();
         }
@@ -2680,9 +2708,9 @@
             {@const turn = row.turn}
             {@const i = row.index}
             {@const isLast = i === conv.turns.length - 1}
-            {@const turnRunning = isLast && viewing === null && indicator?.kind === 'working'}
-            {@const turnLive = isLast && viewing === null && indicator !== null}
-            {@const groups = groupItems(turn.items)}
+            {@const turnRunning = isLast && indicatorKind === 'working'}
+            {@const turnLive = isLast && indicatorKind !== null}
+            {@const groups = groupsOf(turn.items)}
             {@const replyText = groups.flatMap((x) => (x.kind === 'text' ? [x.text] : [])).join('\n\n')}
             {@const duration = turnRunning ? null : turnDuration(turn.at, turn.ended_at)}
             {@const fleet = chatLook ? parseFleetPrompt(turn.prompt) : null}
@@ -2709,7 +2737,7 @@
                     {#each fleet.events as e, k (k)}
                       {@const sid = e.sessionId}
                       <li data-testid="conv-fleet-event">
-                        {#if sid != null && onOpenRef && $sessions.some((x) => x.id === sid)}
+                        {#if sid != null && onOpenRef && liveIds.has(sid)}
                           <button
                             type="button"
                             class="fe-open"

@@ -74,6 +74,8 @@ describe('orbitModel', () => {
     expect(orbitStageLabel({ ...m, hosts: m.hosts.map((h) => ({ ...h, needs: false, failed: false })) })).toBe(
       '0 running and 0 working across 2 hosts',
     );
+    // One host is one host (review w57-4).
+    expect(orbitStageLabel({ ...m, hosts: [{ ...m.hosts[0], needs: false, failed: false }] })).toBe('0 running and 0 working across 1 host');
   });
 
   it("ticks the next fires on the outer ring, and names a quiet host's next one", () => {

@@ -29,7 +29,7 @@
       {#if dryRun.length === 0}
         Nothing right now.
       {:else}
-        Auto-tidy would {settingBool($fleetSettings, SETTING_KEYS.workAutoTidy) ? '' : '(once turned on) '}safe-kill or archive:
+        Auto-tidy would {settingBool($fleetSettings, SETTING_KEYS.workAutoTidy) ? '' : '(once turned on) '}clean up or archive:
         <ul>
           {#each dryRun as c (c.session_id)}
             <li data-testid="work-auto-tidy-preview-row">

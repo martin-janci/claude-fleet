@@ -73,7 +73,7 @@ export function finishChecks(detail: MissionDetail): { passed: number; checks: F
 
 /** A person's or a run's mark on a check: "Martin · 14:20", "run · 14:02". */
 export function checkByLine(c: Pick<CondCheck, 'by' | 'at'>, names: (personId: number) => string | null = () => null): string {
-  const time = c.at != null ? new Date(c.at * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+  const time = c.at != null ? new Date(c.at * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }) : '';
   let who = '';
   const by = c.by ?? '';
   if (by.startsWith('person:')) who = names(Number(by.slice(7))) ?? 'a person';
@@ -221,7 +221,7 @@ export function prFactsLine(
     const at = new Date(pr.merged_at * 1000);
     merged =
       at.toDateString() === now.toDateString()
-        ? `merged ${at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+        ? `merged ${at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })}`
         : `merged ${at.toLocaleDateString([], { month: 'short', day: 'numeric' })}`;
   }
   return [prChecksLabel(pr), merged].filter(Boolean).join(' · ');

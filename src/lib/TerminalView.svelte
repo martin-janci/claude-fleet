@@ -81,7 +81,8 @@
     popout = undefined,
     session = undefined,
     autofocus = 0,
-  }: { shell?: number; popout?: string; session?: SessionRow; autofocus?: number } = $props();
+    visible = true,
+  }: { shell?: number; popout?: string; session?: SessionRow; autofocus?: number; visible?: boolean } = $props();
   const isRoot = $derived(shell === undefined && popout === undefined);
   /** The main window's own pane: the one the bar, the shortcuts and the
    *  microphone belong to. A pane mounted for a given `session` is not. */
@@ -254,8 +255,9 @@
   // ends), so the list is asked again while the strip shows terminals and
   // the window is on screen. Never while a new/close is out: its own reply
   // carries the list.
+  // Nor while a page or Settings covers the pane (`visible`, w63-1).
   $effect(() => {
-    if (!showStrip || shells.length === 0) return;
+    if (!showStrip || shells.length === 0 || !visible) return;
     const t = setInterval(() => {
       const id = stripFor;
       if (id == null || stripBusy || (typeof document !== 'undefined' && document.hidden)) return;
@@ -617,6 +619,11 @@
   let popoutFocused = false;
   /** When the current attach came up, or null while nothing is attached. */
   let attachedAt: number | null = null;
+  /** When the current attach first drew something while still alive, or
+   *  null until then. Health is counted from here, not from `attachedAt`:
+   *  ssh still connecting (several addresses, a slow DNS, a ProxyJump hop)
+   *  prints nothing for longer than HEALTHY_ATTACH_MS (review w03-2). */
+  let firstOutputAt: number | null = null;
   const MAX_AUTO_RECONNECT = 3;
   const AUTO_RECONNECT_BASE_MS = 600;
   /** How long an attach has to stay up before it counts as healthy and the
@@ -1127,6 +1134,7 @@
       ptyOpen = true;
       ptyGeneration = typeof opened === 'number' ? opened : null;
       attachedAt = Date.now();
+      firstOutputAt = null;
       if (shellN == null && !sess.fleet) {
         // The microphone claim follows the attached session (closeTerm runs
         // on every switch, so release lives on the deselect / destroy
@@ -1327,11 +1335,16 @@
     // and the pane said "reconnecting…" forever.
     // Nor on a dying attach's last words: ssh's own connect timeout prints
     // its error 10 s in, one drain before the EOF (review w28-2).
+    // Nor while ssh is still connecting and has drawn nothing: the clock
+    // starts at the first output of a live attach (review w03-2).
+    if (attachedAt !== null && firstOutputAt === null && result.bytes > 0 && !result.exited) {
+      firstOutputAt = Date.now();
+    }
     if (
       reconnectAttempts > 0 &&
       !result.exited &&
-      attachedAt !== null &&
-      Date.now() - attachedAt >= HEALTHY_ATTACH_MS
+      firstOutputAt !== null &&
+      Date.now() - firstOutputAt >= HEALTHY_ATTACH_MS
     ) {
       reconnectAttempts = 0;
     }
@@ -1399,6 +1412,18 @@
     const was = hostWasReachable;
     hostWasReachable = alias && h ? { alias, reachable: h.reachable } : null;
     if (h?.reachable && was && was.alias === alias && !was.reachable) untrack(rearmReconnect);
+  });
+  // A ghost row that comes back (auto-restore after a reboot, Restore on
+  // the phone) gets its one try too: nothing else fires then, and the open
+  // effect sees the pane as still attached (review w03-3).
+  let rowWas: { key: string; ghost: boolean } | null = null;
+  $effect(() => {
+    const sel = tsel;
+    const key = sel ? `${sel.host_alias}/${sel.tmux_name}` : null;
+    const ghost = sel?.status === 'ghost';
+    const was = rowWas;
+    rowWas = key ? { key, ghost } : null;
+    if (key && was && was.key === key && was.ghost && !ghost && sel?.status === 'running') untrack(rearmReconnect);
   });
   $effect(() => {
     if (typeof window === 'undefined') return;
@@ -1473,6 +1498,7 @@
     lastResizeAt = 0;
     screen = null;
     attachedAt = null;
+    firstOutputAt = null;
     lastCols = 0;
     lastRows = 0;
     totalBytes = 0;
@@ -1530,6 +1556,26 @@
       } else if (e.ctrlKey) {
         e.preventDefault();
       }
+      return;
+    }
+    // Off the Mac, plain Ctrl+C over a selection copies it, as Windows
+    // Terminal and VS Code do, rather than cancel Claude's turn; with no
+    // selection it is ^C as always (review w50-1).
+    if (
+      !isMac &&
+      e.ctrlKey &&
+      !e.shiftKey &&
+      !e.altKey &&
+      !e.metaKey &&
+      e.key.toLowerCase() === 'c' &&
+      selAnchor &&
+      selFocus &&
+      screen &&
+      screen.selectionText(selAnchor, selFocus) !== ''
+    ) {
+      e.preventDefault();
+      void copySelection();
+      clearSelection();
       return;
     }
     // Cmd+A (Ctrl+Shift+A elsewhere) → select the whole viewport.
@@ -1864,7 +1910,11 @@
           insertBlocked={helpInsertBlocked}
           testid="terminal-help-panel"
           oninsert={insertShellCommand}
-          onclose={() => (helpOpen = false)}
+          onclose={() => {
+            // Back to the grid, so the next key reaches the shell (review w41-5).
+            helpOpen = false;
+            void tick().then(focusInput);
+          }}
         />
       </div>
     {/if}
@@ -2202,10 +2252,11 @@
     top: 0.4rem;
     left: 50%;
     transform: translateX(-50%);
-    background: rgba(180, 100, 100, 0.18);
-    color: rgb(220, 130, 130);
+    /* Tokens, so it reads in the light themes too (w60-1). */
+    background: var(--failed-soft);
+    color: var(--status-failed);
     padding: 0.35rem 0.7rem;
-    border: 1px solid rgba(220, 130, 130, 0.3);
+    border: 1px solid var(--failed-line);
     border-radius: var(--radius-sm);
     font-size: var(--text-2xs);
     z-index: 5;

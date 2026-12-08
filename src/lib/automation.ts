@@ -12,6 +12,7 @@ import { fleetSettings, setFleetSetting, SETTING_KEYS, settingBool, type FleetSe
 import type { Result } from './result';
 import { agentState, type AgentsStatus } from './agents';
 import { goTo } from './destination';
+import { formatCostMicros } from './money';
 
 export type AutomationTab = 'routines' | 'rules' | 'runs' | 'agents';
 
@@ -45,9 +46,9 @@ export function startOfToday(nowMs: number = Date.now()): number {
   return Math.floor(d.getTime() / 1000);
 }
 
-/** "$4.10" from micro-USD. */
+/** "$4.10" from micro-USD, by the one money rule (w57-3). */
 export function money(micros: number): string {
-  return `$${(micros / 1_000_000).toFixed(2)}`;
+  return formatCostMicros(micros);
 }
 
 /** What the runs cost together; a task's spend is its session's, so absent. */

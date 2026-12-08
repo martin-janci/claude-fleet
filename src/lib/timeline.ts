@@ -123,7 +123,7 @@ export function shortDetail(detail: string | null, max = 120): string {
 /** Clock time for today, date + time otherwise. */
 export function eventTime(at: number, now: Date = new Date()): string {
   const d = new Date(at * 1000);
-  const hm = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  const hm = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
   if (d.toDateString() === now.toDateString()) return hm;
   return `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })} ${hm}`;
 }
@@ -253,7 +253,7 @@ export function lastWaitEnd(events: SessionEvent[]): string | null {
 }
 
 /** The kinds that close or reopen a turn's reading for J8. */
-const PANE_READ_KINDS = new Set(['pane_unreadable', 'turn_done', 'conversation_started']);
+export const PANE_READ_KINDS: ReadonlySet<string> = new Set(['pane_unreadable', 'turn_done', 'conversation_started']);
 
 /**
  * J8 (redesign step 5.11): the `pane_unreadable` entry the turn-outcome

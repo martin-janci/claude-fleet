@@ -1512,7 +1512,7 @@ export function switcherEntries(list: ConversationSummary[]): ConversationSummar
 
 function clock(unixSecs: number): string {
   const d = new Date(unixSecs * 1000);
-  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 }
 
 /** The switcher button's two parts: when (always shown) and how it started
@@ -1531,7 +1531,7 @@ export function switcherLabel(c: ConversationSummary, agent: SessionAgent = 'cla
 export function startedWhen(unixSecs: number, nowMs: number = Date.now(), locale?: string): string {
   const d = new Date(unixSecs * 1000);
   if (Number.isNaN(d.getTime())) return '—';
-  const time = d.toLocaleTimeString(locale ?? [], { hour: '2-digit', minute: '2-digit' });
+  const time = d.toLocaleTimeString(locale ?? [], { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
   const now = new Date(nowMs);
   if (d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()) return time;
   const far = Math.abs(nowMs - d.getTime()) >= 6 * 86_400_000;

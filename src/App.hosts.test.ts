@@ -7,7 +7,7 @@ import { describe, it, beforeAll, expect, beforeEach, afterEach, vi } from 'vite
 import { tick } from 'svelte';
 import { get } from 'svelte/store';
 import App from './App.svelte';
-import { onboardingDismissed, onboardingWelcomed } from './lib/onboarding';
+import { onboardingDismissed, onboardingWelcomed, prereqsFixture } from './lib/onboarding';
 import { clearToasts } from './lib/toasts';
 import { clearSelection, selectSession, selectedSession } from './lib/selection';
 import { hostFilter } from './lib/hosts';
@@ -84,7 +84,7 @@ beforeEach(async () => {
       case 'list_host_tokens':
         return [];
       case 'check_local_prereqs':
-        return { tmux: true, claude: true, git: true, ssh: true };
+        return prereqsFixture();
       case 'tunnel_status':
       case 'repo_changes':
         return [];

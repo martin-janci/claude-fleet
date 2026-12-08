@@ -95,4 +95,10 @@ describe('WizardDialog: form kit', () => {
     await fireEvent.click(screen.getByTestId('form-cancel'));
     expect(onclose).toHaveBeenCalledOnce();
   });
+
+  it('w59-4: a problem on a field no step holds shows in the banner', async () => {
+    render(WizardDialog, { wizard, problems: [{ field: 'host', problem: 'Pick a host.' }], run: () => {}, onclose: () => {} });
+    await Promise.resolve();
+    expect(screen.getByTestId('wizard-error').textContent).toContain('Pick a host.');
+  });
 });

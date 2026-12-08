@@ -76,7 +76,7 @@
   <div class="bar">
     {#if explain}
       <span class="meta" data-testid="agents-debug-settings">
-        {explain.automation_paused ? 'Pause all is on · ' : ''}polls every {explain.poll_interval_secs || '—'} s · {explain.max_concurrent} at once · {explain.max_retries} retries
+        {explain.automation_paused ? 'Pause all is on · ' : ''}polls every {explain.poll_interval_secs || '—'} s · {explain.max_concurrent} at once · {explain.max_retries} {explain.max_retries === 1 ? 'retry' : 'retries'}
       </span>
     {/if}
     <span class="grow"></span>
