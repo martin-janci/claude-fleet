@@ -115,6 +115,13 @@ function connectionLost(e: Pick<IpcError, 'details'>): boolean {
   return (e.details as { connection_lost?: unknown } | null | undefined)?.connection_lost === true;
 }
 
+/** Whether a failed write may have taken effect all the same: its answer
+ *  never came (a timeout, a dropped connection). A batch must not offer
+ *  such a row in a blanket Retry, which could send it twice (review w35-3). */
+export function mayHaveGoneThrough(e: Pick<IpcError, 'code' | 'details'>): boolean {
+  return connectionLost(e) || mayHaveRun(e);
+}
+
 /** Review w15-4: the same codes from the hub (`details.origin`, set by the
  *  desktop's remote backend): the hub restarts itself only for its store
  *  lock, and restarting this app does nothing for the hub's. */
@@ -206,11 +213,19 @@ function gitRefusalText(msg: string): string | undefined {
   return undefined;
 }
 
+/** Review w49-3: the forbidden-account refusal ends in an MCP argument hint
+ *  (`(profile "home")`, `(profile unset)`) the desktop has no field for. */
+function accountForbiddenText(msg: string): string | undefined {
+  const out = msg.replace(/ \(profile (?:"[^"]*"|unset)\)/, '');
+  return out === msg ? undefined : out;
+}
+
 /** A code whose backend message is replaced by a sentence built from it or
  *  its details; `undefined` keeps the message. */
 function rewordedFor(e: Pick<IpcError, 'code' | 'details'>, msg: string): string | undefined {
   if (e.code === 'E_LOCAL_ONLY') return localOnlyText(msg);
   if (e.code === 'E_ACCOUNT_LIMIT') return accountLimitText(e.details);
+  if (e.code === 'E_ACCOUNT_FORBIDDEN') return accountForbiddenText(msg);
   if (e.code === 'E_SECRET_MISSING') return secretMissingText(msg);
   if (e.code === 'E_REPO') return gitRefusalText(msg);
   if (e.code === 'E_HUB_UNAVAILABLE') return hubUnavailableText(msg);

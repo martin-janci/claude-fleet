@@ -34,7 +34,7 @@
   import AgentActions from './automation/AgentActions.svelte';
   import AgentsDebug from './automation/AgentsDebug.svelte';
   import FleetAgents from './automation/FleetAgents.svelte';
-  import { agents as agentsStatus, jobLine, loadAgents, ruleAgentName, ruleLine } from './agents';
+  import { agents as agentsStatus, agentsError, jobLine, loadAgents, ruleAgentName, ruleLine } from './agents';
   import { fleetSettings, loadFleetSettings } from './fleet_settings';
   import { listRuns, outcomeLabel, runMark, type RunOutcome, type RunRow } from './runs';
   import { goTo } from './destination';
@@ -368,6 +368,11 @@
         {@render sideFoot()}
       </aside>
       <div class="pane">
+        {#if error && !auto}
+          <!-- Review w44-3: a failed first read shows on every tab, above
+               what the tab can still draw, not only on Routines. -->
+          <LoadError title="Couldn't load automation" {error} onretry={() => retry(load)} {retrying} testid="automation-load-error" />
+        {/if}
         {#if !auto && !error}
           <div class="loading"><Loader name="orbit" size={32} label="Loading automation" /></div>
         {:else if $automationTab === 'rules'}
@@ -447,6 +452,12 @@
         {:else if $automationTab === 'agents'}
     <div class="body" role="tabpanel" aria-label="Agents" data-testid="automation-agents">
           <p class="hint">The agents fleet runs itself. Background agents live here only.</p>
+          {#if $agentsError}
+            <p class="err" role="alert" data-testid="agents-error">
+              Couldn't read the agents: {$agentsError}.{#if $agentsStatus} Showing what was read before.{/if}
+              <Button variant="quiet" size="sm" testid="agents-retry" onclick={() => void loadAgents()}>Retry</Button>
+            </p>
+          {/if}
           <ul class="table agents">
             {#each agents as a (a.id)}
               <li data-testid="automation-agent-{a.id}">
@@ -496,8 +507,6 @@
             <AgentsDebug clock={debugClock} />
           {/if}
         </div>
-        {:else if error}
-          <LoadError title="Couldn't load automation" {error} onretry={() => retry(load)} {retrying} testid="automation-load-error" />
         {/if}
       </div>
     </div>
@@ -550,7 +559,7 @@
   .seg.small { flex: none; }
   .seg.small button { flex: none; padding: 0 10px; }
   .chip { height: 22px; padding: 0 8px; border: 1px solid var(--border); border-radius: var(--radius-xs); background: transparent; color: var(--fg-2); font: inherit; font-size: var(--text-xs); cursor: pointer; }
-  .chip[aria-pressed='true'] { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+  .chip[aria-pressed='true'] { background: var(--accent-soft); color: var(--fg); border-color: transparent; } /* review w42-1 */
   .stats { display: flex; flex-wrap: wrap; gap: 10px; }
   .stat { display: flex; flex-direction: column; gap: 2px; min-width: 110px; padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--bg-pane); }
   .sv { display: inline-flex; align-items: center; gap: 8px; font-size: var(--text-lg); font-weight: 600; font-variant-numeric: tabular-nums; }

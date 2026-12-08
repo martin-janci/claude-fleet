@@ -9,7 +9,9 @@ import {
   actionOutcome,
   actionTitle,
   agents,
+  agentsError,
   agentState,
+  loadAgents,
   groupActions,
   answerAgentAction,
   jobLine,
@@ -291,5 +293,27 @@ describe('groupActions', () => {
     const x = a(1, 'mcp_call', { binding: 'jira', tool: 'jira_update_issue' });
     expect(actionTitle(x)).toBe('Call jira.jira_update_issue');
     expect(actionTitle(x, { title: 'Jira: update issue PD-1 (status)' })).toBe('Jira: update issue PD-1 (status)');
+  });
+});
+
+describe('loadAgents keeps what it knew on a failed read (review w44-4)', () => {
+  it('a link blip keeps the pending approvals and says the read failed', async () => {
+    const known = { rules: [], pending: [], pending_total: 2, jobs: [], recent: [] } as unknown as AgentsStatus;
+    agents.set(known);
+    invoke.mockReset();
+    invoke.mockRejectedValueOnce({ code: 'E_HUB_UNREACHABLE', message: 'link dropped' });
+    await loadAgents();
+    expect(get(agents)).toBe(known);
+    expect(get(pendingAgentCount)).toBe(2);
+    expect(get(agentsError)).not.toBeNull();
+  });
+
+  it('a hub without agents clears them', async () => {
+    agents.set({ rules: [], pending: [], pending_total: 2, jobs: [], recent: [] } as unknown as AgentsStatus);
+    invoke.mockReset();
+    invoke.mockRejectedValueOnce({ code: 'E_INVALID', message: 'unknown tool' });
+    await loadAgents();
+    expect(get(agents)).toBeNull();
+    expect(get(agentsError)).toBeNull();
   });
 });

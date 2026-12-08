@@ -18,7 +18,7 @@
     selectedTaskId,
     workTree,
     workViewFilters,
-    activeWorkViewId,
+    clearWorkFilters,
     personArchived,
     withoutPersonArchived,
     type WorkTask,
@@ -237,6 +237,13 @@
   </div>
   {#if actionError}<p class="err" role="alert" data-testid="task-list-action-error">{actionError}</p>{/if}
 
+  <!-- Review w44-9: above every branch, so an empty list says it is stale too. -->
+  {#if refreshError && !error}
+    <p class="refresh-error" role="status" data-testid="task-list-refresh-error">
+      Couldn't refresh ({readErrorText(refreshError)}) — showing what was loaded.
+      <button class="btn btn--quiet" type="button" data-testid="task-list-refresh-retry" onclick={() => void load()}>Retry</button>
+    </p>
+  {/if}
   {#if error}
     <p class="err" role="alert" data-testid="task-list-error">
       {readErrorText(error)}
@@ -255,22 +262,13 @@
           class="btn btn--quiet"
           type="button"
           data-testid="task-list-clear"
-          onclick={() => {
-            activeWorkViewId.set(null);
-            workViewFilters.set({});
-          }}>Clear filters</button
+          onclick={clearWorkFilters}>Clear filters</button
         >
       </p>
     {:else}
       <p class="muted" data-testid="task-list-empty">No tasks yet. Type one above and press Enter.</p>
     {/if}
   {:else}
-    {#if refreshError}
-      <p class="refresh-error" role="status" data-testid="task-list-refresh-error">
-        Couldn't refresh ({readErrorText(refreshError)}) — showing what was loaded.
-        <button class="btn btn--quiet" type="button" data-testid="task-list-refresh-retry" onclick={() => void load()}>Retry</button>
-      </p>
-    {/if}
     <!-- An empty section is a word in one line, not a heading with nothing
          under it (redesign 1.4). -->
     {#if sections.todo.length > 0}{@render section('todo', 'To do', sections.todo, true)}{/if}
@@ -497,8 +495,8 @@
     border: 1.5px solid var(--fg-muted);
   }
   .dot--in_progress {
-    background: var(--accent);
-    border-color: var(--accent);
+    background: var(--status-working);
+    border-color: var(--status-working);
   }
   .dot--done {
     background: var(--usage-ok);

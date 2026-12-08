@@ -309,6 +309,8 @@ async function openAgentOnce(): Promise<void> {
   const r = await invokeCmd<SessionRow>('ensure_operator');
   if (!r.ok) {
     operatorState.set(before);
+    // Say why under the button, as Restart and Replace do (review w44-1).
+    operatorError.set(`Couldn't start the agent: ${errorText(r.error)}`);
     return;
   }
   operatorFallback.set(null);

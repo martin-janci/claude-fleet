@@ -18,6 +18,8 @@
     escalations,
     forgetRecoveredHosts,
     laterEscalations,
+    laterCarries,
+    carryLater,
     putOff,
   } from './control_escalations';
   import { visibleFleet, selectView } from './control_views';
@@ -65,6 +67,11 @@
     ...escalations($visibleFleet.rows, $visibleFleet.opts, opId, $laterEscalations, $hosts, mine),
   ]);
   const all = $derived($escalationScope === 'fleet' ? fleetAll : ours);
+  // A Later pressed before the card knew what it asks follows it to its
+  // full key (review w04-3). Outside the derive: it writes the store.
+  $effect(() => {
+    for (const [base, key] of laterCarries($visibleFleet.rows, $laterEscalations)) carryLater(base, key);
+  });
   // Control's activity row (ControlActivity) shows this as its Needs you count.
   let { count = $bindable(0) }: { count?: number } = $props();
   $effect(() => {
@@ -116,7 +123,7 @@
 {/if}
 
 {#if shown.length > 0 || others > 0}
-  <ul class="escalations" data-testid="control-escalations" aria-label="Needs you" aria-live="polite" bind:this={list}>
+  <ul class="escalations" data-testid="control-escalations" aria-label="Needs you" bind:this={list}>
     {#each shown as e, i (e.key)}
       <li class="card" data-testid="control-escalation" data-bucket={e.bucket}>
         <span class="mark" aria-hidden="true">!</span>

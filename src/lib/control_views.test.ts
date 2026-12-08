@@ -163,6 +163,8 @@ describe('Tasks view sections (G3.10)', () => {
     expect(by.up_next.map((x) => x.task_id)).toEqual(['item:3']);
     expect(by.done_week.map((x) => x.task_id)).toEqual(['item:4']);
     expect(taskSection(tasks[4], now)).toBeNull();
+    // A task with no session, marked Done now, counts by its own change (w47-1).
+    expect(taskSection(t('item:7', { stage: 'done', last_activity_at: null, updated_at: now - 60 }), now)).toBe('done_week');
     // Claude: only tasks an agent session is on now.
     const claude = tasksBySection(tasks, { mine: false, claude: true }, now);
     expect(Object.values(claude).flat().map((x) => x.task_id)).toEqual(['item:2']);

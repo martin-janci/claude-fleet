@@ -204,3 +204,15 @@ describe('error copy', () => {
     );
   });
 });
+
+describe('E_ACCOUNT_FORBIDDEN (w49-3)', () => {
+  it('drops the MCP profile hint and keeps the rest', () => {
+    const e = {
+      code: 'E_ACCOUNT_FORBIDDEN',
+      message: 'profile work on mac is on alice@x, which is forbidden for acme/api; start under mac\'s own login instead (profile unset)',
+    };
+    expect(errorText(e)).toBe("profile work on mac is on alice@x, which is forbidden for acme/api; start under mac's own login instead");
+    const named = { ...e, message: 'mac\'s own login is on bob@x, which is forbidden for acme/api; start under profile home on mac instead (profile "home")' };
+    expect(errorText(named)).not.toContain('(profile');
+  });
+});

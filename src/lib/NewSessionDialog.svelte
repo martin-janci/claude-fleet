@@ -12,7 +12,7 @@
   import { defaultHost, hosts, isPickableHost } from './hosts';
   import { readPref, writePref } from './prefs';
   import { MODEL_OPTIONS, LAUNCH_EFFORT_OPTIONS, CODEX_MODEL_OPTIONS, CODEX_EFFORT_OPTIONS } from './conversation';
-  import { slugifyBranch, finalizeBranchSlug } from './branch-slug';
+  import { slugifyBranch, finalizeBranchSlug, validateBranchName } from './branch-slug';
   import { generateName, nameWords, tmuxNameSuffix, TMUX_NAME_MAX, tmuxNameTooLong, tmuxNameTooLongText } from './names';
   import Modal from './Modal.svelte';
   import PickerList from './PickerList.svelte';
@@ -78,7 +78,7 @@
   import { detectMac } from './terminal_keys';
   import { openNewSessionPicker } from './switcher_request';
   import { radiogroupKeys } from './radiogroup_keys';
-  import { agentChoices, keepAgent, type PickerAgent } from './agent_picker';
+  import { agentChoices, keepAgent, STARTABLE_AGENTS, type PickerAgent } from './agent_picker';
   import {
     PRIMARY,
     fleets,
@@ -164,6 +164,8 @@
     /** Per host: worktree row id or 'new'. */
     worktrees?: Record<string, number | 'new'>;
     kind: 'work' | 'shell';
+    /** The agent a work session ran last (review w45-7). */
+    agent?: PickerAgent;
   }
   const isChoice = (v: unknown): v is number | 'new' => v === 'new' || typeof v === 'number';
   const isMemory = (v: unknown): v is ProjectMemory =>
@@ -174,7 +176,8 @@
     ((v as ProjectMemory).worktrees == null ||
       (typeof (v as ProjectMemory).worktrees === 'object' &&
         Object.values((v as ProjectMemory).worktrees!).every(isChoice))) &&
-    ((v as ProjectMemory).kind === 'work' || (v as ProjectMemory).kind === 'shell');
+    ((v as ProjectMemory).kind === 'work' || (v as ProjectMemory).kind === 'shell') &&
+    ((v as ProjectMemory).agent === undefined || STARTABLE_AGENTS.includes((v as ProjectMemory).agent!));
   const memoryKey = `newsession.project.${projectId}`;
   const memory = readPref<ProjectMemory | null>(memoryKey, null, (v): v is ProjectMemory | null => v === null || isMemory(v));
   /** The remembered choice for `host` (legacy flat value counts for local). */
@@ -257,15 +260,22 @@
   }
 
   // "work" runs Claude Code in the pane; "shell" runs a plain login shell.
-  let chosenKind = $state<'work' | 'shell'>(untrack(() => initialKind ?? memory?.kind ?? 'work'));
+  // A ticket's start is Claude Code's, whatever the project's last pick was
+  // (review w45-1): a shell there would not be linked to the ticket.
+  let chosenKind = $state<'work' | 'shell'>(untrack(() => initialKind ?? (ticket ? 'work' : memory?.kind) ?? 'work'));
   // Whether the person picked the kind here. A kind the opener preset
   // (`initialKind`, the Hosts view's "Open a shell") is for this open only and
   // is not remembered as the project's (review w12-12).
   let kindPicked = false;
+  /** A ticket's start (`start_work`): it sends neither a base branch nor a
+   *  tmux name, so the dialog does not ask for them (review w45-2). */
+  const ticketStart = $derived(ticket != null && chosenKind === 'work');
   // Which agent a "work" session runs (redesign 12.4): Claude Code, or an
   // agent the chosen host has on its PATH. A ticket's start and a
   // background run are Claude Code's own paths, so they keep it.
-  let chosenAgent = $state<PickerAgent>('claude');
+  // The project's last agent, unless a ticket starts it (Claude Code's
+  // path); `keepAgent` below falls back when this host lacks it (w45-7).
+  let chosenAgent = $state<PickerAgent>(untrack(() => (ticket ? 'claude' : (memory?.agent ?? 'claude'))));
   const agentOptions = $derived(
     hostAgentChoices().map((c) =>
       c.agent !== 'claude' && c.enabled && ticket
@@ -814,7 +824,9 @@
   const derivedName = $derived.by(() => {
     if (inNewMode) {
       const slug = finalizeBranchSlug(newWorktreeName);
-      return tmuxSafe(slug ? `${base}--${slug}` : base) + termSuffix;
+      // Checked against the host's live sessions too, or a typed name that
+      // is taken fails only after Create (review w45-4).
+      return freeName(tmuxSafe(slug ? `${base}--${slug}` : base));
     }
     const wt = chosenWorktree;
     const isMain = !wt || wt.name === 'main';
@@ -1199,13 +1211,19 @@
    *  the new shape instead of evaporating. */
   function remember(host: string, worktreeId: number | null) {
     const prev = readPref<ProjectMemory | null>(memoryKey, null, (v): v is ProjectMemory | null => v === null || isMemory(v));
+    // A ticket start always runs in a new worktree and as Claude Code, which
+    // the person did not pick: it keeps the host only, so the next plain New
+    // session still opens on what they chose before (review w45-3).
+    const keep = ticket != null;
+    const was = prev?.worktrees?.[host] ?? (host === 'local' ? prev?.worktree : undefined);
     writePref<ProjectMemory>(memoryKey, {
       host,
-      kind: kindPicked || !initialKind ? chosenKind : (prev?.kind ?? 'work'),
+      kind: keep ? (prev?.kind ?? 'work') : kindPicked || !initialKind ? chosenKind : (prev?.kind ?? 'work'),
+      ...(!keep && chosenKind === 'work' ? { agent: chosenAgent } : prev?.agent ? { agent: prev.agent } : {}),
       worktrees: {
         ...(prev?.worktree !== undefined ? { local: prev.worktree } : {}),
         ...(prev?.worktrees ?? {}),
-        [host]: worktreeId === null ? 'new' : worktreeId,
+        ...(keep ? (was !== undefined ? { [host]: was } : {}) : { [host]: worktreeId === null ? 'new' : worktreeId }),
       },
     });
   }
@@ -1397,8 +1415,13 @@
     };
     const note = multiStartNote(r.value, labelOf);
     const toast = multiStartToast(args, r.value, labelOf);
-    const first = r.value.started[0];
-    if (!first) {
+    // Open this dialog's own repository (review w45-6): its new session,
+    // else the one it already ran in, else whatever started first.
+    const own = r.value.started.find((x) => x.project_id === projectId);
+    const ownSkip = (r.value.skipped ?? []).find((x) => x.project_id === projectId && x.session_id != null);
+    const liveOwn = !own && ownSkip ? $sessions.find((x) => x.id === ownSkip.session_id) : undefined;
+    const first = own ?? (liveOwn ? undefined : r.value.started[0]);
+    if (!first && !liveOwn) {
       error = note ?? 'Nothing was started';
       // "Start anyway" still reaches the repositories only the cross-org
       // rule refused.
@@ -1408,7 +1431,11 @@
     if (toast) push(toast);
     // Every session it started is told, not only the one that opens.
     for (const row of r.value.started) planStarted(row, briefOn);
-    finished(first, host);
+    if (first) finished(first, host);
+    else if (liveOwn) {
+      selectSessionExplicitly(liveOwn);
+      onCancel();
+    }
   }
 
   async function submitTicket(t: TicketRow, parallel = false) {
@@ -1501,12 +1528,24 @@
    *  and title, and the keyboard's guard (review w12-2). */
   /** The typed tmux name is over the hub's 240 bytes: its sentence. */
   const nameTooLong = $derived(tmuxNameTooLong(name.trim()) ? tmuxNameTooLongText(name.trim()) : null);
+  /** A new worktree's name, or its base, git or the hub would refuse. */
+  const newWorktreeProblem = $derived.by((): string | null => {
+    const n = newWorktreeName.trim();
+    if (!n) return null;
+    if (/^(main|master)$/i.test(n)) return "A new worktree can't be called main or master";
+    const bad = validateBranchName(n);
+    if (bad) return bad;
+    const base = ticketStart ? '' : baseBranch.trim();
+    return base ? validateBranchName(base) : null;
+  });
   const cannotSubmit = $derived.by((): string | null => {
     if (fleetChoice) return fleetHost ? null : `Pick a host on ${fleetChoice.fleet.label}`;
     if (asBackground) {
       return bgSessionBlocked ?? (bgPrompt.trim() ? null : 'A background session needs its first prompt');
     }
     if (inNewMode && !newWorktreeName.trim()) return 'Worktree name required';
+    // What the hub would refuse after Create, said before it (review w45-5).
+    if (inNewMode && newWorktreeProblem) return newWorktreeProblem;
     if (chosenKind === 'work' && profileInvalid) {
       return 'A login profile is a name of letters, digits, - and _ (up to 32), such as work';
     }
@@ -2199,7 +2238,12 @@
         oninput={(e) => onNewWorktreeNameInput((e.target as HTMLInputElement).value)}
         onblur={onNewWorktreeNameBlur}
         placeholder="fix login bug → fix-login-bug"
+        aria-invalid={newWorktreeProblem !== null}
       />
+      {#if ticketStart}
+        <!-- A ticket's start takes no base: it is not sent (review w45-2). -->
+        <p class="preview" data-testid="new-worktree-base-ticket">A ticket starts from its own branch, else the default branch.</p>
+      {:else}
       <label for="new-wt-base">base branch</label>
       <input
         id="new-wt-base"
@@ -2207,11 +2251,14 @@
         bind:value={baseBranch}
         placeholder="default branch"
       />
+      {/if}
     {/if}
     {/if}
     {/if}
 
     {#if !asBackground}
+    {#if !ticketStart}
+    <!-- A ticket's start names its own session: a typed name is not sent (review w45-2). -->
     <label for="session-name">tmux name</label>
     <input
       id="session-name"
@@ -2223,6 +2270,7 @@
       aria-invalid={nameTooLong !== null}
     />
     {#if nameTooLong}<p class="err" role="alert" data-testid="new-session-name-error">{nameTooLong}</p>{/if}
+    {/if}
     {#if !fleetChoice}
     <p class="preview" data-testid="path-preview" title={pathPreview}>
       <span class="k">cwd</span> <code>{pathPreview}</code>

@@ -14,7 +14,8 @@
   // Remove are reachable only by Tab or pointer.
   import { isEditable } from './terminal_keys';
   import { onMount, tick, untrack } from 'svelte';
-  import { hosts, hostsLoad } from './hosts';
+  import { hosts, hostsLoad, loadHosts } from './hosts';
+  import ListGate from './states/ListGate.svelte';
   import { accounts, accountByUuid } from './accounts';
   import { sessions } from './sessions';
   import {
@@ -513,6 +514,17 @@
   {/if}
 
   {#snippet ownTable()}
+    {#if $hosts.length === 0 && !hubSkewEmptyMessage}
+      <!-- Review w44-5: an empty table is "no hosts yet" only once the read
+           worked; while it loads, failed or the hub is out, the gate says so. -->
+      <ListGate load={$hostsLoad} what="hosts" onretry={() => void loadHosts()} testid="hosts-table">
+        {@render hostsTable()}
+      </ListGate>
+    {:else}
+      {@render hostsTable()}
+    {/if}
+  {/snippet}
+  {#snippet hostsTable()}
     <HostsTable
       hosts={tableHosts}
       {rowInfo}

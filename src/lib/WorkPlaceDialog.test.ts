@@ -280,4 +280,18 @@ describe('WorkPlaceDialog', () => {
     expect(ondone).toHaveBeenCalledTimes(2);
     expect(ondone.mock.calls[1][1]).toBe('why');
   });
+
+  it('Undo of a manual placement in a derived group sends its id (review w04-2)', async () => {
+    clearToasts();
+    render(WorkPlaceDialog, {
+      task: task({ placement_version: 2, group: { id: 'repo:o/r', label: 'o/r', source: 'manual' } }),
+      currentNote: '',
+      onclose,
+      ondone,
+    });
+    await placeIn('Payments');
+    get(toasts).at(-1)!.action!.run();
+    await flush();
+    expect(calls('place_work')[1]).toMatchObject({ task_id: 'item:12', group: 'repo:o/r' });
+  });
 });

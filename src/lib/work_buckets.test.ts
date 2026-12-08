@@ -133,6 +133,11 @@ describe('helpers', () => {
     expect(boardFilters(view, 4)).toEqual({ tracker: 1, archived: true, group_by: 'sprint', group: 'sprint:4' });
     expect(boardFilters(view, 'none')).toEqual({ tracker: 1, archived: true, group_by: 'sprint', group: 'none' });
   });
+  it('drops the Status chips and the tracker column too: the columns are the status (review w47-2)', () => {
+    const f = boardFilters({ stages: ['in_progress'], status_name: 'QA' }, 'all');
+    expect(f).not.toHaveProperty('stages');
+    expect(f).not.toHaveProperty('status_name');
+  });
 
   it('keeps a sprint scope only while the sprint is open', () => {
     const all = [bucket({ id: 4 }), bucket({ id: 3, state: 'closed' })];

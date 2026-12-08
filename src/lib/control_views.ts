@@ -26,6 +26,7 @@ import type { WorkTask } from './work_view';
 import { readPref, writePref } from './prefs';
 import { goTo } from './destination';
 import { showWorkView } from './work_view';
+import { lastTouchedAt } from './task_list';
 import { openMissionsTab } from './missions';
 import { sessionMatchesSearch } from './search';
 
@@ -267,7 +268,7 @@ const WEEK_SECS = 7 * 86_400;
  *  `null` drops it (done longer ago than a week). */
 export function taskSection(t: WorkTask, nowSec: number): TaskSection | null {
   const done = t.stage === 'done' || t.status_category === 'done';
-  if (done) return (t.last_activity_at ?? 0) >= nowSec - WEEK_SECS ? 'done_week' : null;
+  if (done) return lastTouchedAt(t) >= nowSec - WEEK_SECS ? 'done_week' : null;
   if (t.needs_you) return 'needs_you';
   if (t.stage === 'in_progress' || t.stage === 'in_review' || t.stage === 'blocked' || t.status_category === 'in_progress' || (t.counts?.active ?? 0) > 0)
     return 'in_progress';

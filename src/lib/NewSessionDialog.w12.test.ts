@@ -316,3 +316,49 @@ describe('w12-12: a preset kind is for this open only', () => {
     vi.restoreAllMocks();
   });
 });
+
+describe('w45: a ticket start and the project memory', () => {
+  it('a ticket opens on Claude Code even when the project last ran a shell (w45-1)', async () => {
+    localStorage.setItem('cf:pref:newsession.project.1', JSON.stringify({ host: 'local', worktrees: { local: 11 }, kind: 'shell' }));
+    answer({});
+    render(NewSessionDialog, { props: { project, ticket, initialName: 'ABC-7 Fix login', onCreate: () => {}, onCancel: () => {} } });
+    await tick();
+    expect(screen.getByTestId('kind-work').getAttribute('aria-pressed')).toBe('true');
+    // Neither a base branch nor a tmux name is asked: a ticket start sends neither (w45-2).
+    expect(screen.queryByTestId('new-session-name')).toBeNull();
+    expect(screen.queryByTestId('new-worktree-base')).toBeNull();
+    localStorage.removeItem('cf:pref:newsession.project.1');
+  });
+
+  it('a worktree called main is refused before Create (w45-5)', async () => {
+    answer({});
+    render(NewSessionDialog, { props: { project, onCreate: () => {}, onCancel: () => {} } });
+    await tick();
+    await fireEvent.click(screen.getByTestId('new-worktree-chip'));
+    await fireEvent.input(screen.getByTestId('new-worktree-name'), { target: { value: 'main' } });
+    await tick();
+    expect((screen.getByTestId('create-btn') as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('a new worktree whose tmux name is live on the host gets a free one (w45-4)', async () => {
+    sessionsModule.sessions.set([row({ host_alias: 'local', tmux_name: 'dev-martin-janci-claude-fleet--fix-login' }) as never]);
+    answer({});
+    render(NewSessionDialog, { props: { project, onCreate: () => {}, onCancel: () => {} } });
+    await tick();
+    await fireEvent.click(screen.getByTestId('new-worktree-chip'));
+    await fireEvent.input(screen.getByTestId('new-worktree-name'), { target: { value: 'fix-login' } });
+    await tick();
+    const name = screen.getByTestId('new-session-name') as HTMLInputElement;
+    expect(name.value).not.toBe('dev-martin-janci-claude-fleet--fix-login');
+    expect(name.value).toMatch(/--fix-login-2$/);
+  });
+
+  it('the agent the project ran last is picked again, where the host has it (w45-7)', async () => {
+    localStorage.setItem('cf:pref:newsession.project.1', JSON.stringify({ host: 'local', worktrees: {}, kind: 'work', agent: 'codex' }));
+    hosts.update((hs) => hs.map((h) => ({ ...h, agents_on_path: ['claude', 'codex'] })) as never);
+    answer({});
+    render(NewSessionDialog, { props: { project, onCreate: () => {}, onCancel: () => {} } });
+    await tick();
+    expect(screen.getByTestId('agent-codex').getAttribute('aria-pressed')).toBe('true');
+  });
+});
