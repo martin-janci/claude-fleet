@@ -1012,10 +1012,7 @@ impl FleetTools {
         )?;
         let s = lock(&self.store).map_err(to_mcp_err)?;
         let reason = format!("cancelled by {}", caller.label());
-        // Only a person's cancel holds the mission item: a session's own
-        // (its worker, stuck) counts as a failed attempt, as before, and
-        // `work_link {hold}` refuses a session the same way (review w07-2).
-        let row = if caller.work_decider() == crate::store::Decider::Person {
+        let row = if cancel_holds_the_item(&caller) {
             tasks::cancel_task_by_person(&s, task.id, &reason, &caller.label())
         } else {
             tasks::cancel_task(&s, task.id, &reason)
@@ -3746,6 +3743,16 @@ pub(super) fn project_config_writer(caller: &Caller, what: &str) -> Result<(), M
 /// through; but it is an agent, and an agent never decides a proposal (not
 /// its own, not a worker's) nor records a check as verified: those are a
 /// person's acts (transition plan, "Where AI never decides").
+/// Whether `cancel_task` from `caller` holds a mission member's item
+/// ([`tasks::cancel_task_by_person`]). Only a person's cancel does: a
+/// session's own (its worker, stuck) counts as a failed attempt, as before,
+/// and `work_link {hold}` refuses a session the same way (review w07-2).
+/// Control cancels on the person's word, so its cancel holds too (w97-4),
+/// though it decides as an agent elsewhere.
+pub(super) fn cancel_holds_the_item(caller: &Caller) -> bool {
+    caller.work_decider() == crate::store::Decider::Person || caller.is_operator()
+}
+
 fn refuse_operator_decision(caller: &Caller) -> Result<(), McpError> {
     if caller.is_operator() {
         return Err(mcp_err(

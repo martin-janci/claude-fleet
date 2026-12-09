@@ -770,6 +770,14 @@ async fn register_self_refuses_the_operator_session() {
         .unwrap_err();
     assert!(err.message.contains("E_FORBIDDEN"), "{}", err.message);
     assert_eq!(store.lock().unwrap().get_controller().unwrap(), None);
+    // w97-3: Control itself, following the skill, reads "carry on" rather
+    // than the generic one-controller refusal.
+    let err = t
+        .register_self(Extension(operator()), params())
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("carry on"), "{}", err.message);
+    assert_eq!(store.lock().unwrap().get_controller().unwrap(), None);
 
     crate::service::operator::set_operator_ref(
         &store.lock().unwrap(),
@@ -11228,6 +11236,27 @@ async fn the_operator_saves_a_mission_for_the_owner_with_their_approval() {
         "{}",
         e.message
     );
+}
+
+/// w97-4: a person's cancel and Control's hold the mission item; a
+/// session's own (a per-host token) and a peer's do not.
+#[test]
+fn a_cancel_holds_the_item_for_a_person_and_for_control_only() {
+    use super::orchestration::cancel_holds_the_item;
+    assert!(cancel_holds_the_item(&Caller::master()));
+    assert!(cancel_holds_the_item(&client_caller(
+        "desk",
+        TokenMode::Full
+    )));
+    assert!(cancel_holds_the_item(&operator()));
+    assert!(!cancel_holds_the_item(&host_caller(
+        "local",
+        TokenMode::Full
+    )));
+    assert!(!cancel_holds_the_item(&client_caller(
+        "peer",
+        TokenMode::Peer
+    )));
 }
 
 fn operator() -> Caller {
