@@ -197,6 +197,14 @@ impl GitHub {
         if !v.is_object() {
             return Err(TrackerError::Invalid("not a GraphQL answer".into()));
         }
+        // A mutation GitHub refused answers 200 with its root field null and
+        // the reason in `errors` (w39-1): that reason, not "created but did
+        // not say which one".
+        if query.trim_start().starts_with("mutation") {
+            if let Some(e) = mutation_refusal(&v) {
+                return Err(e);
+            }
+        }
         // Errors next to data are per field (a missing node is NOT_FOUND);
         // only the ones that say something about the whole call count.
         for e in v["errors"].as_array().into_iter().flatten() {
@@ -1064,6 +1072,38 @@ impl TrackerProvider for GitHub {
             key: None,
         })
     }
+}
+
+/// PURE (w39-1): the refusal a GraphQL mutation answer carries: an error
+/// (not RATE_LIMITED, which `gql` waits out) whose root field came back
+/// null. `FORBIDDEN` is [`TrackerError::Forbidden`], anything else
+/// [`TrackerError::Invalid`], each with GitHub's redacted reason.
+pub(crate) fn mutation_refusal(v: &Value) -> Option<TrackerError> {
+    let data = &v["data"];
+    v["errors"].as_array()?.iter().find_map(|e| {
+        let kind = e["type"].as_str().unwrap_or("");
+        if kind == "RATE_LIMITED" {
+            return None;
+        }
+        let root_null = match e["path"][0].as_str() {
+            Some(field) => data.get(field).is_none_or(Value::is_null),
+            None => data
+                .as_object()
+                .is_some_and(|o| o.values().any(Value::is_null)),
+        };
+        if !root_null || data.is_null() {
+            return None;
+        }
+        let m: String = crate::logging::redact(e["message"].as_str().unwrap_or("no reason given"))
+            .chars()
+            .take(200)
+            .collect();
+        Some(if kind == "FORBIDDEN" {
+            TrackerError::Forbidden(format!("GitHub refused: {m}"))
+        } else {
+            TrackerError::Invalid(format!("GitHub refused: {m}"))
+        })
+    })
 }
 
 #[cfg(test)]
