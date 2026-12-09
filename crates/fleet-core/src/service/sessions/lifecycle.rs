@@ -405,6 +405,7 @@ pub(super) fn worktree_add_script(root: &str, name: &str, base: Option<&str>) ->
          if [ ! -e \"$wt\" ]; then\n\
          {BOUNDED_FETCH_SNIPPET}\
          def=\"$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##')\"\n\
+         if [ -z \"$def\" ]; then for c in main master; do if git show-ref --verify --quiet \"refs/remotes/origin/$c\"; then def=\"$c\"; break; fi; done; fi\n\
          [ -z \"$def\" ] && def=\"$(git rev-parse --abbrev-ref HEAD 2>/dev/null)\"\n\
          [ -n \"$basebr\" ] && fleet_fetch \"$basebr\"\n\
          if [ -n \"$basebr\" ] && git show-ref --verify --quiet \"refs/heads/$basebr\"; then start=\"$basebr\"\n\

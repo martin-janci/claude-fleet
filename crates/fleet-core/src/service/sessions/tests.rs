@@ -4978,6 +4978,15 @@ fn worktree_add_script_contains_expected_fragments() {
         script.contains("refs/remotes/origin/HEAD"),
         "default branch detection: {script}"
     );
+    // Review w38-4: without origin/HEAD, origin/main then origin/master
+    // come before the main checkout's current branch.
+    let mm = script
+        .find("for c in main master")
+        .expect("main/master fallback");
+    assert!(
+        mm < script.find("rev-parse --abbrev-ref HEAD").unwrap(),
+        "{script}"
+    );
     assert!(
         script.contains("( cd \"$wt\" && pwd -P )"),
         "reports the physical path: {script}"
