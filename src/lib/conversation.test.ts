@@ -670,6 +670,8 @@ describe('switcherEntries / conversationTitle', () => {
     expect(startedWhen(started, at(2026, 10, 4, 18, 0), 'en-GB')).toBe('09:12');
     expect(startedWhen(started, at(2026, 10, 5, 8, 0), 'en-GB')).toBe('Wed 09:12');
     expect(startedWhen(started, at(2026, 10, 20, 8, 0), 'en-GB')).toBe('4 Nov 09:12');
+    // 24-hour in every locale, as the rest of the app's clocks (review w57-1).
+    expect(startedWhen(started, at(2026, 10, 4, 18, 0), 'en-US')).toBe('09:12');
     expect(startedWhen(Number.NaN, at(2026, 10, 20, 8, 0), 'en-GB')).toBe('—');
     expect(conversationTitle(c({ started_at: started, turns: 14 }), 'claude', at(2026, 10, 5, 8, 0), 'en-GB')).toBe(
       'Wed 09:12 · /clear · 14 turns',
@@ -724,6 +726,11 @@ describe('inlineEventFor', () => {
       detail: 'E_SSH',
       tone: 'warn',
     });
+    // Review w83-4: a signed-out login is not a spent account.
+    const out = JSON.stringify({ from_account: 'a', to_account: 'b', profile: 'w', used_pct: 1, error: null, reason: 'signed_out' });
+    expect(inlineEventFor(e('account_switched', out), { latestId: 1, blocked: false })?.label).toBe(
+      'Signed out: switched automatically',
+    );
     // Review w06-5: a backed-off session says which try it was and when the next comes.
     const next = new Date(2026, 10, 22, 14, 5).getTime() / 1000;
     const again = JSON.stringify({ from_account: 'a', to_account: 'b', profile: 'w', used_pct: 1, error: 'E_SSH', failures: 3, next_try_at: next });

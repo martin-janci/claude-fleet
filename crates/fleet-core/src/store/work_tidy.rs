@@ -195,17 +195,13 @@ impl Store {
                         serde_json::from_str::<crate::service::work::detect::PrSignals>(s).ok()
                     })
                     .is_some_and(|s| s.is_merged());
-                // A merged PR stamps its linked local item `done`, once (see
-                // `Store::stamp_derived_done_for_session`, which both stamp
-                // sites share so neither can drift). The site that makes the
-                // feature work is `Store::set_pr_signals` — the background
-                // sweep never reaches this one with `work.auto_tidy` off.
-                // This one stays because it is free and because a person
-                // opening Tidy-up should see delivered work as `done` in
-                // that same answer; it is idempotent.
-                if pr_merged {
-                    self.stamp_derived_done_for_session(row.id)?;
-                }
+                // No stamp here (review w84-1). A merged PR stamps its
+                // linked local item `done` where the signal CHANGES
+                // (`Store::set_pr_signals`, and reconcile's second call once
+                // the link is confirmed). The stored signal stays MERGED for
+                // as long as the session sits on its merged branch, so
+                // stamping on every read would mark work named on the
+                // session AFTER the merge done the next time Tidy-up opened.
                 let (snoozed_until, never) = flags.remove(&row.id).unwrap_or_default();
                 Ok(TidySession {
                     link: links.remove(&row.id),

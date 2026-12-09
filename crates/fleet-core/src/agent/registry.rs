@@ -939,8 +939,9 @@ mod tests {
         assert!(codes::may_have_run(&err.code));
         // …yet it still reads as "the agent is gone" for the redial grace.
         assert!(connection_gone(&err));
+        // Against a 60 s hang, not a scheduler's half second (w68-9).
         assert!(
-            started.elapsed() < Duration::from_millis(500),
+            started.elapsed() < Duration::from_secs(5),
             "waited {:?} after the disconnect",
             started.elapsed()
         );

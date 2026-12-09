@@ -48,9 +48,14 @@ use std::time::{Duration, Instant};
 pub const LOGIN_TTL: Duration = Duration::from_secs(10 * 60);
 /// How long the pairing code a sign-in ends in stays good.
 pub const CODE_TTL: Duration = Duration::from_secs(5 * 60);
-/// Outstanding sign-ins held at most; the oldest is dropped past it, so a
-/// flood of `/auth/oidc/start` costs bounded memory.
+/// Outstanding sign-ins held at most; past it a new start is refused (429),
+/// so a flood of `/auth/oidc/start` costs bounded memory and never drops a
+/// person's sign-in that is already at the provider (review w08-3).
 pub const MAX_PENDING_LOGINS: usize = 1024;
+/// Spacing between two sign-in starts hub-wide, whatever the address
+/// (review w08-3): 120 a minute, checked before the per-address spacing,
+/// as `/pair` has `GlobalWindow`.
+pub const GLOBAL_START_INTERVAL: Duration = Duration::from_millis(500);
 /// Spacing between two sign-in starts (and, separately, two callbacks) from
 /// one address.
 pub const ATTEMPT_INTERVAL: Duration = Duration::from_secs(2);
@@ -238,6 +243,8 @@ pub enum Refusal {
     Invalid(String),
     /// A valid account this hub will not pair.
     Forbidden(String),
+    /// Too many sign-ins are in progress; try again shortly.
+    Busy(String),
 }
 
 impl Refusal {
@@ -246,11 +253,15 @@ impl Refusal {
             Refusal::Provider(_) => StatusCode::BAD_GATEWAY,
             Refusal::Invalid(_) => StatusCode::BAD_REQUEST,
             Refusal::Forbidden(_) => StatusCode::FORBIDDEN,
+            Refusal::Busy(_) => StatusCode::TOO_MANY_REQUESTS,
         }
     }
     fn message(&self) -> &str {
         match self {
-            Refusal::Provider(m) | Refusal::Invalid(m) | Refusal::Forbidden(m) => m,
+            Refusal::Provider(m)
+            | Refusal::Invalid(m)
+            | Refusal::Forbidden(m)
+            | Refusal::Busy(m) => m,
         }
     }
 }
@@ -449,15 +460,10 @@ impl OidcProvider {
             let mut pending = self.lock_pending();
             let now = Instant::now();
             pending.retain(|_, p| now.duration_since(p.started) < LOGIN_TTL);
-            while pending.len() >= MAX_PENDING_LOGINS {
-                let oldest = pending
-                    .iter()
-                    .min_by_key(|(_, p)| p.started)
-                    .map(|(k, _)| k.clone());
-                match oldest {
-                    Some(k) => pending.remove(&k),
-                    None => break,
-                };
+            if pending.len() >= MAX_PENDING_LOGINS {
+                return Err(Refusal::Busy(
+                    "too many sign-ins are in progress; try again in a few minutes".into(),
+                ));
             }
             pending.insert(
                 state.clone(),
@@ -955,6 +961,12 @@ pub async fn handle_start(
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|c| c.0.ip());
     let key = peer_key(request.headers(), peer);
+    if let Err(left) = state.rate.check(
+        "oidc-start:*",
+        state.attempt_interval.min(GLOBAL_START_INTERVAL),
+    ) {
+        return too_many(left);
+    }
     if let Err(left) = state.rate.check(
         &format!("oidc-start:{key}"),
         state.attempt_interval.min(ATTEMPT_INTERVAL),

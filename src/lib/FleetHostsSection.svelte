@@ -28,7 +28,7 @@
   <section class="fleet-hosts" style="--fleet: {g.fleet.color}" data-testid="fleet-hosts-{g.fleet.id}">
     <header>
       <span class="badge">{g.fleet.label}</span>
-      <span class="muted">{g.list.length} hosts · {g.list.filter((h) => h.reachable).length} online · {cw.word}</span>
+      <span class="muted">{g.list.length} host{g.list.length === 1 ? '' : 's'} · {g.list.filter((h) => h.reachable).length} online · {cw.word}</span>
       <span class="grow"></span>
       {#if cw.tone === 'bad' || cw.tone === 'warn'}
         <Button size="sm" variant="quiet" onclick={() => void retryFleet(g.fleet.id)}>Retry</Button>

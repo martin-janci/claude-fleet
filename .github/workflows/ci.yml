@@ -91,6 +91,11 @@ concurrency:
 env:
   FLEET_SCALE_BUDGETS: "1"
 
+# Read-only token: no job here writes to the repository, and a job on a
+# self-hosted runner must not hold a token that could (w20-2).
+permissions:
+  contents: read
+
 jobs:
   # WHERE THE LINUX LEGS RUN: APOLLO WHEN IT IS UP, GITHUB OTHERWISE.
   # APOLLO (the owner's 32-thread desktop) hosts self-hosted runners labelled
@@ -689,12 +694,12 @@ jobs:
             FLEET_BUILD_ID=ci-${{ github.run_id }}
           load: true
           push: false
-          tags: fleet-hub:ci
+          tags: fleet-hub:ci-${{ github.run_id }}-${{ github.run_attempt }}
           cache-from: ${{ runner.environment == 'github-hosted' && 'type=gha,scope=linux/amd64' || '' }}
       - name: Run the image
         run: |
           set -euo pipefail
-          out="$(docker run --rm fleet-hub:ci --version)"
+          out="$(docker run --rm "fleet-hub:ci-${{ github.run_id }}-${{ github.run_attempt }}" --version)"
           echo "$out"
           case "$out" in "fleet-hub "*) ;; *) echo "unexpected --version output"; exit 1 ;; esac
       # The updater's image, for the same reason: hub-image.yml builds it only
@@ -707,14 +712,20 @@ jobs:
           platforms: linux/amd64
           load: true
           push: false
-          tags: fleet-updater:ci
+          tags: fleet-updater:ci-${{ github.run_id }}-${{ github.run_attempt }}
           cache-from: ${{ runner.environment == 'github-hosted' && 'type=gha,scope=updater-linux/amd64' || '' }}
       - name: Run the updater image
         run: |
           set -euo pipefail
-          out="$(docker run --rm fleet-updater:ci --version)"
+          out="$(docker run --rm "fleet-updater:ci-${{ github.run_id }}-${{ github.run_attempt }}" --version)"
           echo "$out"
           case "$out" in "fleet-updater "*) ;; *) echo "unexpected --version output"; exit 1 ;; esac
+      # The tags are per run (two runs can share one Docker daemon on a
+      # self-hosted runner); drop them so a persistent daemon does not keep one
+      # pair per run.
+      - name: Remove this run's images
+        if: always()
+        run: docker rmi "fleet-hub:ci-${{ github.run_id }}-${{ github.run_attempt }}" "fleet-updater:ci-${{ github.run_id }}-${{ github.run_attempt }}" >/dev/null 2>&1 || true
 
   frontend:
     needs: [changes, placement]

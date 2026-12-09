@@ -33,7 +33,7 @@ Scope says where a value lives: *fleet* is one value for the whole fleet, kept o
 | Setting | Default | Range | Scope | What it does |
 |---|---|---|---|---|
 | `automation.paused` | `false` | on / off | fleet | Stop every background job that acts on its own: missions, garbage collection, playbooks, repairs, tracker, catalog and folder syncs, and host refreshes. Reconcile, usage and update checks keep running, and health shows each job as paused. |
-| `automation.daily_budget` | `0` | 0–1000000 USD, `0` = none | fleet | What every routine's runs together may spend in one UTC day. Once they have spent it no routine starts a run, Run now included, until the next day. A run already going finishes. |
+| `automation.daily_budget` | `0` | 0–1000000 USD, `0` = no limit | fleet | What every routine's runs together may spend in one UTC day. Once they have spent it no routine starts a run, Run now included, until the next day. A run already going finishes. |
 
 ## Routines
 
@@ -50,8 +50,8 @@ Scope says where a value lives: *fleet* is one value for the whole fleet, kept o
 | `orchestrator.max_level` | `1` | 0–3 | fleet | The most any mission's loop may do on its own, whatever the mission asks and its grant signs. 0: the loop only keeps the cards; 1: it also asks the planner, and a person presses every step; 2: runs, retries, reviews and closes within a grant; 3: also creates the planner's tasks. |
 | `orchestrator.headless_checks` | `true` | on / off | fleet | Run a mission's review and its test commands as one Claude run in the implementer's checkout, with read-only tools and only those commands, instead of opening a session for each. Falls back to a session when the checkout moved or a command is not a plain one. Experimental. |
 | `orchestrator.headless_model` | `sonnet` | `haiku` / `sonnet` / `opus` | fleet | The Claude model headless reviews and tests run. Experimental. |
-| `orchestrator.run_subagents` | `true` | on / off | fleet | A mission run asks its Claude worker to explore the code and to review its own changes through subagents, which keeps its own context for the work. Subagents never edit in parallel: they share the checkout. Experimental. |
-| `orchestrator.build_cache` | `false` | on / off | fleet | A mission run's session compiles Rust through sccache when its host has it, so a fresh checkout's build reuses what earlier runs compiled. A host without sccache runs as before. Experimental. |
+| `orchestrator.run_subagents` | `true` | on / off | fleet | A mission run asks its Claude worker to explore the code and to review its own changes through subagents, which keeps its own context for the work. Subagents never edit in parallel: they share the checkout. Also for runs you start yourself, with the mission loop off. Experimental. |
+| `orchestrator.build_cache` | `false` | on / off | fleet | A mission run's session compiles Rust through sccache when its host has it, so a fresh checkout's build reuses what earlier runs compiled. A host without sccache runs as before. Also for runs you start yourself, with the mission loop off. Experimental. |
 | `orchestrator.planner_reads` | `false` | on / off | fleet | The mission planner may read the mission's repository (read, search and list files in its checkout, nothing else) before it breaks a goal into tasks, so it can split the work along the files it touches. Planning takes longer and costs more. Experimental. |
 
 ## Control chat
@@ -65,7 +65,7 @@ Scope says where a value lives: *fleet* is one value for the whole fleet, kept o
 | `control.switch_at_limit` | `true` | on / off | fleet | When Control's account hits its limit or its login is signed out, resume Control's conversation under another signed-in login with headroom: on its host first, then on another host. |
 | `control.sweep` | `true` | on / off | fleet | The note to Control's agent also names a pull request it handed out that has merge conflicts or failing checks, and a mission it handed off that made no progress for a while, once per change. Within your brief it fixes or reassigns them, asking as usual; at Ask first it only tells you. |
 | `control.session_care` | `true` | on / off | fleet | Within your brief, Control restarts a stuck session it started itself without asking, also under another login after a limit. At Autopilot it also retires one whose work is done, after committing and pushing it. Off, or at Ask first: both wait for you. |
-| `control.follow_quiet_hours` | `24` | 1–720 hours | fleet | Control stops following a session it started or briefed once it is done, killed or its pull request merged, or after this long without a turn. Briefing it again follows it again. |
+| `control.follow_quiet_hours` | `24` | 1–720 hours | fleet | Control stops following a session it started or briefed once it is done, killed or its pull request merged, or after this long without a turn. Briefing it again follows it again. Past it, at Within your brief a prompt Control sends there asks you first. |
 | `control.journal` | `true` | on / off | fleet | When Control starts a new conversation (a restart, a move to another host, a compaction or a new chat), fleet first tells it what it was following, what it asked you and what you last said. |
 
 ## Playbooks
@@ -119,7 +119,7 @@ Scope says where a value lives: *fleet* is one value for the whole fleet, kept o
 
 | Setting | Default | Range | Scope | What it does |
 |---|---|---|---|---|
-| `projects.base_path` | `{}` | JSON map: host alias → path | fleet | Per-host folder that holds your repositories. A host with no entry uses this machine's default projects folder, then the layout default. |
+| `projects.base_path` | `{}` | JSON map: host alias → path | fleet | Per-host folder that holds your repositories. The local host with no entry uses $CLAUDE_FLEET_PROJECTS_BASE when set; every other host the layout default. |
 | `projects.layout` | `github` | `github` / `flat` | fleet | Where a repository sits under the projects root: github puts it at root/owner/repo, flat at root/repo. |
 
 ## Tasks
@@ -197,12 +197,12 @@ Scope says where a value lives: *fleet* is one value for the whole fleet, kept o
 | Setting | Default | Range | Scope | What it does |
 |---|---|---|---|---|
 | `health.context_red_pct` | `85` | 1–100% | fleet | Percent of the context window at which a session needs you. The chip turns red here and amber 15 points below. |
-| `health.version_max_age_secs` | `86400` | seconds, shown in hours | fleet | How old a host's recorded Claude version may be before the "older than the fleet" badge stops trusting it and shows nothing. |
+| `health.version_max_age_secs` | `86400` | ≥ 25200 seconds | fleet | How old a host's recorded Claude version may be before the "older than the fleet" badge stops trusting it and shows nothing. The hub re-reads versions every 6 hours, so at least 7 hours. |
 | `health.disk_low_pct` | `90` | 50–100% | fleet | Used share of a host's home filesystem at which the host reads as disk low. |
 | `health.mem_low_pct` | `10` | 1–50% | fleet | Available share of a host's memory at or under which the host reads as memory low. Sessions killed there are brought back only once it recovers. |
 | `health.cpu_busy_pct` | `90` | 50–100% | fleet | Busy share of a host's CPUs at which the host reads as saturated, when two samples in a row reach it. Sessions killed there wait to be brought back until it calms down. |
 | `health.claude_max_behind` | `30` | 0–1000 | fleet | Patch releases a host's Claude may trail the fleet's newest before the host reads as behind. |
-| `health.hooks_silent_secs` | `3600` | seconds, shown in minutes | fleet | How long a reachable host with a working session (or a turn in that time) may send no hook before it reads as hooks silent. Idle and failed sessions call no hooks, so they do not count. |
+| `health.hooks_silent_secs` | `3600` | ≥ 300 seconds | fleet | How long a reachable host with a working session (or a turn in that time) may send no hook before it reads as hooks silent. Idle and failed sessions call no hooks, so they do not count. |
 
 ## Host provisioning
 
@@ -262,7 +262,7 @@ Scope says where a value lives: *fleet* is one value for the whole fleet, kept o
 | `update.agent.mode` | `automatic` | `manual` / `notify` / `automatic` | fleet | The same choice for fleet-agent on hosts the hub cannot reach. |
 | `update.desktop.mode` | `notify` | `manual` / `notify` / `automatic` | fleet | The same choice for the desktop app. |
 | `update.mobile.mode` | `notify` | `manual` / `notify` | fleet | manual or notify: a phone never installs an update silently. |
-| `update.check_interval_secs` | `21600` | ≥ 900 seconds | fleet | How often the hub re-reads the release channel, and clients check again. |
+| `update.check_interval_secs` | `21600` | ≥ 900 seconds | fleet | How often the hub re-reads the release channel, and clients check again. Desktops check at most hourly and at least daily. |
 | `update.window` | `` | a daily time range `HH:MM-HH:MM`, or empty for none | fleet | A daily range in UTC, like 02:00-05:00, in which automatic updates install. Outside it they wait; an offer to a person is not held. Empty: any time. |
 | `update.rollout_wave_secs` | `3600` | ≥ 300 seconds | fleet | How long each wave of a staged rollout runs before the next opens, if its failure ratio stays under the rollout's halt ratio. |
 | `update.mirror` | `false` | on / off | fleet | Serve the agent and hub tarballs, desktop bundles and the phone's APK from this hub, for machines that cannot reach GitHub. Each file is fetched once and checked against the signed release. |
@@ -299,12 +299,12 @@ Scope says where a value lives: *fleet* is one value for the whole fleet, kept o
 | `decide.jev.timeout_ms` | `1500` | 100–30000 ms | fleet | How long one call may take. A call is never retried. |
 | `decide.jev.breaker_failures` | `5` | 1–100 | fleet | Failed calls in a row that open the circuit breaker. |
 | `decide.jev.breaker_open_secs` | `300` | 10–86400 seconds | fleet | How long an open breaker refuses calls. |
-| `decide.jev.daily_token_budget` | `2000000` | 0–1000000000 tokens, `0` = none | fleet | Input tokens the decision model may be sent per UTC day. At $0.042 per million, the default is under $0.09 a day. |
+| `decide.jev.daily_token_budget` | `2000000` | 0–1000000000 tokens, `0` = no calls | fleet | Input tokens the decision model may be sent per UTC day. At $0.042 per million, the default is under $0.09 a day. |
 | `decide.jev.model` | `jev-1.13.0` | `jev-1.13.0` / `jev-latest` | fleet | The model version a request names. jev-1.13.0 is pinned; jev-latest follows TypeSafe. |
 | `decide.haiku.shadow` | `false` | on / off | fleet | Also ask Claude every question a Jev use case in shadow or assist asks, on the host below, and record its answer beside Jev's to compare them. Nothing acts on it. Experimental. Asks to confirm. |
 | `decide.haiku.host` | `` | text, up to 64 characters | fleet | The host whose Claude account answers: the alias of a host in the fleet. Only questions about its own organisation are sent to it. Experimental. |
 | `decide.haiku.model` | `haiku` | `haiku` / `sonnet` / `opus` | fleet | The Claude model the second opinion asks. Experimental. |
-| `decide.haiku.daily_calls` | `200` | 0–10000, `0` = none | fleet | Questions the second opinion may ask per UTC day. One at a time; a question that comes while one is running is not asked. Experimental. |
+| `decide.haiku.daily_calls` | `200` | 0–10000, `0` = no calls | fleet | Questions the second opinion may ask per UTC day. One at a time; a question that comes while one is running is not asked. Experimental. |
 | `decide.retention_days` | `90` | 0–3650 days, `0` = forever | fleet | Days a decision record (ids and numbers, never text) is kept. |
 | `decide.jev.floors` | `` | text, up to 8192 characters | fleet | Confidence floors fitted from runs a person confirmed, corrected or rejected, written by fleet-hub decide floor fit --apply: not for editing by hand. A fitted floor only raises a feature's built-in one, for the question version and model it was fitted against. |
 
@@ -340,8 +340,8 @@ Scope says where a value lives: *fleet* is one value for the whole fleet, kept o
 
 | Setting | Default | Range | Scope | What it does |
 |---|---|---|---|---|
-| `budget.org_daily_usd` | `0` | 0–1000000 USD, `0` = none | fleet, per org | Estimated spend an org's sessions may reach in one UTC day before fleet warns. Each org can set its own. Fleet only warns; it never stops a session. |
-| `budget.org_monthly_usd` | `0` | 0–10000000 USD, `0` = none | fleet, per org | Estimated spend an org's sessions may reach in one calendar month (UTC) before fleet warns. Each org can set its own. Fleet only warns; it never stops a session. |
+| `budget.org_daily_usd` | `0` | 0–1000000 USD, `0` = no limit | fleet, per org | Estimated spend an org's sessions may reach in one UTC day before fleet warns. Each org can set its own. Fleet only warns; it never stops a session. |
+| `budget.org_monthly_usd` | `0` | 0–10000000 USD, `0` = no limit | fleet, per org | Estimated spend an org's sessions may reach in one calendar month (UTC) before fleet warns. Each org can set its own. Fleet only warns; it never stops a session. |
 
 ## Notifications
 

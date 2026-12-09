@@ -4,7 +4,12 @@ import { describe, it, expect, vi } from 'vitest';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async () => 'term-7-sh2') }));
 vi.mock('@tauri-apps/api/webview', () => ({ getCurrentWebview: () => ({ label: 'main' }) }));
-const win = vi.hoisted(() => ({ close: vi.fn(async () => {}), setFocus: vi.fn(async () => {}) }));
+const win = vi.hoisted(() => ({
+  close: vi.fn(async () => {}),
+  setFocus: vi.fn(async () => {}),
+  unminimize: vi.fn(async () => {}),
+  show: vi.fn(async () => {}),
+}));
 vi.mock('@tauri-apps/api/window', () => ({ getCurrentWindow: () => win }));
 const ev = vi.hoisted(() => ({
   emitTo: vi.fn(async () => {}),
@@ -81,7 +86,10 @@ describe('Pop back in (Agent board, M15 G4.4)', () => {
       ev.handler!({ payload: bad });
     }
     expect(show.mock.calls).toEqual([[{ sessionId: 7, shell: null }], [{ sessionId: 7, shell: 3 }]]);
-    expect(win.setFocus).toHaveBeenCalledTimes(2);
+    // A minimized main window comes up first, then takes the focus (review w50-2).
+    await vi.waitFor(() => expect(win.setFocus).toHaveBeenCalledTimes(2));
+    expect(win.unminimize).toHaveBeenCalledTimes(2);
+    expect(win.show).toHaveBeenCalledTimes(2);
   });
 });
 

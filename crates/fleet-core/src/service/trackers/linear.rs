@@ -556,8 +556,12 @@ impl Linear {
                     .map(str::to_string),
                 key: Some(key),
             }),
-            _ => Err(TrackerError::Invalid(
+            // `success: false` created nothing (w39-1).
+            (Some(true), _, _) => Err(TrackerError::Invalid(
                 "Linear created the issue but did not say which one".into(),
+            )),
+            _ => Err(TrackerError::Invalid(
+                "Linear did not create the issue".into(),
             )),
         }
     }

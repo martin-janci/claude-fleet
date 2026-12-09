@@ -4,4 +4,4 @@
 
 pub mod classify;
 
-pub use classify::{classify, SshFailure, SshFailureKind};
+pub use classify::{classify, failure_line, SshFailure, SshFailureKind};

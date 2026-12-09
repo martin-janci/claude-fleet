@@ -521,3 +521,39 @@ describe('switcherEmptyText', () => {
     expect(switcherEmptyText({ mode: 'all', rest: '' }, false, '⌘')).toBe('No sessions yet.');
   });
 });
+
+describe('fleetSessionEntries (review w90-4)', () => {
+  it('lists another fleet\'s sessions with its label, keyed by fleet, lost rows left out', async () => {
+    const { fleetSessionEntries } = await import('./quick_switcher');
+    const { emptyRows } = await import('./fleets');
+    const { fleetInfo } = await import('./fleets_fixture');
+    const { session } = await import('./hosts_fixture');
+    const live = { ...session('mac', 'billing-fix'), id: 5 };
+    const gone = { ...session('mac', 'old'), id: 6, status: 'ghost' as const };
+    const rows = { ...emptyRows(), loaded: true, sessions: new Map([[5, live], [6, gone]]) };
+    const e = fleetSessionEntries([{ fleet: fleetInfo('company', { label: 'company' }), rows }]);
+    expect(e.map((x) => x.key)).toEqual(['session:company:5']);
+    expect(e[0].fleet).toBe('company');
+    expect(e[0].description).toContain('company');
+    expect(e[0].fields).toContain('company');
+  });
+
+  it('applies the Machine / Org anchor as the sidebar does, never the primary scope (review w99-1)', async () => {
+    const { fleetSessionEntries, scopeEntries } = await import('./quick_switcher');
+    const { emptyRows } = await import('./fleets');
+    const { fleetInfo } = await import('./fleets_fixture');
+    const { session } = await import('./hosts_fixture');
+    const row = { ...session('mac', 'billing-fix'), id: 5, org_id: 2 };
+    const rows = { ...emptyRows(), loaded: true, sessions: new Map([[5, row]]) };
+    const extras = [{ fleet: fleetInfo('company', { label: 'company' }), rows }];
+    // The primary anchors on its org 2: the other hub's org 2 is not it.
+    const primary = { fleet: 'primary', host: null, scope: 'org:2' };
+    expect(fleetSessionEntries(extras, primary)).toEqual([]);
+    // That fleet anchors on its own org 2: its row is offered.
+    const own = { fleet: 'company', host: null, scope: 'org:2' };
+    expect(fleetSessionEntries(extras, own).map((x) => x.key)).toEqual(['session:company:5']);
+    // No anchor: offered, and the primary's scope leaves it alone.
+    const entries = fleetSessionEntries(extras, null);
+    expect(scopeEntries(entries, 'org:3', () => 'org:3', new Map())).toHaveLength(1);
+  });
+});

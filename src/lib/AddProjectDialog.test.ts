@@ -103,6 +103,17 @@ describe('AddProjectDialog', () => {
     }
   });
 
+  // Review w78-5: a standalone Windows desktop has no visible `local`, so
+  // Existing folder (which forces it) is not offered.
+  it('offers no Existing folder without a visible local host', async () => {
+    route({});
+    hosts.update((rows) => rows.map((h) => (h.alias === 'local' ? { ...h, hidden: true } : h)));
+    render(AddProjectDialog, { props: { onCreated: vi.fn(), onCancel: vi.fn(), initialMode: 'folder' } });
+    await tick();
+    expect(screen.queryByTestId('add-mode-folder')).toBeNull();
+    expect(screen.getByTestId('add-mode-github')).toBeInTheDocument();
+  });
+
   it('initialCloneUrl prefills the Clone URL field', async () => {
     route({});
     render(AddProjectDialog, { props: { onCreated: vi.fn(), onCancel: vi.fn(), initialCloneUrl: 'acme/widgets' } });

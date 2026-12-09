@@ -402,7 +402,7 @@
   ul {
     margin: 0;
     padding-left: 1.2em;
-    font-size: 0.88em;
+    font-size: var(--text-xs);
   }
   ul.plain {
     list-style: none;
@@ -418,7 +418,7 @@
     flex: 1;
     min-width: 0;
   }
-  .mono { font-family: var(--mono); font-size: 0.8em; word-break: break-word; }
+  .mono { font-family: var(--mono); font-size: var(--text-code); word-break: break-word; }
   .muted { color: var(--fg-muted); }
   .mark {
     flex: none;

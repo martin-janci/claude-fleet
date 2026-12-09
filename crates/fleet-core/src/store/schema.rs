@@ -1178,6 +1178,16 @@ fn rows_have_creators(conn: &Connection) -> rusqlite::Result<bool> {
     Ok(n == 2)
 }
 
+/// `already_applied` guard of migration 232: the creator-device column.
+fn control_tokens_have_creator_device(conn: &Connection) -> rusqlite::Result<bool> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('control_tokens') WHERE name = 'created_by_device'",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(n == 1)
+}
+
 /// `already_applied` guard of migration 231: `session_events` is the
 /// AUTOINCREMENT table and `pull_requests` has the opener's person.
 fn event_ids_never_reused(conn: &Connection) -> rusqlite::Result<bool> {
@@ -2673,6 +2683,14 @@ const MIGRATIONS: &[Migration] = &[
         sql: include_str!("../../migrations/231_event_ids_and_snapshots.sql"),
         already_applied: Some(event_ids_never_reused),
     },
+    // The session-delete trigger answered by indexes and dropping routine
+    // decisions about another person's session, agent-table indexes, and the
+    // device that minted a named token. An ADD COLUMN, so guarded.
+    Migration {
+        version: 232,
+        sql: include_str!("../../migrations/232_release_refs_indexes.sql"),
+        already_applied: Some(control_tokens_have_creator_device),
+    },
 ];
 
 /// The settings row [`Store::finish_realm_upgrade`] writes once migration
@@ -2866,6 +2884,7 @@ impl Store {
         self.backfill_session_owner()?;
         self.backfill_realm_uuids()?;
         self.reap_orphan_session_events()?;
+        self.release_dangling_session_refs()?;
         self.scrub_audited_setup_tokens()?;
         Ok(())
     }
@@ -3240,6 +3259,63 @@ impl Store {
              WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE sessions.id = session_events.session_id)",
             [],
         )
+    }
+
+    /// Reviews w01-3 / w02-1: migration 231's trigger releases what names a
+    /// session by id only on deletes from then on. A row an older binary left
+    /// pointing at a deleted session, or at an id another session has since
+    /// taken (ids are reused rowids), is released here the way the trigger
+    /// would have: the session is gone, or it was created more than
+    /// [`SESSION_ID_REUSE_SLACK_SECS`] after the row. A routine decision about
+    /// a session is dropped rather than released (review w01-1), since its
+    /// owner cannot be told any more. A PR's opener is released only when no
+    /// session holds the id: a later session adopting a PR is legitimate.
+    /// Runs on every open; idempotent, and every statement is answered by an
+    /// index (migration 232) or reads one small table.
+    fn release_dangling_session_refs(&self) -> Result<usize> {
+        let slack = crate::store::control_journal::SESSION_ID_REUSE_SLACK_SECS;
+        let mut n = 0;
+        for table in ["library_items", "downloads"] {
+            n += self.conn.execute(
+                &format!(
+                    "UPDATE {table} SET session_id = NULL \
+                     WHERE session_id IS NOT NULL AND NOT EXISTS ( \
+                       SELECT 1 FROM sessions s WHERE s.id = {table}.session_id \
+                          AND s.created_at <= {table}.at + ?1)"
+                ),
+                [slack],
+            )?;
+        }
+        n += self.conn.execute(
+            "DELETE FROM routine_decisions \
+             WHERE session_id IS NOT NULL AND NOT EXISTS ( \
+               SELECT 1 FROM sessions s WHERE s.id = routine_decisions.session_id \
+                  AND s.created_at <= routine_decisions.at + ?1)",
+            [slack],
+        )?;
+        n += self.conn.execute(
+            "UPDATE decision_runs SET subject_kind = 'session_gone' \
+             WHERE subject_kind = 'session' AND NOT EXISTS ( \
+               SELECT 1 FROM sessions s WHERE s.id = CAST(decision_runs.subject_id AS INTEGER) \
+                  AND s.created_at <= decision_runs.at + ?1)",
+            [slack],
+        )?;
+        n += self.conn.execute(
+            "UPDATE decision_runs SET subject_kind = 'session_turn_gone' \
+             WHERE subject_kind = 'session_turn' AND NOT EXISTS ( \
+               SELECT 1 FROM sessions s \
+                WHERE s.id = CAST(substr(decision_runs.subject_id, 1, \
+                                         instr(decision_runs.subject_id, ':') - 1) AS INTEGER) \
+                  AND s.created_at <= decision_runs.at + ?1)",
+            [slack],
+        )?;
+        n += self.conn.execute(
+            "UPDATE pull_requests SET session_id = NULL \
+             WHERE session_id IS NOT NULL \
+               AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = pull_requests.session_id)",
+            [],
+        )?;
+        Ok(n)
     }
 
     /// Review w11-1: before `setup_token` joined `guard::SKIP_KEYS`, an
@@ -6738,7 +6814,10 @@ mod tests {
                 // part of the caller a token resolves to; disabling its
                 // person revokes the token through `revoked_at`, which the
                 // trigger knows. Left out like last_used_at.
-                "created_by_person"
+                "created_by_person",
+                // Migration 232: likewise write-once; revoking the device
+                // revokes its tokens through `revoked_at`.
+                "created_by_device"
             ],
             "control_tokens changed: add the column to auth_epoch_control_tokens_update \
              (migration 157) unless it is liveness-only like last_used_at"
@@ -8178,6 +8257,121 @@ mod tests {
             .unwrap();
         s.migrate().unwrap();
         assert_eq!(level_of(&s), "answer");
+    }
+
+    /// Reviews w01-1 / w01-3 / w02-1 / w26-2 (migration 232 and the open
+    /// repair). A 230-era hub left a library row, a download, Jev runs and a
+    /// routine decision pointing at a deleted session 7; a new session then
+    /// took id 7. Opening the database releases them. After that, deleting a
+    /// session drops the decision another person's routine made about it,
+    /// keeps the routine owner's own with the id released, and every
+    /// statement of the trigger is answered by an index.
+    #[test]
+    fn dangling_and_deleted_session_refs_are_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let old = 1_000;
+        let new = old + 86_400;
+        {
+            let conn = crate::store::testgen::db_file_at(&path, 230);
+            conn.execute_batch(&format!(
+                "INSERT INTO hosts (alias) VALUES ('h');
+                 INSERT INTO projects (id, owner, repo, base_path) VALUES (1, 'o', 'r', '/r');
+                 INSERT INTO people (id, name, created_at) VALUES (101, 'ana', 0), (102, 'bob', 0);
+                 INSERT INTO routines (id, name, trigger, host_alias, project_id, prompt,
+                                       created_at, updated_at, owner_person_id)
+                   VALUES (1, 'r', 'cron', 'h', 1, 'p', 0, 0, 101);
+                 INSERT INTO sessions (id, tmux_name, host_alias, created_at, last_activity_at, status)
+                   VALUES (7, 'new7', 'h', {new}, {new}, 'running'),
+                          (8, 'live8', 'h', {old}, {old}, 'running');
+                 INSERT INTO library_items (at, kind, host_alias, session_id, path, name)
+                   VALUES ({old}, 'upload', 'h', 7, '/a', 'a'), ({old}, 'upload', 'h', 8, '/b', 'b');
+                 INSERT INTO downloads (at, host_alias, session_id, path, name, size, source)
+                   VALUES ({old}, 'h', 7, '/a', 'a', 1, 'x'), ({old}, 'h', 99, '/c', 'c', 1, 'x');
+                 INSERT INTO routine_decisions (routine_id, at, trigger, verdict, session_id)
+                   VALUES (1, {old}, 'cron', 'filtered', 7);
+                 INSERT INTO decision_runs (at, feature, subject_kind, subject_id, mode, provider,
+                                            question_version)
+                   VALUES ({old}, 'f', 'session', '7', 'shadow', 'p', 'q'),
+                          ({old}, 'f', 'session_turn', '7:3', 'shadow', 'p', 'q'),
+                          ({old}, 'f', 'session_turn', '8:3', 'shadow', 'p', 'q');"
+            ))
+            .unwrap();
+        }
+        let s = Store::open_with_bus(&path, Arc::new(crate::events::NoopEventBus)).unwrap();
+        let c = s.conn_for_test();
+        let ids = |sql: &str| -> Vec<Option<i64>> {
+            c.prepare(sql)
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert_eq!(
+            ids("SELECT session_id FROM library_items ORDER BY id"),
+            [None, Some(8)]
+        );
+        assert_eq!(
+            ids("SELECT session_id FROM downloads ORDER BY id"),
+            [None, None]
+        );
+        assert!(ids("SELECT session_id FROM routine_decisions").is_empty());
+        let kinds: Vec<String> = c
+            .prepare("SELECT subject_kind FROM decision_runs ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(kinds, ["session_gone", "session_turn_gone", "session_turn"]);
+
+        // The trigger: session 8 is bob's; ana's routine decided about it
+        // and about her own session 9.
+        c.execute_batch(&format!(
+            "UPDATE sessions SET owner_person_id = 102 WHERE id = 8;
+             INSERT INTO sessions (id, tmux_name, host_alias, created_at, last_activity_at, status,
+                                   owner_person_id)
+               VALUES (9, 'ana9', 'h', {new}, {new}, 'running', 101);
+             INSERT INTO routine_decisions (routine_id, at, trigger, verdict, session_id)
+               VALUES (1, {new}, 'cron', 'filtered', 8), (1, {new}, 'cron', 'fired', 9);
+             DELETE FROM sessions WHERE id IN (8, 9);"
+        ))
+        .unwrap();
+        let verdicts: Vec<(String, Option<i64>)> = c
+            .prepare("SELECT verdict, session_id FROM routine_decisions ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(verdicts, [("fired".to_string(), None)]);
+        assert_eq!(
+            ids("SELECT COUNT(*) FROM decision_runs WHERE subject_kind = 'session_turn_gone'"),
+            [Some(2)]
+        );
+
+        for stmt in [
+            "UPDATE decision_runs SET subject_kind = 'x' WHERE subject_kind = 'session_turn' \
+               AND subject_id >= CAST(5 AS TEXT) || ':' AND subject_id < CAST(5 AS TEXT) || ';'",
+            "UPDATE library_items SET session_id = NULL WHERE session_id = 5",
+            "UPDATE downloads SET session_id = NULL WHERE session_id = 5",
+            "UPDATE routine_decisions SET session_id = NULL WHERE session_id = 5",
+            "SELECT COALESCE(SUM(cost_micros), 0) FROM agent_jobs WHERE rule_id = 1 AND updated_at >= 0",
+            "SELECT id FROM agent_actions WHERE job_id = 1",
+        ] {
+            let plan: Vec<String> = c
+                .prepare(&format!("EXPLAIN QUERY PLAN {stmt}"))
+                .unwrap()
+                .query_map([], |r| r.get(3))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert!(
+                plan.iter().all(|d| !d.starts_with("SCAN")),
+                "{stmt}: {plan:?}"
+            );
+        }
     }
 }
 

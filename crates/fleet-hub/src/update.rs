@@ -173,7 +173,8 @@ async fn apply(
         .map(|t| t.trim().to_string())
         .map_err(|_| {
             format!(
-                "no updater token in {}: run `fleet-hub pair --name updater --mode updater`,                  then `fleet-hub update pair <the URL it printed>`",
+                "no updater token in {}: run `fleet-hub pair --name updater --mode updater`, \
+                 then `fleet-hub update pair <the URL it printed>`",
                 a.state_dir.display()
             )
         })?;

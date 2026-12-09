@@ -5,7 +5,7 @@ import type { ClaudeStatus, StuckKind, SessionAgent, SessionRow } from './sessio
 import { stuckKindLabel, contextLevel, type ContextLevel } from './attention';
 import type { SessionEvent } from './timeline';
 import { promptFirstLine, type TaskRow } from './tasks';
-import { parseSwitchDetail } from './account_switch';
+import { leftSignedOut, parseSwitchDetail } from './account_switch';
 import type { Attachment } from './attachments';
 
 export type ConvItem =
@@ -1512,7 +1512,7 @@ export function switcherEntries(list: ConversationSummary[]): ConversationSummar
 
 function clock(unixSecs: number): string {
   const d = new Date(unixSecs * 1000);
-  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 }
 
 /** The switcher button's two parts: when (always shown) and how it started
@@ -1531,7 +1531,7 @@ export function switcherLabel(c: ConversationSummary, agent: SessionAgent = 'cla
 export function startedWhen(unixSecs: number, nowMs: number = Date.now(), locale?: string): string {
   const d = new Date(unixSecs * 1000);
   if (Number.isNaN(d.getTime())) return '—';
-  const time = d.toLocaleTimeString(locale ?? [], { hour: '2-digit', minute: '2-digit' });
+  const time = d.toLocaleTimeString(locale ?? [], { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
   const now = new Date(nowMs);
   if (d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()) return time;
   const far = Math.abs(nowMs - d.getTime()) >= 6 * 86_400_000;
@@ -1630,18 +1630,19 @@ export function inlineEventFor(
     case 'account_switch_failed': {
       const d = parseSwitchDetail(e.detail);
       const login = d ? (d.profile ? `profile ${d.profile}` : "the host's own login") : null;
+      const why = leftSignedOut(d) ? 'Signed out' : 'Account ran out';
       return e.kind === 'account_switched'
         ? {
             id: e.id,
             at: e.at,
-            label: 'Account ran out: switched automatically',
+            label: `${why}: switched automatically`,
             detail: login && `now on ${login}${d?.continued ? ' · told to continue' : ''}`,
             tone: 'info',
           }
         : {
             id: e.id,
             at: e.at,
-            label: 'Account ran out: automatic switch failed',
+            label: `${why}: automatic switch failed`,
             detail: switchFailedDetail(d),
             tone: 'warn',
           };

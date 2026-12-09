@@ -14,7 +14,7 @@
     <p>
       Run long-lived Claude Code sessions in tmux across your machines. Let's get
       you set up — add a host, pick a project, and start your first session.
-      Takes about a minute.
+      Takes a few minutes.
     </p>
     <div class="actions">
       <button class="primary" onclick={onstart}>Let's set up →</button>

@@ -111,7 +111,14 @@ fn skipped_at_limit(s: &Store, r: &RoutineRow, run: &RoutineRunRow, now: i64) ->
         && crate::service::account_limits::over_limit(s, &r.host_alias, r.profile.as_deref(), now)
             .ok()
             .flatten()
-            .is_some_and(|o| run.reason.as_deref() == Some(o.reason().as_str()))
+            // By whose limit, not the whole text (w69-2): a refused
+            // fallback appends to it, and the usage numbers in it move.
+            .is_some_and(|o| reason_names_limit(run.reason.as_deref(), &o.subject()))
+}
+
+/// PURE: a skip `reason` is the limit of the login `subject` names.
+fn reason_names_limit(reason: Option<&str>, subject: &str) -> bool {
+    reason.is_some_and(|r| r.starts_with(subject) && r[subject.len()..].starts_with(' '))
 }
 
 /// Why the next fire is later than the schedule says.
@@ -197,6 +204,26 @@ pub fn retry_waits(s: &Store, r: &RoutineRow, run: &RoutineRunRow, now: i64) -> 
 
 #[cfg(test)]
 mod tests {
+    /// w69-2: a refused fallback's tail and moved numbers still read as the
+    /// limit skip; another skip does not.
+    #[test]
+    fn a_limit_skip_is_recognised_by_whose_limit_it_is() {
+        let who = "profile work on mac (ada@x)";
+        assert!(super::reason_names_limit(
+            Some("profile work on mac (ada@x) is 97% used, past the 90% pause line; its fallback b cannot take it: signed out"),
+            who
+        ));
+        assert!(!super::reason_names_limit(
+            Some("its last run is still going"),
+            who
+        ));
+        assert!(!super::reason_names_limit(
+            Some("profile work on mac (ada@x)2 is"),
+            who
+        ));
+        assert!(!super::reason_names_limit(None, who));
+    }
+
     use super::*;
     use crate::service::account_usage::Window;
 

@@ -44,6 +44,35 @@ describe('pollWhileShown', () => {
     p.stop();
   });
 
+  it('pokeWhileAway: a poke reads while blurred, the tick still waits (review w58-1)', async () => {
+    vi.useFakeTimers();
+    const doc = Object.assign(new EventTarget(), { visibilityState: 'visible' as DocumentVisibilityState, activeElement: null as Element | null });
+    const win = new EventTarget();
+    const run = vi.fn(async () => {});
+    const p = pollWhileShown(run, { every: 1000, doc: doc as never, win: win as never, pokeWhileAway: true });
+    await vi.advanceTimersByTimeAsync(0);
+    win.dispatchEvent(new Event('blur'));
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(run).toHaveBeenCalledTimes(1);
+    p.poke();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(run).toHaveBeenCalledTimes(2);
+    p.stop();
+  });
+
+  it('without pokeWhileAway a poke while blurred waits for focus', async () => {
+    const { win, run, p } = setup();
+    await vi.advanceTimersByTimeAsync(0);
+    win.dispatchEvent(new Event('blur'));
+    p.poke();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(run).toHaveBeenCalledTimes(1);
+    win.dispatchEvent(new Event('focus'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(run).toHaveBeenCalledTimes(2);
+    p.stop();
+  });
+
   it('a blur that missed no tick reads nothing on focus', async () => {
     const { win, run, p } = setup();
     await vi.advanceTimersByTimeAsync(0);

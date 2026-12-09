@@ -55,7 +55,7 @@
     const prompt = kind === 'checks' ? failingChecksPrompt(prUrl, failing, failingTotal) : reviewCommentsPrompt(prUrl);
     const r = await queuePrompt(sid, prompt);
     if (r.ok) {
-      const at = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      const at = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
       prFeedbackSends.update((m) => ({ ...m, [key]: r.value.delivered ? `Sent ${at}` : `Waits for the turn to end · ${at}` }));
     } else {
       prFeedbackSends.update((m) => {

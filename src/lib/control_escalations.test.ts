@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { controlMissionIds, controlSessionIds, escalations, missionEscalations, escalationKey, loginCardText, loginShellCommand, isSetupToken, pruneLater, LATER_KEPT, LATER_MAX_AGE_SECS } from './control_escalations';
+import { controlMissionIds, controlSessionIds, escalations, laterCarries, missionEscalations, escalationKey, loginCardText, loginShellCommand, isSetupToken, pruneLater, LATER_KEPT, LATER_MAX_AGE_SECS } from './control_escalations';
 import type { ControlHandoff } from './handoffs';
 import type { HostRow } from './hosts';
 import type { SessionRow } from './sessions';
@@ -56,6 +56,23 @@ describe('escalations', () => {
     const push = ask('Bash(git push --force)');
     expect(push.turn_seq).toBe(fetch.turn_seq);
     expect(escalations([push], opts, null, later)).toHaveLength(1);
+  });
+
+  // Review w04-3: the row is blocked a probe before `pending_input` lands.
+  it('Later pressed before the question was known follows the card when it is', () => {
+    const bare = row({ id: 2, claude_status: 'blocked' });
+    const later = new Set([escalationKey(bare, 'waiting')]);
+    const ask = (detail: string) =>
+      row({ id: 2, claude_status: 'blocked', pending_input: { kind: 'permission', question: 'Do you want to proceed?', options: [], detail } });
+    const fetch = ask('Bash(git fetch)');
+    // The same card, now with its command: still put off, and carried.
+    expect(escalations([fetch], opts, null, later)).toEqual([]);
+    const carries = laterCarries([fetch], later);
+    expect(carries).toEqual([[escalationKey(bare, 'waiting'), escalationKey(fetch, 'waiting')]]);
+    // After the carry, a different ask of the same turn shows.
+    const carried = new Set([escalationKey(fetch, 'waiting')]);
+    expect(escalations([fetch], opts, null, carried)).toEqual([]);
+    expect(escalations([ask('Bash(git push --force)')], opts, null, carried)).toHaveLength(1);
   });
 
   it('a failed session is a card, after the ones waiting on you', () => {

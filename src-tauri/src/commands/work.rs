@@ -586,6 +586,9 @@ pub async fn summarize_past_work(
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DraftTaskTitleArgs {
     pub notes: String,
+    /// The project the task is for: its org's hosts draft (review w18-3).
+    #[serde(default)]
+    pub project_id: Option<i64>,
 }
 
 #[tauri::command]
@@ -1406,6 +1409,7 @@ pub(crate) mod routed {
         let wire = WorkLinkArgs {
             action: "draft_title".into(),
             notes: Some(args.notes.clone()),
+            project_id: args.project_id,
             ..Default::default()
         };
         match backend.hub() {
@@ -1416,6 +1420,7 @@ pub(crate) mod routed {
                     ssh.as_ref(),
                     &args.notes,
                     None,
+                    args.project_id,
                     &fleet_core::service::orgs::OrgScope::All,
                 )
                 .await

@@ -884,10 +884,14 @@ pub fn require_trust_inside_org(
 }
 
 /// Whether `person` already has an identity on this hub beyond `org`: a
-/// device (live or revoked, so sessions it owned stay theirs) or a live
-/// membership of another org. An org admin may invite a new person and pair
-/// that person's first device; taking over someone who already exists would
-/// let them mint a token that IS that person (review r04 F1, F2).
+/// device (live or revoked, so sessions it owned stay theirs), a live
+/// membership of another org, an SSO login, or sessions of their own. An
+/// org admin may invite a new person and pair that person's first device;
+/// taking over someone who already exists would let them mint a token that
+/// IS that person (review r04 F1, F2). The login and the sessions are what
+/// [`require_may_hand_a_device_to`] refuses a fleet admin too: a person
+/// linked with `person link-sso` who has not signed in yet has no device,
+/// and the admin's device would read what they start (review w88-2).
 pub fn has_identity_beyond(s: &Store, person: i64, org: i64) -> Result<bool, IpcError> {
     let devices = s
         .list_client_tokens(true)?
@@ -897,7 +901,10 @@ pub fn has_identity_beyond(s: &Store, person: i64, org: i64) -> Result<bool, Ipc
         .memberships_of(person)?
         .iter()
         .any(|m| m.is_live() && m.org_id != org);
-    Ok(devices || elsewhere)
+    Ok(devices
+        || elsewhere
+        || !s.list_identities(person)?.is_empty()
+        || s.person_owns_a_session(person)?)
 }
 
 /// Whether `me`, under fleet authority, may make a device belong to the

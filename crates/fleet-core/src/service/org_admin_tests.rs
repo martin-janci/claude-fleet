@@ -1972,3 +1972,26 @@ fn an_org_admin_reads_their_own_orgs_setting_history_only() {
     no_key.key = None;
     assert_eq!(err_code(run(&no_key, &c.st, c.jane())), "E_INVALID");
 }
+
+/// Review w88-2: a person the operator linked to an SSO login, who has not
+/// signed in yet, has no device and no org; still an org admin does not
+/// pull them in, as a fleet admin may not pair them (w07-1). A person with
+/// no identity at all still joins.
+#[test]
+fn an_org_admin_does_not_pull_in_a_person_with_a_login() {
+    let c = company();
+    let me = c.jane();
+    {
+        let s = c.st.lock().unwrap();
+        let dana = s.create_person("dana", None).unwrap().id;
+        s.link_identity("https://sso.example", "dana-sub", dana)
+            .unwrap();
+        s.create_person("eve", None).unwrap();
+    }
+    let mut add = c.with_org("set_member", c.acme);
+    add.person = Some("dana".into());
+    add.role = Some("member".into());
+    assert_eq!(err_code(run(&add, &c.st, me)), "E_FORBIDDEN");
+    add.person = Some("eve".into());
+    run(&add, &c.st, me).expect("a person with no identity joins");
+}

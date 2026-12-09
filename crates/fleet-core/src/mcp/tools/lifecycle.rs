@@ -817,19 +817,19 @@ impl FleetTools {
         // A host's clipboard is what the person at it copied: an unbound
         // device of someone other than the hub's owner (even a read-only
         // phone, `get_clipboard` being readonly) must not read or replace
-        // it (review w25-1, the second-person half). An org-bound device is
-        // fenced to its org's hosts below.
-        if let Some(c) = &caller.client {
-            if c.org_id.is_none() && !caller.is_personal_owner && !caller.is_operator() {
-                return Err(to_mcp_err(IpcError::new(
-                    codes::E_FORBIDDEN,
-                    format!(
-                        "{} is not the hub owner's device: the clipboard of {host_alias} is not \
-                         reachable from it",
-                        caller.label()
-                    ),
-                )));
-            }
+        // it (review w25-1, the second-person half). Binding a device to an
+        // org gives it no more reach (review w07-3): an org-bound device of
+        // another person is refused too, and the owner's is fenced to its
+        // org's hosts below.
+        if caller.client.is_some() && !caller.is_personal_owner && !caller.is_operator() {
+            return Err(to_mcp_err(IpcError::new(
+                codes::E_FORBIDDEN,
+                format!(
+                    "{} is not the hub owner's device: the clipboard of {host_alias} is not \
+                     reachable from it",
+                    caller.label()
+                ),
+            )));
         }
         let s = lock(&self.store).map_err(to_mcp_err)?;
         require_bound_client_sees_host(&s, caller, host_alias)
@@ -983,9 +983,15 @@ mod tests {
             )
             .await,
         );
+        // Another person's device bound to the host's own org is refused
+        // too (review w07-3); the owner's bound device reaches its org's.
         assert!(t
             .require_clipboard_host(&org_bound_client(org), "build-box")
-            .is_ok());
+            .is_err());
+        let mut owners = org_bound_client(org);
+        owners.is_personal_owner = true;
+        assert!(t.require_clipboard_host(&owners, "build-box").is_ok());
+        assert!(t.require_clipboard_host(&owners, "mac").is_err());
     }
 
     /// Review w25-1 (still open): another person's unbound read-only phone

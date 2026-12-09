@@ -58,9 +58,39 @@ pub struct MissionInput {
     pub level: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub org_id: Option<i64>,
-    /// What it asks of its loop (O4); every field optional, defaults kept.
+    /// What it asks of its loop (O4), a `MissionPolicy` object with every
+    /// key optional. On a create a key left out takes the default; on a
+    /// change it keeps the mission's own value (kept as raw JSON so the two
+    /// can be told apart: `MissionPolicy` fills every missing key).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub policy: Option<crate::store::MissionPolicy>,
+    pub policy: Option<serde_json::Value>,
+}
+
+/// `policy` laid over `base` key by key (`base` None: the defaults), then
+/// decoded. A key `policy` leaves out keeps `base`'s value.
+pub(crate) fn policy_over(
+    base: Option<&crate::store::MissionPolicy>,
+    policy: &serde_json::Value,
+) -> Result<crate::store::MissionPolicy, IpcError> {
+    let serde_json::Value::Object(keys) = policy else {
+        return Err(IpcError::new(
+            codes::E_INVALID,
+            "a mission's policy is an object of the fields to set",
+        ));
+    };
+    let mut merged = match base {
+        Some(b) => {
+            serde_json::to_value(b).map_err(|e| IpcError::new(codes::E_SERIALIZE, e.to_string()))?
+        }
+        None => serde_json::Value::Object(serde_json::Map::new()),
+    };
+    if let serde_json::Value::Object(m) = &mut merged {
+        for (k, v) in keys {
+            m.insert(k.clone(), v.clone());
+        }
+    }
+    serde_json::from_value(merged)
+        .map_err(|e| IpcError::new(codes::E_INVALID, format!("mission policy: {e}")))
 }
 
 /// `work { action: mission, mission_id }`.
@@ -554,7 +584,11 @@ fn create(
     // made for it, so a refusal leaves nothing behind — the policy too,
     // which the row takes in a second write below.
     s.check_new_mission(&new)?;
-    if let Some(p) = &input.policy {
+    let policy = match &input.policy {
+        Some(p) => Some(policy_over(None, p)?),
+        None => None,
+    };
+    if let Some(p) = &policy {
         crate::store::check_policy(p)?;
     }
     let root_item_id = match root {
@@ -578,12 +612,12 @@ fn create(
     )?;
     // A policy named at birth (a planner host, say) is kept rather than
     // dropped: a mission is created with the defaults and then given it.
-    match &input.policy {
+    match policy {
         Some(p) => s.update_mission(
             created.id,
             Some(created.version),
             &MissionPatch {
-                policy: Some(p.clone()),
+                policy: Some(p),
                 ..MissionPatch::default()
             },
             &actor(scope),
@@ -606,7 +640,12 @@ fn update(
         ));
     }
     let s = lock(store)?;
-    changeable(&s, scope, id)?;
+    let before = changeable(&s, scope, id)?;
+    // A partial policy changes only the keys it names (w29-1).
+    let policy = match &input.policy {
+        Some(p) => Some(policy_over(Some(&before.policy), p)?),
+        None => None,
+    };
     s.update_mission(
         id,
         args.expected_version.filter(|v| *v != 0),
@@ -620,7 +659,7 @@ fn update(
             done_when: input.done_when.clone(),
             mode: input.mode.clone(),
             level: input.level,
-            policy: input.policy.clone(),
+            policy,
         },
         &actor(scope),
     )

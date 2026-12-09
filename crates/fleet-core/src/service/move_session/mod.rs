@@ -497,6 +497,9 @@ where
                 other => return other,
             }
         }
+        // Review w91-5: what the move would refuse whatever the source is
+        // doing is refused now, not hours later when the wait ends.
+        precheck_wait(&args, &store)?;
         let (guard, deadline, waiting) = wait::begin_wait(&args, store)?;
         let mut now = args;
         now.when = When::Now;
@@ -505,6 +508,37 @@ where
         return Ok(MoveOutcome::Waiting(Box::new(waiting)));
     }
     move_session_with(args, &store, ssh, hooks, opts).await
+}
+
+/// The refusals of [`gather`]'s first step that do not depend on the
+/// source being idle: the store snapshot (same host, a work session with a
+/// worktree, a provisioned target, a twin there, the controller), Control's
+/// own session, a hub without a local host, and the target's environment.
+fn precheck_wait(args: &MoveSessionArgs, store: &Mutex<Store>) -> Result<(), IpcError> {
+    let src = {
+        let s = lock(store)?;
+        let snap = match snapshot(&s, args) {
+            // A login at its limit, or a host off the network, may come
+            // back while it waits.
+            Err(e) if e.code == codes::E_ACCOUNT_LIMIT || e.code == codes::E_HOST_OFFLINE => {
+                return Ok(())
+            }
+            other => other?,
+        };
+        crate::service::operator::refuse_if_operator(
+            &s,
+            &snap.row.host_alias,
+            &snap.row.tmux_name,
+            "move_session",
+        )?;
+        (
+            snap.row.host_alias.clone(),
+            snap.row.project_id,
+            snap.row.id,
+        )
+    };
+    crate::service::hub::ensure_local_allowed(&src.0)?;
+    crate::service::env::check(store, &args.target_host_alias, src.1, Some(src.2))
 }
 
 // ── pure helpers ────────────────────────────────────────────────────────────
@@ -607,6 +641,9 @@ pub fn parse_inspection(stdout: &str) -> Result<SourceState, IpcError> {
     })
 }
 
+/// Porcelain codes of an unmerged (conflicted) entry.
+const UNMERGED: [&str; 7] = ["DD", "AU", "UD", "UA", "DU", "AA", "UU"];
+
 /// The refusals that hold in every mode: an operation in progress, an
 /// unreadable HEAD, a worktree on another branch. Dirty and unpushed work is
 /// not refused here — the carry engine takes it along.
@@ -620,6 +657,45 @@ pub fn carry_verdict(state: &SourceState, branch: &str) -> Result<(), IpcError> 
             ),
         )
         .with_details(serde_json::json!({ "operation": op })));
+    }
+    // Review w91-3: a stash pop, `checkout -m` or `apply --3way` leaves
+    // unmerged entries with no operation file; the snapshot's `write-tree`
+    // fails on them after the target was already written.
+    let paths = |pred: &dyn Fn(&str) -> bool| -> Vec<String> {
+        state
+            .dirty
+            .iter()
+            .filter(|d| pred(&d.status))
+            .take(10)
+            .map(|d| d.path.clone())
+            .collect()
+    };
+    let conflicts = paths(&|st| UNMERGED.contains(&st));
+    if !conflicts.is_empty() {
+        return Err(IpcError::new(
+            codes::E_MOVE_MIDOP,
+            format!(
+                "the source worktree {} has unresolved conflicts in {}; resolve or discard them first",
+                state.worktree,
+                conflicts.join(", ")
+            ),
+        )
+        .with_details(serde_json::json!({ "operation": "conflict" })));
+    }
+    // Review w91-4: `write-tree` leaves intent-to-add entries out of the
+    // index tree, so the target reads them untracked and verify fails.
+    let intent = paths(&|st| st == " A");
+    if !intent.is_empty() {
+        return Err(IpcError::new(
+            codes::E_INVALID_STATE,
+            format!(
+                "{} {} marked intent-to-add (git add -N); `git add` {} or `git reset --` {} first",
+                intent.join(", "),
+                if intent.len() == 1 { "is" } else { "are" },
+                if intent.len() == 1 { "it" } else { "them" },
+                if intent.len() == 1 { "it" } else { "them" },
+            ),
+        ));
     }
     if state.head.is_empty() {
         return Err(IpcError::new(
@@ -1033,6 +1109,18 @@ type InFlight = Mutex<std::collections::HashSet<(usize, i64)>>;
 fn moves_in_flight() -> &'static InFlight {
     static IN_FLIGHT: std::sync::OnceLock<InFlight> = std::sync::OnceLock::new();
     IN_FLIGHT.get_or_init(Default::default)
+}
+
+/// Whether a move of `session_id` is running on this store (review
+/// w91-2): a prompt typed into the source during the carry forks it, so
+/// the deferred queue holds its prompts until the move ends (they are
+/// re-pointed at finalise).
+pub fn move_in_flight(store: &Mutex<Store>, session_id: i64) -> bool {
+    let key = (store as *const Mutex<Store> as usize, session_id);
+    moves_in_flight()
+        .lock()
+        .map(|set| set.contains(&key))
+        .unwrap_or(false)
 }
 
 /// RAII claim on one session's move; released on drop (every exit path).
@@ -3621,12 +3709,16 @@ async fn move_session_inner(
         }
         // Usage (G1): the target's transcript is a whole-line prefix copy of
         // the source's, so its usage cursor starts where the source's stands
-        // and the copied history is not counted twice.
-        if let Err(e) = s.inherit_usage_cursor(
-            row.id,
-            snap.row.id,
-            i64::try_from(copied).unwrap_or(i64::MAX),
-        ) {
+        // and the copied history is not counted twice. A kept source reads
+        // its own unread tail, so the target starts after the copy (review
+        // w17-1).
+        let copied_bytes = i64::try_from(copied).unwrap_or(i64::MAX);
+        let inherited = if args.keep_source {
+            s.start_usage_cursor_after_copy(row.id, snap.row.id, copied_bytes)
+        } else {
+            s.inherit_usage_cursor(row.id, snap.row.id, copied_bytes)
+        };
+        if let Err(e) = inherited {
             tracing::warn!(
                 "move_session: inheriting the usage cursor on {} failed: {e}",
                 row.id
@@ -8533,6 +8625,28 @@ mod tests {
             carry_verdict(&clean, "other").unwrap_err().code,
             codes::E_INVALID_STATE
         );
+
+        // Review w91-3: a stash-pop conflict has no operation file.
+        let popped = parse_inspection(&inspection("UU a.rs\n M b.rs", HEAD, "0")).unwrap();
+        assert_eq!(popped.midop, None);
+        let e = carry_verdict(&popped, "feat").unwrap_err();
+        assert_eq!(e.code, codes::E_MOVE_MIDOP);
+        assert!(
+            e.message.contains("a.rs") && !e.message.contains("b.rs"),
+            "{}",
+            e.message
+        );
+        assert_eq!(e.details.unwrap()["operation"], "conflict");
+
+        // Review w91-4: intent-to-add is refused before anything is written.
+        let ita = parse_inspection(&inspection(" A n.txt", HEAD, "0")).unwrap();
+        let e = carry_verdict(&ita, "feat").unwrap_err();
+        assert_eq!(e.code, codes::E_INVALID_STATE);
+        assert!(
+            e.message.contains("n.txt") && e.message.contains("git add -N"),
+            "{}",
+            e.message
+        );
     }
 
     #[test]
@@ -9838,6 +9952,31 @@ mod tests {
             wait_events(&f).first().map(|(k, _)| k.as_str()),
             Some(wait::EVENT_MOVE_WAITING)
         );
+    }
+
+    /// Review w91-5: a refusal that does not depend on the source being
+    /// idle (here an unprovisioned target) is answered now, not when a wait
+    /// of hours ends.
+    #[tokio::test]
+    async fn the_public_branch_refuses_a_doomed_wait_at_once() {
+        let (f, _bus) = recorded_fixture();
+        set_status(&f, "working");
+        lock(&f.store)
+            .unwrap()
+            .set_host_provisioned("beta", false)
+            .unwrap();
+        let hooks = FakeHooks::new(&f.fake, f.project_id, f.worktree_id);
+        let mut a = args(&f, false);
+        a.when = When::Idle;
+        let started: Started = Default::default();
+        let err = move_or_wait(a, &f.store, &f.fake, &hooks, fast(), |g, a, d| {
+            *started.borrow_mut() = Some((g, a, d));
+        })
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("not provisioned"), "{}", err.message);
+        assert!(started.borrow().is_none(), "no waiter was started");
+        assert!(wait_events(&f).is_empty(), "{:?}", wait_events(&f));
     }
 
     /// I5a: the store said idle (stale), so the move ran — and its own

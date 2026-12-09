@@ -191,6 +191,15 @@
     pointer-events: none;
     animation: startup-out var(--dur-slow) ease-in forwards;
   }
+  /* Reduced motion keeps only a fade, not the full-screen zoom (review w42-6). */
+  :global(:root[data-motion='reduced']) .startup.leaving {
+    animation-name: startup-fade-out;
+  }
+  @keyframes startup-fade-out {
+    to {
+      opacity: 0;
+    }
+  }
   @keyframes startup-out {
     to {
       opacity: 0;

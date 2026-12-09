@@ -229,6 +229,32 @@ pub fn local_day_start_in(at: i64, time_zone: Option<&str>, offset_min: i64) -> 
         .unwrap_or_else(|| local_day_start(at, offset_min))
 }
 
+/// `at` as the person reads it (review w85-7): "2026-12-09 04:00
+/// Europe/Bratislava" in `time_zone` when the tz database knows it, else at
+/// `offset_min` east of UTC ("… UTC+01:00", "… UTC").
+pub fn local_words(at: i64, time_zone: Option<&str>, offset_min: i64) -> String {
+    let (wall, label) = match zone(time_zone).and_then(|tz| wall_of(&tz, at)) {
+        Some(w) => (w, time_zone.unwrap_or_default().trim().to_string()),
+        None => {
+            let label = if offset_min == 0 {
+                "UTC".to_string()
+            } else {
+                let sign = if offset_min < 0 { '-' } else { '+' };
+                let m = offset_min.abs();
+                format!("UTC{sign}{:02}:{:02}", m / 60, m % 60)
+            };
+            (at + offset_min * 60, label)
+        }
+    };
+    let (y, mo, d) = civil_from_days(wall.div_euclid(86_400));
+    let secs = wall.rem_euclid(86_400);
+    format!(
+        "{y:04}-{mo:02}-{d:02} {:02}:{:02} {label}",
+        secs / 3600,
+        secs / 60 % 60
+    )
+}
+
 /// `(year, month 1–12, day 1–31)` of a day number since 1970-01-01
 /// (Howard Hinnant's `civil_from_days`).
 pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
@@ -256,6 +282,20 @@ mod tests {
 
     /// 2026-10-08 00:00 UTC, a Thursday.
     const OCT8: i64 = 1_791_417_600;
+
+    #[test]
+    fn a_held_time_reads_in_the_routine_s_zone() {
+        assert_eq!(
+            local_words(OCT8 + 3600, Some("Europe/Bratislava"), 0),
+            "2026-10-08 03:00 Europe/Bratislava"
+        );
+        assert_eq!(local_words(OCT8, None, 90), "2026-10-08 01:30 UTC+01:30");
+        assert_eq!(local_words(OCT8, None, -300), "2026-10-07 19:00 UTC-05:00");
+        assert_eq!(
+            local_words(OCT8, Some("Nowhere/Else"), 0),
+            "2026-10-08 00:00 UTC"
+        );
+    }
 
     fn at(day_offset: i64, h: i64, m: i64) -> i64 {
         OCT8 + day_offset * 86_400 + h * 3600 + m * 60

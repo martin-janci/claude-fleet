@@ -130,6 +130,23 @@ pub fn plan(
     })
 }
 
+/// Whether this process may re-point `link` (review w13-2): the updater
+/// replaces it through a sibling `.<name>.new`, so its folder must be
+/// writable. An agent installed as root's binary (`/usr/local/bin`) but run
+/// as a user cannot, and without this check it downloaded and unpacked
+/// every release on every pass only to fail at the last step.
+pub fn may_replace(link: &Path, writable: impl Fn(&Path) -> bool) -> bool {
+    link.parent()
+        .map(|d| {
+            if d.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                d
+            }
+        })
+        .is_some_and(writable)
+}
+
 /// `argv[0]` as a path: as given when it names one, else found on `$PATH`.
 /// Not canonicalised: through the update layout it is the symlink, and the
 /// symlink is what must keep being run.
@@ -402,6 +419,22 @@ impl Host for ExecHost {
 
 #[cfg(test)]
 mod tests {
+    /// w13-2: a link in a folder this process cannot write is not ours to
+    /// re-point.
+    #[test]
+    fn a_link_in_a_folder_this_process_cannot_write_is_not_replaced() {
+        let ro = |d: &Path| d != Path::new("/usr/local/bin");
+        assert!(!super::may_replace(
+            Path::new("/usr/local/bin/fleet-agent"),
+            ro
+        ));
+        assert!(super::may_replace(
+            Path::new("/home/a/.local/bin/fleet-agent"),
+            ro
+        ));
+        assert!(super::may_replace(Path::new("fleet-agent"), |d| d == Path::new(".")));
+    }
+
     use super::*;
 
     fn argv(a: &[&str]) -> Vec<OsString> {

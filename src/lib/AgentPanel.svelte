@@ -45,7 +45,7 @@
 
   /** How often a blocked panel asks whether it still is (review w27-1). */
   const BLOCKED_REREAD_MS = 20_000;
-  import { openSettingsAt, requestHostsView, requestNewSessionOnHost } from './app_views';
+  import { openSettingsAt, requestHostsView, requestNewSessionOnHost, settingsOpen } from './app_views';
   import { hosts } from './hosts';
   import { accountByUuid, accountLabel } from './accounts';
   import { openAccount } from './account_pill';
@@ -69,6 +69,7 @@
   import { selectView } from './control_views';
   import type { ChatRef } from './chat_refs';
   import FixCard from './FixCard.svelte';
+  import Loader from './Loader.svelte';
   import { operatorFinding, watchFindings } from './autofix';
   import { onMount } from 'svelte';
 
@@ -350,6 +351,18 @@
       <p class="error" role="alert" data-testid="agent-panel-error">{$operatorError}</p>
     {/if}
    </div>
+  {:else if !session && ($operatorState === 'waking' || $operatorState === 'unknown')}
+    <!-- Reading or waking the agent: say so rather than leave the centre
+         blank (review w44-2). -->
+    <div class="blocked-state" data-testid="agent-waiting">
+      <Loader
+        name="orbit"
+        size={32}
+        label={$operatorState === 'waking' ? 'Waking the agent…' : 'Reading the agent…'}
+        testid="agent-waiting-loader"
+      />
+      <p class="blocked">{$operatorState === 'waking' ? 'Waking the agent…' : 'Reading the agent…'}</p>
+    </div>
   {:else if session}
     <!-- `blockWhileBusy` is the gate the sheet's own composer had before it
          was deleted (`busy = statusNote !== null` at v0.2.35) and lost in
@@ -359,7 +372,7 @@
          the line as a "queued · cancel" chip until the turn ends (F4). -->
     <ConversationPanel
       {session}
-      visible={true}
+      visible={!$settingsOpen}
       promptPrefix={ctx?.prefix ?? null}
       blockWhileBusy={true}
       autoContinue={true}

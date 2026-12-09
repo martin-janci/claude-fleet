@@ -367,9 +367,10 @@ impl OverLimit {
         }
     }
 
-    /// [`Self::reason`] without what it means for the next run: the login,
-    /// how far past the line it is, and when it resets.
-    pub fn state(&self) -> String {
+    /// Whose limit it is, the words [`Self::reason`] starts with: "profile
+    /// work on mac (ada@x)", or "the account of …" for a daily limit. It
+    /// holds still while the usage numbers after it move (w69-2).
+    pub fn subject(&self) -> String {
         let who = match &self.login.profile {
             Some(p) => format!("profile {p} on {}", self.host_alias),
             None => format!("{}'s own login", self.host_alias),
@@ -378,8 +379,19 @@ impl OverLimit {
             Some(e) => format!("{who} ({e})"),
             None => who,
         };
+        if self.daily.is_some() {
+            format!("the account of {who}")
+        } else {
+            who
+        }
+    }
+
+    /// [`Self::reason`] without what it means for the next run: the login,
+    /// how far past the line it is, and when it resets.
+    pub fn state(&self) -> String {
+        let who = self.subject();
         if let Some(d) = &self.daily {
-            return format!("the account of {who} {}", d.reason());
+            return format!("{who} {}", d.reason());
         }
         let reset = match self.resets_at {
             Some(at) => format!(" · resets {}", utc_stamp(at)),
@@ -495,7 +507,7 @@ pub fn daily_limit_hit(
 /// Refuse a start under the login `profile` on `host_alias` whose account
 /// spent its daily limit today (`E_ACCOUNT_LIMIT`). Unlike
 /// [`refuse_over_limit`] a person cannot start anyway: the limit is the
-/// person's own cap, raised or cleared on the Accounts page. A login with
+/// person's own cap, raised or cleared through `add_account` (review w49-1). A login with
 /// no account or no limit is never refused.
 pub fn refuse_over_daily_limit(
     s: &Store,
@@ -523,7 +535,9 @@ pub fn refuse_over_daily_limit(
     Err(IpcError::new(
         codes::E_ACCOUNT_LIMIT,
         format!(
-            "the account of {who} {}; raise or clear the limit on the Accounts page",
+            "the account of {who} {}; it resets at 00:00 UTC. To raise or clear the limit, \
+             add the key to that profile again with a new daily limit (+ Add account → API key), \
+             or ask Control to set it (add_account daily_limit)",
             hit.reason()
         ),
     )
@@ -1124,9 +1138,7 @@ pub fn check_account_headroom(
     now: i64,
 ) -> Result<Headroom, IpcError> {
     let ((host, pause_at, accounts), forbidden, flagged) = {
-        let s = store
-            .lock()
-            .map_err(|_| IpcError::new(codes::E_INTERNAL, "store lock poisoned"))?;
+        let s = crate::ipc_error::lock(store)?;
         (
             host_and_line(&s, args)?,
             crate::service::project_accounts::forbidden_accounts_on(
@@ -1163,9 +1175,7 @@ pub fn served_check_account_headroom(
     store: &Mutex<Store>,
     now: i64,
 ) -> Result<Headroom, IpcError> {
-    let s = store
-        .lock()
-        .map_err(|_| IpcError::new(codes::E_INTERNAL, "store lock poisoned"))?;
+    let s = crate::ipc_error::lock(store)?;
     let (host, pause_at, _) = host_and_line(&s, args)?;
     let forbidden = crate::service::project_accounts::forbidden_accounts_on(
         &s,

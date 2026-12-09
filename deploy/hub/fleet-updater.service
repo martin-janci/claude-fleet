@@ -17,6 +17,11 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 WorkingDirectory=/opt/fleet-hub
+# update_now's trigger goes first (w77-3): a pass that fails before taking it
+# would leave it, and fleet-updater.path would restart this unit until
+# systemd's start limit disables the path for good. Same path as the .path
+# unit's PathExists=.
+ExecStartPre=-/bin/rm -f /var/lib/docker/volumes/fleet-hub_hub-data/_data/update-now
 ExecStart=/usr/bin/docker compose --profile auto-update run --rm --no-deps updater once
 # A pass that installs waits for readiness and the soak; give it room.
 TimeoutStartSec=30min

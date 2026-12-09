@@ -219,8 +219,11 @@ fn tidy_sessions_reads_status_pr_tasks_and_protections() {
     assert!(tb.open_tasks, "the worker of an open task");
 }
 
-/// The merged-PR signal `tidy_sessions` already reads (work graph M7)
-/// stamps the linked local item `done`, once — see `Store::stamp_derived_done`.
+/// A merged-PR signal stamps the linked local item `done` where it CHANGES
+/// (`Store::set_pr_signals`), once — see `Store::stamp_derived_done`. A
+/// `tidy_sessions` read never stamps (review w84-1): a stored MERGED signal
+/// outlives the merge for as long as the session sits on its branch, so a
+/// read would mark work named on the session after the merge `done`.
 #[test]
 fn a_merged_pr_stamps_its_linked_local_item_done() {
     let s = Store::open_in_memory().unwrap();
@@ -235,7 +238,16 @@ fn a_merged_pr_stamps_its_linked_local_item_done() {
             [sid],
         )
         .unwrap();
-    s.tidy_sessions().unwrap();
+    let all = s.tidy_sessions().unwrap();
+    assert!(all.iter().any(|t| t.row.id == sid && t.pr_merged));
+    let row = s.get_work_item(item.id).unwrap().unwrap();
+    assert_eq!(row.status_category, "todo", "a read stamps nothing");
+    // The signal arriving stamps it.
+    s.conn
+        .execute("UPDATE sessions SET pr_signals = NULL WHERE id = ?1", [sid])
+        .unwrap();
+    s.set_pr_signals("h", "dev", Some(r#"{"head":"x","state":"MERGED"}"#))
+        .unwrap();
     let row = s.get_work_item(item.id).unwrap().unwrap();
     assert_eq!(row.status_category, "done");
     assert_eq!(row.status_set_by.as_deref(), Some("derived"));

@@ -64,6 +64,25 @@ pub fn pick_host(
     scope: &OrgScope,
     wanted: Option<&str>,
 ) -> Result<String, IpcError> {
+    pick_host_for(hosts, scope, wanted, None)
+}
+
+/// PURE: [`pick_host`] for a task of a project filed under `project`
+/// (`Some(org)`; `Some(None)` an unassigned project; `None` no project
+/// named). An org's text never leaves the org (review w18-3): with a
+/// project of org O only O's hosts draft; with none, an unassigned host,
+/// or the hosts of the one org every usable host is in, and otherwise the
+/// caller is asked to pick a project or a host rather than cross an org.
+pub fn pick_host_for(
+    hosts: &[(HostRow, Option<i64>)],
+    scope: &OrgScope,
+    wanted: Option<&str>,
+    project: Option<Option<i64>>,
+) -> Result<String, IpcError> {
+    let fits_project = |org: Option<i64>| match project {
+        Some(Some(p)) => org == Some(p),
+        _ => true,
+    };
     let within = |h: &HostRow, org: Option<i64>| match scope {
         // This is the org boundary, not a privacy fence: the notes are the
         // caller's own and nothing of a session or an item is read, so the
@@ -73,19 +92,43 @@ pub fn pick_host(
         OrgScope::Org { org: bound, .. } => org == Some(*bound),
         OrgScope::Host { alias, .. } => h.alias == *alias,
     };
-    let mut usable = hosts
+    let candidates: Vec<(&str, Option<i64>)> = hosts
         .iter()
-        .filter(|(h, org)| h.reachable && within(h, *org))
-        .map(|(h, _)| h.alias.as_str());
+        .filter(|(h, org)| h.reachable && within(h, *org) && fits_project(*org))
+        .map(|(h, org)| (h.alias.as_str(), *org))
+        .collect();
     if let Some(w) = wanted {
-        return usable.find(|a| *a == w).map(str::to_string).ok_or_else(|| {
-            IpcError::new(
-                codes::E_NOTFOUND,
-                format!("no reachable host {w:?} to draft a title on"),
-            )
-        });
+        return candidates
+            .iter()
+            .find(|(a, _)| *a == w)
+            .map(|(a, _)| (*a).to_string())
+            .ok_or_else(|| {
+                IpcError::new(
+                    codes::E_NOTFOUND,
+                    format!("no reachable host {w:?} to draft a title on"),
+                )
+            });
     }
-    let mut usable: Vec<&str> = usable.collect();
+    let orgs: std::collections::BTreeSet<Option<i64>> =
+        candidates.iter().map(|(_, o)| *o).collect();
+    let mut usable: Vec<&str> = if project.is_none() && orgs.len() > 1 {
+        // No project: an unassigned host, never one org's over another's.
+        let free: Vec<&str> = candidates
+            .iter()
+            .filter(|(_, o)| o.is_none())
+            .map(|(a, _)| *a)
+            .collect();
+        if free.is_empty() {
+            return Err(IpcError::new(
+                codes::E_INVALID,
+                "pick a project or a host to draft the title on: this fleet's hosts \
+                 belong to different orgs",
+            ));
+        }
+        free
+    } else {
+        candidates.iter().map(|(a, _)| *a).collect()
+    };
     usable.sort_unstable();
     usable
         .iter()
@@ -166,6 +209,7 @@ pub async fn draft_title(
     exec: &dyn SshExec,
     notes: &str,
     wanted_host: Option<&str>,
+    project_id: Option<i64>,
     scope: &OrgScope,
 ) -> Result<TitleDraft, IpcError> {
     if notes.trim().is_empty() {
@@ -189,7 +233,8 @@ pub async fn draft_title(
             let org = s.host_org(&h.alias)?;
             hosts.push((h, org));
         }
-        let host = pick_host(&hosts, scope, wanted_host)?;
+        let project = project_id.map(|p| s.project_org(p)).transpose()?;
+        let host = pick_host_for(&hosts, scope, wanted_host, project)?;
         // The host's own login: no project forbids it, but a spent daily
         // limit or a known sign-out stops it (review w09-7).
         crate::service::run_login::refuse(&s, None, &host, None, crate::store::now_unix())?;

@@ -159,19 +159,11 @@
         },
         {
           "type": "field",
-          "key": "accounts.pause_at",
-          "when": {
-            "key": "usage.enabled",
-            "truthy": true
-          }
+          "key": "accounts.pause_at"
         },
         {
           "type": "field",
-          "key": "accounts.auto_switch",
-          "when": {
-            "key": "usage.enabled",
-            "truthy": true
-          }
+          "key": "accounts.auto_switch"
         },
         {
           "type": "field",

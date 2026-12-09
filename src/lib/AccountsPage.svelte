@@ -59,6 +59,7 @@
   import LimitActions from './LimitActions.svelte';
   import AccountNickname from './AccountNickname.svelte';
   import AccountProjects from './AccountProjects.svelte';
+  import DailyLimitEditor from './DailyLimitEditor.svelte';
   import { dayLabel, loginCardText, loginShellCommand } from './control_escalations';
   import { copyText } from './clipboard';
   import { push } from './toasts';
@@ -233,12 +234,14 @@
     const parts = [
       r.moved > 0 ? `Switched ${r.moved} session${r.moved === 1 ? '' : 's'}` : 'Nothing switched',
       r.nowhere > 0 ? `${r.nowhere} with no other login that has room` : '',
-      r.failed > 0 ? `${r.failed} failed` : '',
+      r.failed > 0 ? `${r.failed} failed (${r.failures[0].row.tmux_name}: ${r.failures[0].why})` : '',
     ].filter(Boolean);
     push({ message: parts.join(' · '), kind: r.failed > 0 ? 'error' : r.moved > 0 ? 'success' : 'info' });
   }
   const nicknameBlocked = $derived(hubActionBlocked('set_account_nickname', $hubStatus, $hubConnection));
   const projectsBlocked = $derived(hubActionBlocked('set_account_projects', $hubStatus, $hubConnection));
+  // The daily limit is an `add_account` call (review w99-5).
+  const dailyLimitBlocked = $derived(hubActionBlocked('add_account', $hubStatus, $hubConnection));
   // Review 2026-11-03 D3: on a paired desktop usage is read by the hub, so
   // Refresh would only raise an error, and this app keeps no history.
   const refreshBlocked = $derived(hubActionBlocked('refresh_account_usage', $hubStatus, $hubConnection));
@@ -669,6 +672,17 @@
           {#if spend && (spend.get(a.uuid) ?? 0) > 0}
             <div class="sub" data-testid="account-spend">{spendText(a.uuid)} today (UTC)</div>
           {/if}
+          {#if a.uuid.startsWith('apikey-')}
+            <!-- The limit a spent-limit refusal sends the person here to change (review w49-1). -->
+            {@const keyLogin = a.logins.find((l) => l.profile)}
+            {#if keyLogin?.profile}
+              <DailyLimitEditor
+                host={keyLogin.host}
+                profile={keyLogin.profile}
+                blocked={dailyLimitBlocked}
+              />
+            {/if}
+          {/if}
 
           {#each ['5h', 'weekly'] as const as kind (kind)}
             {@const w = windowView(a, kind)}
@@ -816,7 +830,10 @@
               {/each}
             </ul>
           {/if}
-          {#if onlyPaused}
+          {#if onlyPaused && $attentionFacts?.limited_accounts?.[a.uuid] != null}
+            <!-- Routines meet only the account's own window, never a model's
+                 weekly one: say nothing about them for a model-only pause
+                 (review w49-5). -->
             {@const held = routinesRunningAs(a.uuid, routines, $hosts)}
             {#if held.length > 0}
               <ul class="rows" data-testid="account-paused-routines">

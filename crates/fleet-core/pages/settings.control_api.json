@@ -73,11 +73,7 @@
         },
         {
           "type": "field",
-          "key": "control.follow_quiet_hours",
-          "when": {
-            "key": "control.react_to_events",
-            "truthy": true
-          }
+          "key": "control.follow_quiet_hours"
         },
         {
           "type": "field",

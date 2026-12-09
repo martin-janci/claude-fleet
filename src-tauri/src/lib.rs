@@ -78,6 +78,8 @@ pub fn run() {
     // Steps 1 and 2 are Unix-only: Windows has no login shell to ask, and a
     // Git Bash `$SHELL` would hand back a POSIX-style PATH that breaks every
     // spawn.
+    #[cfg(target_os = "linux")]
+    bootstrap::env::drop_leaked_appimage_env();
     #[cfg(unix)]
     {
         if !env_looks_complete() {

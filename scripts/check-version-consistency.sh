@@ -304,7 +304,7 @@ else
       printf '  WRONG %-32s %s\n' "$file" "dtolnay/rust-toolchain@$ref"
       problem "$file installs dtolnay/rust-toolchain@$ref, expected @$TOOLCHAIN (rust-toolchain.toml)"
     fi
-  done < <(grep -oH 'dtolnay/rust-toolchain@[^[:space:]]*' .github/workflows/*.yml || true)
+  done < <(grep -oH 'dtolnay/rust-toolchain@[^[:space:]]*' .github/workflows/*.yml .github/actions/*/action.yml || true)
   for dockerfile in crates/fleet-hub/Dockerfile crates/fleet-updater/Dockerfile; do
     IMAGE="$(sed -n 's/^FROM rust:\([^ ]*\)-bookworm.*/\1/p' "$dockerfile")"
     if [[ "$IMAGE" == "$TOOLCHAIN" ]]; then

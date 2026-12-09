@@ -792,8 +792,11 @@ export const fleetBlocked = derived(fleetsStore, ($fleets) => (fleet: string | n
 
 export async function fleetKillSession(fleet: string, s: SessionRow): Promise<Result<number>> {
   const r = await fleetCmd<number>('kill_session', fleet, { args: { host_alias: s.host_alias, name: s.tmux_name } });
-  if (r.ok) patchRows(fleet, (rows) => dropSession(fleet, rows, s.id), ['sessions']);
-  return r;
+  // The kill went through and only the hub's reconcile after it failed: the
+  // session is gone, as the primary's `killSession` reads it (review w90-6).
+  const landed = !r.ok && (r.error.details as { kill_landed?: unknown } | null | undefined)?.kill_landed === true;
+  if (r.ok || landed) patchRows(fleet, (rows) => dropSession(fleet, rows, s.id), ['sessions']);
+  return landed ? { ok: true, value: s.id } : r;
 }
 
 export async function fleetRenameSession(fleet: string, s: SessionRow, name: string): Promise<Result<SessionRow>> {
@@ -1138,6 +1141,12 @@ export function shq(s: string): string {
   return /^[A-Za-z0-9_.@%+:,/-][A-Za-z0-9_.@%+=:,/-]*$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
+/** The hub's own host-alias rule (`validate::host_alias_syntax`): letters,
+ *  digits, `.`, `_` and `-`, never a leading `-`. */
+export function isHostAliasSyntax(alias: string): boolean {
+  return alias.length > 0 && alias.length <= 255 && /^[A-Za-z0-9._][A-Za-z0-9._-]*$/.test(alias);
+}
+
 /** The command that attaches to an extra fleet's session from this machine.
  *  Works where this machine's ssh knows the host alias (design: Risks). The
  *  remote command is one quoted word: ssh hands it to the remote shell,
@@ -1152,6 +1161,11 @@ export function fleetAttachCommand(s: Pick<SessionRow, 'host_alias' | 'tmux_name
  *  machine's tmux (a different session that may share the name, typed into
  *  blind) and the copied `ssh -t local …` reaches nothing. */
 export function fleetAttachRefusal(s: Pick<SessionRow, 'host_alias'>): string | null {
+  // Another operator's hub names the alias: one that is not a plain alias
+  // (`-oProxyCommand=…`) would be an option to this machine's ssh when the
+  // copied command is pasted (review w12-2). `validate::host_alias_syntax`.
+  if (!isHostAliasSyntax(s.host_alias))
+    return `That hub names this session's host "${s.host_alias}", which is not a host alias this machine's ssh can be given, so it cannot be attached from here: use the Conversation and Snapshot tabs.`;
   // `wsl-<distro>` is the same hazard: `pty_open` resolves it to THIS
   // desktop's WSL distribution when it has one by that name (review w01-9).
   if (/^wsl-/.test(s.host_alias))
@@ -1222,6 +1236,29 @@ export function fleetTrouble(f: Pick<FleetInfo, 'connection' | 'unavailable' | '
 /** The fleet colours, mirroring `backend::fleets::PALETTE` (`fleets.test.ts`
  *  holds the two together). The first is the primary's. */
 export const FLEET_PALETTE = ['#5b8def', '#e8833a', '#3fb27f', '#c95fd1', '#d4b13c', '#e05a6d'] as const;
+
+/** Text for a label filled with a fleet's colour: white or dark ink, by
+ *  which reads better on it (WCAG ratio). `--accent-fg` is solved against
+ *  the accent, not the fleet colour, and was 2:1 on some (review w60-5). */
+export function fleetInk(color: string): string {
+  const y = hexLuminance(color);
+  if (y == null) return 'var(--fg)';
+  const inkY = hexLuminance(FLEET_INK) ?? 0;
+  return 1.05 / (y + 0.05) >= (y + 0.05) / (inkY + 0.05) ? '#ffffff' : FLEET_INK;
+}
+export const FLEET_INK = '#0b0f17';
+
+/** WCAG relative luminance of a `#rrggbb` colour; null for anything else. */
+export function hexLuminance(color: string): number | null {
+  const m = /^#?([0-9a-f]{6})$/i.exec(color.trim());
+  if (!m) return null;
+  const n = parseInt(m[1], 16);
+  const lin = (c: number) => {
+    const v = c / 255;
+    return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * lin((n >> 16) & 255) + 0.7152 * lin((n >> 8) & 255) + 0.0722 * lin(n & 255);
+}
 
 /** The colour the backend gives a fleet added without one
  *  (`backend::fleets::next_color`): the first extra colour no extra fleet

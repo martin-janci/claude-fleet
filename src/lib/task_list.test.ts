@@ -49,6 +49,13 @@ describe('groupTasksByStatus', () => {
     expect(s.done.map((n) => n.task.task_id)).toEqual(['item:1']);
   });
 
+  it('a sessionless task marked Done today is under Done (review w47-1)', () => {
+    const fresh = task({ task_id: 'item:5', status_category: 'done', counts: { active: 0, ended: 0, suggested: 0 }, last_activity_at: null, updated_at: NOW - 5 });
+    expect(groupTasksByStatus([fresh], NOW).done.map((n) => n.task.task_id)).toEqual(['item:5']);
+    const board = groupTasksForBoard([fresh], NOW);
+    expect(board.doneHidden).toBe(0);
+  });
+
   it('nests native children under a listed parent, else lists them alone', () => {
     const s = groupTasksByStatus(
       [

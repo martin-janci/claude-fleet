@@ -355,6 +355,44 @@ fn the_log_folds_its_oldest_rows_into_one_digest() {
     assert_eq!(v["kinds"]["task_done"], 2);
 }
 
+/// Review w27-3: a command's once-only row (here a grant's access check)
+/// is never folded into the digest, however many events follow it.
+#[test]
+fn the_fold_keeps_decision_rows() {
+    let s = store();
+    let m = mission(&s, "m", None);
+    s.record_mission_event(
+        m.id,
+        &NewMissionEvent {
+            kind: "access_check",
+            actor: "fleet",
+            decision_id: Some("access:1"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for _ in 0..MISSION_EVENT_CAP + 2 {
+        s.record_mission_event(
+            m.id,
+            &NewMissionEvent {
+                kind: "refused",
+                actor: "fleet",
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    let kept: i64 = s
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM orchestration_events WHERE decision_id = 'access:1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, 1);
+}
+
 /// Lanes design §2.3: how a mission's tasks run is `item` or `lane`, a
 /// relay after 1 to 20 tasks, and it changes only while the mission is not
 /// running.

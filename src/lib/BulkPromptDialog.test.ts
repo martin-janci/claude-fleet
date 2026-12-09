@@ -106,4 +106,20 @@ describe('BulkPromptDialog', () => {
     expect(screen.getByTestId('bulk-sent-1')).toBeTruthy();
     expect(screen.getByTestId('bulk-sent-3')).toBeTruthy();
   });
+
+  it('a send that may have gone in is not in the blanket Retry, only its own Send again (review w35-3)', async () => {
+    vi.mocked(invoke).mockImplementation(async (cmd: string, a?: unknown) => {
+      const id = (a as { args: { session_id: number } }).args.session_id;
+      if (cmd !== 'queue_prompt') return null;
+      if (id === 2) throw { code: 'E_SSH_TIMEOUT', message: 'timed out' };
+      return { session_id: id, delivered: true };
+    });
+    render(BulkPromptDialog, { props: { targets: [idle, busy], onClose: vi.fn() } });
+    await settle();
+    await fireEvent.input(screen.getByTestId('bulk-prompt-textarea'), { target: { value: 'rebase' } });
+    await fireEvent.click(screen.getByTestId('bulk-prompt-send'));
+    await waitFor(() => expect(screen.getByTestId('bulk-unsure-2')).toBeTruthy());
+    expect(screen.getByTestId('bulk-prompt-send')).toHaveTextContent('Done');
+    expect(screen.getByTestId('bulk-send-again-2')).toBeTruthy();
+  });
 });

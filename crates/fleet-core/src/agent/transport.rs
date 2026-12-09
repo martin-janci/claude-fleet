@@ -1183,8 +1183,10 @@ mod tests {
         ] {
             assert_eq!(code, codes::E_AGENT_OFFLINE);
         }
+        // Against the calls' own wall clock, not a scheduler's half second
+        // (w68-9).
         assert!(
-            started.elapsed() < Duration::from_millis(500),
+            started.elapsed() < Duration::from_secs(5),
             "seven offline calls took {:?} — they are waiting, not failing",
             started.elapsed()
         );

@@ -1208,6 +1208,18 @@ impl<C: SshExec> RemoteTmux<C> {
             )
             .await
     }
+
+    /// [`Self::remote_sh`] for a caller that reads any failure as tmux's:
+    /// ssh exiting 255 (the host was never reached) is `E_SSH` here, so it
+    /// does not reach the UI as `E_TMUX` with ssh's raw stderr. Probes that
+    /// map every failure to `None` / empty keep calling `remote_sh`.
+    async fn remote_sh_reached(&self, script: &str) -> Result<std::process::Output, IpcError> {
+        let out = self.remote_sh(script).await?;
+        match crate::ssh::host_unreached(&self.host, &out) {
+            Some(e) => Err(e),
+            None => Ok(out),
+        }
+    }
 }
 
 /// The wall clock for a local probe or script ([`LocalTmux`]): the same
@@ -1394,7 +1406,7 @@ impl<C: SshExec> TmuxExec for RemoteTmux<C> {
     }
     async fn list_sessions(&self) -> Result<Vec<TmuxSession>, IpcError> {
         let script = format!("tmux list-sessions -F '{SESSIONS_FORMAT}' 2>&1");
-        let output = self.remote_sh(&script).await?;
+        let output = self.remote_sh_reached(&script).await?;
         let combined = String::from_utf8_lossy(&output.stdout).into_owned();
         if output.status.success() {
             return parse_sessions_checked(&combined);
@@ -1427,7 +1439,7 @@ impl<C: SshExec> TmuxExec for RemoteTmux<C> {
         }
         script.push(' ');
         script.push_str(&quote(pane_cmd));
-        let output = self.remote_sh(&script).await?;
+        let output = self.remote_sh_reached(&script).await?;
         if output.status.success() {
             Ok(())
         } else {
@@ -1439,12 +1451,12 @@ impl<C: SshExec> TmuxExec for RemoteTmux<C> {
     }
 
     async fn run_script(&self, script: &str) -> Result<std::process::Output, IpcError> {
-        self.remote_sh(script).await
+        self.remote_sh_reached(script).await
     }
 
     async fn kill_session(&self, name: &str) -> Result<(), IpcError> {
         let script = format!("tmux kill-session -t {}", quote(&exact_session(name)));
-        let output = self.remote_sh(&script).await?;
+        let output = self.remote_sh_reached(&script).await?;
         if output.status.success() {
             Ok(())
         } else {
@@ -1477,7 +1489,7 @@ impl<C: SshExec> TmuxExec for RemoteTmux<C> {
             quote(&exact_session(old)),
             quote(trimmed)
         );
-        let output = self.remote_sh(&script).await?;
+        let output = self.remote_sh_reached(&script).await?;
         if output.status.success() {
             Ok(())
         } else {
@@ -1494,7 +1506,7 @@ impl<C: SshExec> TmuxExec for RemoteTmux<C> {
             quote(&exact_pane(name)),
             quote(pane_cmd)
         );
-        let output = self.remote_sh(&script).await?;
+        let output = self.remote_sh_reached(&script).await?;
         if output.status.success() {
             Ok(())
         } else {
@@ -1512,7 +1524,7 @@ impl<C: SshExec> TmuxExec for RemoteTmux<C> {
         pane_cmd: &str,
     ) -> Result<(), IpcError> {
         let script = respawn_pane_in_script(name, cwd, pane_cmd);
-        let output = self.remote_sh(&script).await?;
+        let output = self.remote_sh_reached(&script).await?;
         if output.status.success() {
             Ok(())
         } else {
@@ -1636,8 +1648,16 @@ impl<C: SshExec> TmuxExec for RemoteTmux<C> {
                     Ok(snap) => snap,
                     Err(e) => {
                         let stderr = String::from_utf8_lossy(&out.stderr);
+                        // Exit 255 is ssh's own failure: name its kind and
+                        // ssh's last line (w33-1), never the `@@@` banner a
+                        // changed key opens with, nor a parse error about
+                        // output that was never the probe's.
                         let why = if out.status.success() {
                             e.message
+                        } else if let Some(line) =
+                            crate::ssh_diag::failure_line(out.status.code(), &stderr)
+                        {
+                            line
                         } else {
                             format!("{} ({})", stderr.trim(), e.message)
                         };
@@ -1843,10 +1863,24 @@ impl NamedKey {
 /// pattern, so a key aimed at a dead/renamed session could otherwise land on
 /// an unrelated one whose name merely starts with it.
 pub fn send_named_key(tmux_name: &str, key: NamedKey) -> String {
+    let t = quote(&exact_pane(tmux_name));
     format!(
-        "tmux send-keys -t {} {}",
-        quote(&exact_pane(tmux_name)),
+        "{}tmux send-keys -t {t} {}",
+        leave_pane_mode(&t),
         key.tmux_name()
+    )
+}
+
+/// Shell prefix that takes the pane `target` (already shell-quoted, or a
+/// `"$t"` expansion) out of copy mode or any other pane mode before keys are
+/// typed (review w37-1). In a mode, `paste-buffer -p` sends no bracketed
+/// paste and `send-keys` feeds the mode's key table: a prompt's Enter, a
+/// dialog digit or Escape is eaten while the send reports success. A person
+/// who scrolled up in the Terminal tab leaves the pane in copy mode.
+pub fn leave_pane_mode(target: &str) -> String {
+    format!(
+        "if [ \"$(tmux display-message -p -t {target} '#{{pane_in_mode}}' 2>/dev/null)\" = 1 ]; \
+         then tmux send-keys -t {target} -X cancel 2>/dev/null; fi; "
     )
 }
 
@@ -4126,6 +4160,64 @@ mod tests {
         assert_eq!(utc, run("America/Los_Angeles").await);
     }
 
+    /// ssh exiting 255 (the host was never reached) is a transport failure:
+    /// every remote tmux call that reports a failure says `E_SSH`, never
+    /// `E_TMUX` with ssh's raw line; a tmux failure on a reached host stays
+    /// `E_TMUX`.
+    #[tokio::test]
+    async fn a_remote_tmux_call_to_an_unreached_host_is_e_ssh_not_e_tmux() {
+        use crate::ssh_fake::{FakeSsh, Match, Reply};
+        let fake = FakeSsh::new();
+        fake.unreachable("h");
+        let t = RemoteTmux {
+            client: fake.clone(),
+            host: "h".to_string(),
+        };
+        let cwd = std::path::Path::new("/tmp");
+        let errs = [
+            (
+                "list_sessions",
+                t.list_sessions().await.map(|_| ()).unwrap_err(),
+            ),
+            (
+                "new_session",
+                t.new_session("s", cwd, "claude").await.unwrap_err(),
+            ),
+            ("kill_session", t.kill_session("s").await.unwrap_err()),
+            (
+                "rename_session",
+                t.rename_session("s", "t").await.unwrap_err(),
+            ),
+            (
+                "restart_session",
+                t.restart_session("s", "claude").await.unwrap_err(),
+            ),
+            (
+                "respawn_pane_in",
+                t.respawn_pane_in("s", cwd, "claude").await.unwrap_err(),
+            ),
+            ("run_script", t.run_script("true").await.unwrap_err()),
+        ];
+        for (call, e) in errs {
+            assert_eq!(e.code, codes::E_SSH, "{call}: {e:?}");
+            assert!(
+                e.message.contains("No route to host"),
+                "{call}: {}",
+                e.message
+            );
+        }
+
+        let fake = FakeSsh::new();
+        fake.on(Match::Any, Reply::fail(1, "can't find session: s"));
+        let t = RemoteTmux {
+            client: fake.clone(),
+            host: "h".to_string(),
+        };
+        assert_eq!(t.kill_session("s").await.unwrap_err().code, codes::E_TMUX);
+        let out = t.run_script("tmux x").await.unwrap();
+        assert_eq!(out.status.code(), Some(1));
+    }
+
     #[tokio::test]
     async fn remote_read_oauth_account_parses_json_and_is_none_when_it_cannot_tell() {
         use crate::ssh_fake::{FakeSsh, Match, Reply};
@@ -4278,7 +4370,8 @@ mod tests {
         assert_eq!(
             send_named_key("my session", NamedKey::Escape),
             format!(
-                "tmux send-keys -t {} Escape",
+                "{}tmux send-keys -t {} Escape",
+                leave_pane_mode(&crate::shell::quote(&exact_pane("my session"))),
                 crate::shell::quote(&exact_pane("my session"))
             )
         );
@@ -4310,7 +4403,8 @@ mod tests {
             assert_eq!(
                 send_named_key("s", key),
                 format!(
-                    "tmux send-keys -t {} {name}",
+                    "{}tmux send-keys -t {} {name}",
+                    leave_pane_mode(&crate::shell::quote(&exact_pane("s"))),
                     crate::shell::quote(&exact_pane("s"))
                 )
             );
@@ -4364,7 +4458,8 @@ mod tests {
         assert_eq!(
             send_named_key("my session", NamedKey::parse("3").expect("3")),
             format!(
-                "tmux send-keys -t {} 3",
+                "{}tmux send-keys -t {} 3",
+                leave_pane_mode(&crate::shell::quote(&exact_pane("my session"))),
                 crate::shell::quote(&exact_pane("my session"))
             )
         );

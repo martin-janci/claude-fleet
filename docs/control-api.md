@@ -1158,8 +1158,9 @@ Index by area (names only; see the reference for details):
   Guards (gap plan G3.8, migration 159), all optional in `save`:
   `time_zone` (the IANA zone the cron line is read in: the schedule runs
   in it, daylight saving included, when the bundled tz database knows it,
-  else at `utc_offset_min`; a `save` without it clears it, since `save`
-  replaces every field), `run_max_secs` (60 to 21600: a run still going after
+  else at `utc_offset_min`; a change that leaves `time_zone` or
+  `utc_offset_min` out keeps the routine's own, and `time_zone: ""` clears
+  the zone), `run_max_secs` (60 to 21600: a run still going after
   it has its turn stopped with Escape and fails), `fallback_host` (a host
   of the same org that takes a run when its host is unreachable, its login
   is past `accounts.pause_at`, or its start failed; the run's `host_alias`

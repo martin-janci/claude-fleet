@@ -125,8 +125,9 @@ fn stdio_script(entry: &Value, last: Value, secs: u64) -> Result<String, String>
     Ok(format!(
         "{exports}out=$(mktemp) || exit 1\n\
          trap 'rm -f \"$out\"' EXIT\n\
+         t=''; if command -v timeout >/dev/null 2>&1; then t='timeout {kill}'; elif command -v gtimeout >/dev/null 2>&1; then t='gtimeout {kill}'; fi\n\
          {{ printf '%s\\n' {msgs}; i=0; while [ $i -lt {t} ] && ! grep -Eq '\"id\": ?{LIST_ID}[,}}]' \"$out\"; do sleep 1; i=$((i+1)); done; }} \
-         | timeout {kill} {argv} > \"$out\" 2>/dev/null\n\
+         | $t {argv} > \"$out\" 2>/dev/null\n\
          grep -E '\"id\": ?{LIST_ID}[,}}]' \"$out\" | head -n1\n",
         msgs = lines.join(" "),
         t = secs,
@@ -258,7 +259,10 @@ mod tests {
             s.starts_with("export GRAYLOG_API_TOKEN='t'\\''ok'\n"),
             "{s}"
         );
-        assert!(s.contains("timeout 35 'node' '/opt/sa/index.js'"), "{s}");
+        // w79-2: stock macOS has no `timeout`; the script guards it.
+        assert!(s.contains("t='timeout 35'"), "{s}");
+        assert!(s.contains("command -v timeout"), "{s}");
+        assert!(s.contains("| $t 'node' '/opt/sa/index.js'"), "{s}");
         assert!(s.contains(r#""method":"tools/list""#));
         assert!(!launcher().contains("t'ok") && !launcher().contains("GRAYLOG"));
         assert!(script(&json!({ "command": "x", "env": { "A B": "c" } })).is_err());

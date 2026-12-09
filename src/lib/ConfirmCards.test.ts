@@ -317,13 +317,34 @@ describe('a multi-step plan is one card', () => {
     expect(get(confirmQueue).map((r) => r.nonce)).toEqual(['n-op', 'n-move']);
   });
 
+  // Review w04-1: a step the hub no longer held (expired, denied on the
+  // phone) stops the ones after it too.
+  it('Confirm stops at a step the hub answered was not recorded', async () => {
+    await mountBoth();
+    await emit('mcp:confirm-required', KILL);
+    await emit('mcp:confirm-required', MOVE);
+    await tick();
+    const base = inv.getMockImplementation() as (cmd: string, raw?: unknown) => Promise<unknown>;
+    inv.mockImplementation(async (cmd: string, raw?: { nonce?: string }) => {
+      if (cmd === 'mcp_confirm' && raw?.nonce === 'n-op') return false;
+      if (cmd === 'mcp_pending_confirms') return [MOVE];
+      return base(cmd, raw);
+    });
+    await settled();
+    await fireEvent.click(screen.getByTestId('confirm-plan-approve'));
+    await waitFor(() => expect(inv.mock.calls.filter((c) => c[0] === 'mcp_confirm')).toHaveLength(1));
+    await tick();
+    expect(inv.mock.calls.filter((c) => c[0] === 'mcp_confirm').map((c) => c[1])).toEqual([{ nonce: 'n-op', approved: true }]);
+  });
+
   // Review w27-6: a second request swaps the card for the plan card.
   it('a request that joins one on screen does not take the focus, and the answers hold for a beat', async () => {
     await mountBoth();
     await emit('mcp:confirm-required', KILL);
     await tick();
-    const approve = screen.getByTestId('confirm-card-approve');
-    expect(document.activeElement).toBe(approve);
+    await tick();
+    const deny = screen.getByTestId('confirm-card-deny');
+    expect(document.activeElement).toBe(deny);
     await emit('mcp:confirm-required', MOVE);
     await tick();
     const plan = screen.getByTestId('confirm-plan-approve') as HTMLButtonElement;
@@ -334,10 +355,11 @@ describe('a multi-step plan is one card', () => {
     await waitFor(() => expect(plan.disabled).toBe(false), { timeout: 2_000 });
   });
 
-  it('the card that arrives takes focus on its first answer, unless the person is typing', async () => {
+  it('the card that arrives takes the focus on Deny, never on Approve (review w46-1)', async () => {
     await mountBoth();
     await emit('mcp:confirm-required', KILL);
     await tick();
-    expect(document.activeElement).toBe(screen.getByTestId('confirm-card-approve'));
+    await tick();
+    expect(document.activeElement).toBe(screen.getByTestId('confirm-card-deny'));
   });
 });

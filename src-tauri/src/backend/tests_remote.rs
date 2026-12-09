@@ -561,6 +561,56 @@ fn a_jsonrpc_protocol_error_is_reported_as_one() {
     assert!(err.message.contains("tool not found"), "{}", err.message);
 }
 
+/// Review w89-1: a paired device reaches an older hub's policy gate before
+/// its router, and the gate refuses an unknown name as "not a client-callable
+/// tool" (`support::enforce_admin`'s wording). For the tool just called that
+/// is the older-hub fact, with the code every fallback reads. Another
+/// tool's name in the refusal, or another refusal, stays `E_FORBIDDEN`.
+#[test]
+fn a_paired_devices_unknown_tool_refusal_reads_as_an_older_hub() {
+    let fake = Fake::answering(Ok(tool_error(
+        "E_FORBIDDEN",
+        "list_hosts is not a client-callable tool (client:7 refused)",
+        Value::Null,
+    )));
+    let err = block_on(backend(&fake).list_hosts()).expect_err("an error");
+    assert_eq!(err.code, codes::E_HUB_PROTOCOL);
+    assert!(err.message.contains("not found"), "{}", err.message);
+
+    for message in [
+        "get_settings is not a client-callable tool (client:7 refused)",
+        "readonly token",
+    ] {
+        let fake = Fake::answering(Ok(tool_error("E_FORBIDDEN", message, Value::Null)));
+        let err = block_on(backend(&fake).list_hosts()).expect_err("an error");
+        assert_eq!(err.code, codes::E_FORBIDDEN, "{message}");
+    }
+}
+
+/// A paired client meets an older hub's missing tool at the policy gate, as
+/// `E_FORBIDDEN "<tool> is not a client-callable tool"` (support.rs
+/// `enforce_mode`): it is the same "hub is older" as rmcp's unknown tool
+/// (review w89-1). Any other refusal stays what it is.
+#[test]
+fn a_policy_gate_refusal_of_an_unknown_tool_reads_as_an_older_hub() {
+    let fake = Fake::answering(Ok(tool_error(
+        "E_FORBIDDEN",
+        "list_sessions is not a client-callable tool (client:3 refused)",
+        Value::Null,
+    )));
+    let err = block_on(backend(&fake).list_sessions(false)).expect_err("an error");
+    assert_eq!(err.code, codes::E_HUB_PROTOCOL);
+    assert!(err.message.contains("tool not found"), "{}", err.message);
+
+    let fake = Fake::answering(Ok(tool_error(
+        "E_FORBIDDEN",
+        "list_sessions is a fleet-admin tool: master token only (client:3 refused)",
+        Value::Null,
+    )));
+    let err = block_on(backend(&fake).list_sessions(false)).expect_err("an error");
+    assert_eq!(err.code, codes::E_FORBIDDEN);
+}
+
 // --- the wire-contract gate --------------------------------------------------
 //
 // The event bridge refuses to APPLY a row from a hub whose wire contract is

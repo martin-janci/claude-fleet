@@ -175,6 +175,9 @@ pub fn build_send_script_guarded(
             "if [ \"$(tmux display-message -p -t {pane_q} '#{{session_name}}' 2>/dev/null)\" = {name_q} ]; then t={pane_q}; fi; "
         ));
     }
+    // Out of copy mode first (review w37-1), or the paste arrives without
+    // brackets and the Enter is eaten by the mode.
+    script.push_str(&crate::tmux::leave_pane_mode("\"$t\""));
     script.push_str(&format!("printf %s {TYPING_MARK}; "));
     if body.is_empty() {
         if submit {
@@ -330,6 +333,13 @@ async fn run_tmux_script(
                 String::from_utf8_lossy(&out.stderr).trim()
             ),
         ));
+    }
+    // ssh exiting 255 without the typing mark never reached the host: a
+    // transport failure, not a tmux one, and nothing was typed.
+    if host_alias != "local" {
+        if let Some(e) = crate::ssh::host_unreached(host_alias, &out) {
+            return Err(e);
+        }
     }
     if !out.status.success() {
         return Err(IpcError::new(
@@ -914,7 +924,10 @@ pub async fn send_prompt(
                     format!("session {} not found", args.tmux_name),
                 )
             })?;
+            // Check and press in the typing lane (review w24-4).
+            let _lane = super::deferred::typing_lane(store, id).await;
             super::check_expected_dialog(store, ssh, id, expect, key).await?;
+            return send_keys(&args.host_alias, &args.tmux_name, key, store, ssh).await;
         }
         return send_keys(&args.host_alias, &args.tmux_name, key, store, ssh).await;
     }
@@ -1423,6 +1436,36 @@ mod prompt_tests {
         for want in ["force or not", "Restart", "terminal"] {
             assert!(e.message.contains(want), "{want}: {}", e.message);
         }
+    }
+
+    /// ssh exiting 255 before the typing script printed its mark never
+    /// reached the host (`SshExec` contract: `Ok`, not `Err`). That is a
+    /// transport failure, `E_SSH`, so the composer says "couldn't reach the
+    /// host" rather than showing ssh's raw line under `E_TMUX`; and nothing
+    /// was typed, so it is not a may-have-run code.
+    #[tokio::test]
+    async fn a_host_ssh_never_reached_is_a_transport_failure_not_a_tmux_one() {
+        use crate::ssh_fake::{FakeSsh, Match, Reply};
+        let fake = FakeSsh::new();
+        let connect_err = "ssh: connect to host 10.8.0.2 port 22: Connection timed out";
+        fake.on_host("h", Match::contains("tmux"), Reply::fail(255, connect_err));
+        let e = run_tmux_script("h", &fake, "tmux send-keys")
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, codes::E_SSH, "{}", e.message);
+        assert!(!codes::may_have_run(&e.code));
+        assert!(e.message.contains(connect_err), "{}", e.message);
+        // A tmux failure on a reached host is still E_TMUX.
+        let fake = FakeSsh::new();
+        fake.on_host(
+            "h",
+            Match::contains("tmux"),
+            Reply::fail(1, "can't find pane"),
+        );
+        let e = run_tmux_script("h", &fake, "tmux send-keys")
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, codes::E_TMUX);
     }
 
     #[test]

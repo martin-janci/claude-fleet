@@ -32,7 +32,15 @@ export interface Poller {
  */
 export function pollWhileShown(
   run: () => Promise<boolean | void>,
-  opts: { every: number; doc?: Doc | null; win?: Win | null },
+  opts: {
+    every: number;
+    doc?: Doc | null;
+    win?: Win | null;
+    /** A `poke` reads at once even while the window is away: an event
+     *  that feeds a notification or the dock badge must be read while
+     *  nobody looks (review w58-1). The timed tick stays gated. */
+    pokeWhileAway?: boolean;
+  },
 ): Poller {
   const doc = opts.doc === undefined ? (typeof document === 'undefined' ? null : document) : opts.doc;
   const win = opts.win === undefined ? (typeof window === 'undefined' ? null : window) : opts.win;
@@ -41,6 +49,7 @@ export function pollWhileShown(
   let missed = false;
   let running = false;
   let again = false;
+  let againForced = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
 
   const away = () => windowHidden(doc) || (blurred && doc?.activeElement?.tagName !== 'IFRAME');
@@ -48,13 +57,14 @@ export function pollWhileShown(
     if (timer !== null) clearTimeout(timer);
     timer = stopped ? null : setTimeout(() => void fire(), opts.every);
   };
-  const fire = async (): Promise<void> => {
+  const fire = async (forced = false): Promise<void> => {
     if (stopped) return;
     if (running) {
       again = true;
+      againForced ||= forced;
       return;
     }
-    if (away()) {
+    if (!forced && away()) {
       missed = true;
       arm();
       return;
@@ -74,8 +84,10 @@ export function pollWhileShown(
     if (stopped) return;
     if (more === false) return stop();
     if (again) {
+      const f = againForced;
       again = false;
-      return fire();
+      againForced = false;
+      return fire(f);
     }
     arm();
   };
@@ -99,5 +111,5 @@ export function pollWhileShown(
   win?.addEventListener('focus', onFocus);
   doc?.addEventListener('visibilitychange', shown);
   void fire();
-  return { poke: () => void fire(), stop };
+  return { poke: () => void fire(opts.pokeWhileAway === true), stop };
 }

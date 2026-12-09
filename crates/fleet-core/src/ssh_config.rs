@@ -166,9 +166,9 @@ fn inline_includes(
         if let Some((key, value)) = split_kv(line) {
             if key.eq_ignore_ascii_case("include") {
                 if depth < MAX_INCLUDE_DEPTH {
-                    for pattern in value.split_ascii_whitespace() {
-                        for file in include_files(pattern, ssh_dir, home) {
-                            if let Ok(t) = std::fs::read_to_string(&file) {
+                    for pattern in split_quoted(value) {
+                        for file in include_files(&pattern, ssh_dir, home) {
+                            if let Some(t) = read_lossy(&file) {
                                 out.push_str(INCLUDE_PUSH);
                                 out.push('\n');
                                 out.push_str(&inline_includes(&t, ssh_dir, home, depth + 1));
@@ -184,6 +184,46 @@ fn inline_includes(
         }
         out.push_str(raw);
         out.push('\n');
+    }
+    out
+}
+
+/// A config file's text. ssh reads bytes, so one non-UTF-8 byte (a cp1252
+/// comment) must not drop the whole file (w78-2): keywords and aliases are
+/// ASCII, and a lossy comment changes nothing.
+fn read_lossy(path: &std::path::Path) -> Option<String> {
+    std::fs::read(path)
+        .ok()
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+/// `value`'s words as ssh splits them (argv_split): whitespace separates,
+/// double quotes keep a path with a space together (w78-8).
+fn split_quoted(value: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    let mut quoted = false;
+    let mut any = false;
+    for c in value.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                any = true;
+            }
+            c if c.is_ascii_whitespace() && !quoted => {
+                if any {
+                    out.push(std::mem::take(&mut word));
+                    any = false;
+                }
+            }
+            c => {
+                word.push(c);
+                any = true;
+            }
+        }
+    }
+    if any {
+        out.push(word);
     }
     out
 }
@@ -264,7 +304,7 @@ pub fn load_user_config() -> Vec<SshHost> {
     let parsed = config_paths()
         .into_iter()
         .filter_map(|p| {
-            let text = std::fs::read_to_string(&p).ok()?;
+            let text = read_lossy(&p)?;
             let ssh_dir = p.parent()?.to_path_buf();
             Some(parse(&inline_includes(&text, &ssh_dir, home.as_deref(), 0)))
         })
@@ -435,6 +475,22 @@ Host beta
         let text = inline_includes(top, &ssh, Some(dir.path()), 0);
         let aliases: Vec<String> = parse(&text).into_iter().map(|h| h.alias).collect();
         assert_eq!(aliases, ["a", "b", "c", "d", "z"]);
+    }
+
+    /// w78-2 / w78-8: a quoted include path with a space is one path, and a
+    /// non-UTF-8 byte in a comment does not drop the file.
+    #[test]
+    fn a_quoted_include_with_a_space_and_a_cp1252_comment_still_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = dir.path().join(".ssh");
+        std::fs::create_dir_all(ssh.join("my hosts")).unwrap();
+        let bytes = b"# caf\xe9 hosts\nHost q\n  HostName queue\n";
+        std::fs::write(ssh.join("my hosts").join("work.conf"), bytes).unwrap();
+        let top = "Include \"my hosts/work.conf\"\nHost z\n";
+        let text = inline_includes(top, &ssh, Some(dir.path()), 0);
+        let aliases: Vec<String> = parse(&text).into_iter().map(|h| h.alias).collect();
+        assert_eq!(aliases, ["q", "z"]);
+        assert_eq!(split_quoted(r#"a "b c" d"#), ["a", "b c", "d"]);
     }
 
     /// w20-6: an include under a `Host` block is conditional on it, and the
