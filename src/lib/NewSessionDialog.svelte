@@ -13,7 +13,7 @@
   import { readPref, writePref } from './prefs';
   import { MODEL_OPTIONS, LAUNCH_EFFORT_OPTIONS, CODEX_MODEL_OPTIONS, CODEX_EFFORT_OPTIONS } from './conversation';
   import { slugifyBranch, finalizeBranchSlug, validateBranchName } from './branch-slug';
-  import { generateName, nameWords, tmuxNameSuffix, TMUX_NAME_MAX, tmuxNameTooLong, tmuxNameTooLongText } from './names';
+  import { generateName, nameWords, tmuxNameSuffix, TMUX_NAME_MAX, tmuxNameRefused } from './names';
   import Modal from './Modal.svelte';
   import PickerList from './PickerList.svelte';
   import HostChips from './HostChips.svelte';
@@ -997,7 +997,17 @@
     fleetChoicesFor(owner, repo, $fleets, $fleetRows, project.project.github_origin ?? null),
   );
   let chosenFleet = $state<string>(PRIMARY);
-  let fleetPicked = false;
+  let fleetPicked = $state(false);
+  /** The fleet this repository is usually started on, when it exists but is
+   *  not a choice now (offline): the start must not slide onto this window's
+   *  fleet unsaid (review w90-3). */
+  const usualFleetDown = $derived.by(() => {
+    const id = rememberedFleetFor(owner, repo);
+    if (!id || id === PRIMARY || fleetOptions.some((c) => c.fleet.id === id)) return null;
+    return $fleets.find((f) => f.id === id && !f.primary) ?? null;
+  });
+  /** "Start it here anyway", said for this dialog only. */
+  let startHereAnyway = $state(false);
   $effect(() => {
     const options = fleetOptions;
     untrack(() => {
@@ -1526,8 +1536,9 @@
 
   /** Why the start cannot go yet, or null: the Create button's `disabled`
    *  and title, and the keyboard's guard (review w12-2). */
-  /** The typed tmux name is over the hub's 240 bytes: its sentence. */
-  const nameTooLong = $derived(tmuxNameTooLong(name.trim()) ? tmuxNameTooLongText(name.trim()) : null);
+  /** The typed tmux name is one the hub refuses (over its 240 bytes, or a
+   *  sign-in pane's prefix, review w37-6): its sentence. */
+  const nameTooLong = $derived(tmuxNameRefused(name.trim()));
   /** A new worktree's name, or its base, git or the hub would refuse. */
   const newWorktreeProblem = $derived.by((): string | null => {
     const n = newWorktreeName.trim();
@@ -1540,6 +1551,9 @@
   });
   const cannotSubmit = $derived.by((): string | null => {
     if (fleetChoice) return fleetHost ? null : `Pick a host on ${fleetChoice.fleet.label}`;
+    if (usualFleetDown && !ticket && !asBackground && !fleetPicked && !startHereAnyway) {
+      return `Usually started on ${usualFleetDown.label}, which is offline. Pick where to start it`;
+    }
     if (asBackground) {
       return bgSessionBlocked ?? (bgPrompt.trim() ? null : 'A background session needs its first prompt');
     }
@@ -1671,7 +1685,9 @@
     }
     remember(submittedHost, submittedWorktreeId);
     answerHostProposal(submittedHost);
-    if (fleetOptions.length > 0) rememberFleetFor(owner, repo, PRIMARY);
+    // Only a pick of this fleet is remembered: a default (its usual fleet
+    // offline) must not move the repository here for good (review w90-3).
+    if (fleetOptions.length > 0 && fleetPicked) rememberFleetFor(owner, repo, PRIMARY);
     planStarted(r.value, false);
     finished(r.value, submittedHost);
   }
@@ -1769,6 +1785,18 @@
         >
       {/each}
     </div>
+  {/if}
+  {#if usualFleetDown && !ticket && !asBackground && chosenFleet === PRIMARY}
+    <p class="runs-as" role="status" data-testid="new-session-usual-fleet-down">
+      Usually started on {usualFleetDown.label}, which is offline.
+      {#if !fleetPicked && !startHereAnyway}
+        <button type="button" class="link" data-testid="new-session-start-here" onclick={() => (startHereAnyway = true)}
+          >Start it here anyway</button
+        >
+      {:else}
+        Starting here.
+      {/if}
+    </p>
   {/if}
   {#if runsAs && !ticket && !asBackground}
     <p class="runs-as" data-testid="new-session-profile">Runs as {runsAs}</p>

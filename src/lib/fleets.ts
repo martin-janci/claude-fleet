@@ -792,8 +792,11 @@ export const fleetBlocked = derived(fleetsStore, ($fleets) => (fleet: string | n
 
 export async function fleetKillSession(fleet: string, s: SessionRow): Promise<Result<number>> {
   const r = await fleetCmd<number>('kill_session', fleet, { args: { host_alias: s.host_alias, name: s.tmux_name } });
-  if (r.ok) patchRows(fleet, (rows) => dropSession(fleet, rows, s.id), ['sessions']);
-  return r;
+  // The kill went through and only the hub's reconcile after it failed: the
+  // session is gone, as the primary's `killSession` reads it (review w90-6).
+  const landed = !r.ok && (r.error.details as { kill_landed?: unknown } | null | undefined)?.kill_landed === true;
+  if (r.ok || landed) patchRows(fleet, (rows) => dropSession(fleet, rows, s.id), ['sessions']);
+  return landed ? { ok: true, value: s.id } : r;
 }
 
 export async function fleetRenameSession(fleet: string, s: SessionRow, name: string): Promise<Result<SessionRow>> {

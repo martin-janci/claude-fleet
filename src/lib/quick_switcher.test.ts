@@ -521,3 +521,20 @@ describe('switcherEmptyText', () => {
     expect(switcherEmptyText({ mode: 'all', rest: '' }, false, '⌘')).toBe('No sessions yet.');
   });
 });
+
+describe('fleetSessionEntries (review w90-4)', () => {
+  it('lists another fleet\'s sessions with its label, keyed by fleet, lost rows left out', async () => {
+    const { fleetSessionEntries } = await import('./quick_switcher');
+    const { emptyRows } = await import('./fleets');
+    const { fleetInfo } = await import('./fleets_fixture');
+    const { session } = await import('./hosts_fixture');
+    const live = { ...session('mac', 'billing-fix'), id: 5 };
+    const gone = { ...session('mac', 'old'), id: 6, status: 'ghost' as const };
+    const rows = { ...emptyRows(), loaded: true, sessions: new Map([[5, live], [6, gone]]) };
+    const e = fleetSessionEntries([{ fleet: fleetInfo('company', { label: 'company' }), rows }]);
+    expect(e.map((x) => x.key)).toEqual(['session:company:5']);
+    expect(e[0].fleet).toBe('company');
+    expect(e[0].description).toContain('company');
+    expect(e[0].fields).toContain('company');
+  });
+});

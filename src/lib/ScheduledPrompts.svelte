@@ -4,9 +4,9 @@
   // a scheduled prompt was invisible on the desktop once the Undo toast went:
   // withdrawing it needed the phone or MCP.
   import { untrack } from 'svelte';
-  import { isOlderHub } from './error_copy';
+  import { errorText, isOlderHub, mayHaveGoneThrough } from './error_copy';
   import { cancelQueuedPrompt, queuePrompt, queuedPrompts, type QueuedPrompt } from './sessions';
-  import { scheduledWhen, waitingPrompts } from './send_later';
+  import { failedPrompts, scheduledWhen, waitingPrompts } from './send_later';
   import { heldPreview } from './composer_hold';
   import { push, pushError } from './toasts';
   import { hubActionBlocked, hubStatus } from './hub';
@@ -24,6 +24,10 @@
   } = $props();
 
   let waiting = $state<QueuedPrompt[]>([]);
+  /** Prompts whose typing failed in the last day (review w92-3). */
+  let failed = $state<QueuedPrompt[]>([]);
+  /** Failed prompts the person dismissed in this window. */
+  const dismissed = new Set<number>();
   // The session `waiting` was read for. One instance serves every session
   // (ConversationPanel is not keyed), so the list is drawn, and a cancel
   // sent, only for the session it belongs to.
@@ -38,6 +42,7 @@
       $sessionIdBlocked(sessionId, 'cancel_queued_prompt'),
   );
   const shown = $derived(waitingFor === sessionId ? waiting : []);
+  const shownFailed = $derived(waitingFor === sessionId ? failed : []);
 
   /** Codes that mean "this hub or share has no such list", not a blip. */
   // No `E_UNKNOWN_COMMAND`: nothing produces it (review w15-8); a desktop
@@ -48,6 +53,7 @@
     // Bumping `seq` drops a read still in flight for another session.
     ++seq;
     waiting = [];
+    failed = [];
     waitingFor = null;
     stale = false;
   }
@@ -63,12 +69,14 @@
     if (mine !== seq) return;
     if (r.ok) {
       waiting = waitingPrompts(r.value ?? []);
+      failed = failedPrompts(r.value ?? [], Math.floor(Date.now() / 1000), dismissed);
       waitingFor = id;
       stale = false;
     } else if (NO_LIST.has(r.error.code) || isOlderHub(r.error) || waitingFor !== id) {
       // An older hub or no access shows nothing rather than an error
       // above every composer.
       waiting = [];
+      failed = [];
       waitingFor = null;
       stale = false;
     } else {
@@ -97,8 +105,24 @@
     cancelling = q.id;
     const r = await cancelQueuedPrompt(owner, q.id);
     cancelling = null;
-    if (!r.ok) pushError(r.error, 'Could not cancel it');
-    else {
+    if (!r.ok) {
+      // The answer was lost: the cancel may have landed. If the list no
+      // longer has it, its words are offered back as after a cancel
+      // (review w92-4).
+      if (mayHaveGoneThrough(r.error)) {
+        await load(owner);
+        if (waitingFor === owner && !waiting.some((w) => w.id === q.id)) {
+          push({
+            kind: 'info',
+            message: 'The scheduled prompt is no longer waiting',
+            sub: `${heldPreview(q.body)} · ${errorText(r.error)}`,
+            action: { label: 'Undo', run: () => void restore(owner, q) },
+          });
+          return;
+        }
+      }
+      pushError(r.error, 'Could not cancel it');
+    } else {
       // A cancel throws away words the person wrote: Undo queues them again
       // with the same timing (a time already passed sends when idle).
       push({
@@ -109,6 +133,24 @@
       });
     }
     if (sessionId === owner) await load(owner);
+  }
+
+  /** A failed prompt sent again, when the session is next idle. */
+  async function sendAgain(q: QueuedPrompt) {
+    const owner = waitingFor;
+    if (owner === null) return;
+    const r = await queuePrompt(owner, q.body);
+    if (!r.ok) {
+      pushError(r.error, 'Could not send it again');
+      return;
+    }
+    dismissed.add(q.id);
+    if (sessionId === owner) await load(owner);
+  }
+
+  function dismiss(q: QueuedPrompt) {
+    dismissed.add(q.id);
+    failed = failed.filter((f) => f.id !== q.id);
   }
 
   async function restore(owner: number, q: QueuedPrompt) {
@@ -122,9 +164,26 @@
   }
 </script>
 
-{#if shown.length > 0}
+{#if shown.length > 0 || shownFailed.length > 0}
   <div class="scheduled" data-testid="conv-scheduled">
-    <span class="scheduled-head">Scheduled ({shown.length})</span>
+    {#each shownFailed as q (q.id)}
+      <div class="scheduled-chip scheduled-failed" role="alert" data-testid="conv-scheduled-failed">
+        <span class="scheduled-text" title={q.body}>Not sent: {heldPreview(q.body)}</span>
+        {#if q.error}<span class="scheduled-when" title={q.error}>· {q.error}</span>{/if}
+        <button
+          type="button"
+          class="btn btn--quiet scheduled-cancel"
+          data-testid="conv-scheduled-send-again"
+          disabled={readBlocked !== null}
+          onclick={() => void sendAgain(q)}>Send again</button>
+        <button
+          type="button"
+          class="btn btn--quiet scheduled-cancel"
+          data-testid="conv-scheduled-dismiss"
+          onclick={() => dismiss(q)}>Dismiss</button>
+      </div>
+    {/each}
+    {#if shown.length > 0}<span class="scheduled-head">Scheduled ({shown.length})</span>{/if}
     {#if stale}
       <span class="scheduled-stale" data-testid="conv-scheduled-stale">Couldn't refresh — showing what was loaded</span>
     {/if}
@@ -153,6 +212,9 @@
     padding: 4px 12px 0;
     font-size: var(--text-xs);
     color: var(--fg-muted);
+  }
+  .scheduled-failed {
+    color: var(--danger);
   }
   .scheduled-head {
     font-weight: 600;

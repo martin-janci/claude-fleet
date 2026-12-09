@@ -99,7 +99,9 @@
   async function start() {
     if (blocked !== null || starting) return;
     starting = true;
-    const r = await installAgent(alias, version);
+    // The hub picks its own build: the version the button names was read
+    // when the page opened and may be a release behind (review w89-4).
+    const r = await installAgent(alias);
     starting = false;
     if (!r.ok) {
       pushError(r.error, `Installing fleet-agent on ${alias} failed`);

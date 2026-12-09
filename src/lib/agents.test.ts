@@ -178,7 +178,7 @@ describe('agents (design step 5)', () => {
     expect(ruleLine(rule())).toBe('gh:o/r at propose on mercury');
     expect(ruleLine(rule({ active: false }))).toBe('gh:o/r at propose on mercury (expired)');
     expect(ruleLine(rule({ budget_micros: 25_000_000, spent_today_micros: 3_200_000 }))).toBe(
-      'gh:o/r at propose on mercury · $3.20 of $25.00 today',
+      'gh:o/r at propose on mercury · $3.20 of $25.00 today (UTC)',
     );
     expect(jobLine(job())).toBe('gh:o/r#4 · done · request changes');
     expect(jobLine(job({ state: 'skipped', error: 'draft', result: null }))).toBe('gh:o/r#4 · skipped: draft');

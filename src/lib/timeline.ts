@@ -55,6 +55,13 @@ const OPS_KINDS = new Set([
   // (`Store::sweep_retired_participants`) — without this it fell into the
   // generic "other" chip.
   'message_undeliverable',
+  // The night's recovery story (review w82-6): lost, restored, moved.
+  'lost',
+  'session_restored',
+  'auto_restored',
+  'auto_restore_deferred',
+  'auto_restore_skipped',
+  'operator_moved',
 ]);
 
 const TURN_KINDS = new Set([

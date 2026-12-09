@@ -472,6 +472,22 @@ describe('Attention: the notifications matrix (11.9)', () => {
       expect(get(fleetSelection)).toEqual({ fleet: 'company', id: a.id });
     });
 
+    it('w90-5: a fleet that goes away takes its notifications down', async () => {
+      _setFleetsForTest([base, extra('company')]);
+      const a = row({ tmux_name: 'far', claude_status: 'working' });
+      made.length = 0;
+      render(Attention);
+      _setFleetRowsForTest('company', rowsOf([a]));
+      await tick();
+      _setFleetRowsForTest('company', rowsOf([{ ...a, claude_status: 'blocked' }]));
+      await tick();
+      expect(made).toHaveLength(1);
+      expect(made[0].closed).toBe(false);
+      _resetFleetsForTest();
+      await tick();
+      expect(made[0].closed).toBe(true);
+    });
+
     it("w01-13: an event before a fleet's first list is no baseline", async () => {
       _setFleetsForTest([base, extra('company')]);
       const a = row({ tmux_name: 'early', claude_status: 'working' });

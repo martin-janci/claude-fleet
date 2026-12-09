@@ -538,6 +538,25 @@
     void recheckWaitingRuns();
   }
 
+  // After a sleep the window that was in front gets no `focus`: re-fetch also
+  // when it turns visible or the network comes back, and skip the throttle
+  // when the clock jumped (the machine slept) (review w81-3).
+  function onVisible() {
+    if (document.visibilityState === 'visible') onFocus();
+  }
+  const WAKE_TICK_MS = 10_000;
+  let lastWakeTick = Date.now();
+  function onWakeTick() {
+    const now = Date.now();
+    const slept = now - lastWakeTick > WAKE_TICK_MS + 60_000;
+    lastWakeTick = now;
+    if (slept) {
+      lastFocusFetch = 0;
+      onFocus();
+    }
+  }
+  let wakeTimer: ReturnType<typeof setInterval> | null = null;
+
   // A drop that reaches the window navigates a WKWebView to file://… and
   // takes the whole app state with it: no router, no recovery. Drop
   // targets call stopPropagation(), so this only ever sees strays.
@@ -568,6 +587,9 @@
 
   onMount(() => {
     window.addEventListener('focus', onFocus);
+    window.addEventListener('online', onFocus);
+    document.addEventListener('visibilitychange', onVisible);
+    wakeTimer = setInterval(onWakeTick, WAKE_TICK_MS);
     window.addEventListener('keydown', onKeydown);
     // Capture phase: the app chords must beat the terminal's own keydown
     // handler (same approach as the quick switcher).
@@ -629,6 +651,9 @@
 
   onDestroy(() => {
     window.removeEventListener('focus', onFocus);
+    window.removeEventListener('online', onFocus);
+    document.removeEventListener('visibilitychange', onVisible);
+    if (wakeTimer) clearInterval(wakeTimer);
     window.removeEventListener('keydown', onKeydown);
     window.removeEventListener('keydown', onChordKeydown, true);
     window.removeEventListener('dragover', swallowDrag);

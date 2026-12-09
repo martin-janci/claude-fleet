@@ -14,6 +14,7 @@
   // Remove are reachable only by Tab or pointer.
   import { isEditable } from './terminal_keys';
   import { onMount, tick, untrack } from 'svelte';
+  import { get } from 'svelte/store';
   import { hosts, hostsLoad, loadHosts } from './hosts';
   import ListGate from './states/ListGate.svelte';
   import { accounts, accountByUuid } from './accounts';
@@ -124,11 +125,21 @@
   const newestClaude = $derived(newestClaudeVersion($hosts, now, versionMaxAge));
   /** The fleet's version (the hub's when paired): what an agent should match. */
   let hubVersion = $state<string | null>(null);
-  onMount(async () => {
-    // The Tidy hint (G4.5) reads the last tidy report; read it fresh here.
-    void refreshTidy();
+  async function readHubVersion() {
     const r = await healthCheck();
     if (r.ok && r.value?.version) hubVersion = r.value.version;
+  }
+  onMount(() => {
+    // The Tidy hint (G4.5) reads the last tidy report; read it fresh here.
+    void refreshTidy();
+    void readHubVersion();
+    // The page stays open for days: read the version again each time the
+    // link comes back, which is when a hub upgrade shows (review w89-4).
+    let was = get(hubConnection).state;
+    return hubConnection.subscribe((c) => {
+      if (c.state === 'connected' && was !== 'connected') void readHubVersion();
+      was = c.state;
+    });
   });
 
   const rowInfo = $derived.by(() => {

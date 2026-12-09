@@ -113,6 +113,34 @@ describe('startUpdateChecks (w24-5)', () => {
   });
 });
 
+describe('a hub past this app\'s contract (review w89-2)', () => {
+  it('starts one forced check per hub_too_new verdict', async () => {
+    const { hubConnection } = await import('./hub_connection');
+    const calls: unknown[] = [];
+    vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'update_check') calls.push(args);
+      return cmd === 'update_check' ? u() : undefined;
+    });
+    hubConnection.set({ state: 'connected' } as never);
+    const stop = startUpdateChecks(10_000_000);
+    try {
+      const tooNew = { state: 'hub_too_new', hub_contract: 19, max_contract: 18 } as never;
+      hubConnection.set(tooNew);
+      hubConnection.set({ ...(tooNew as object) } as never);
+      await Promise.resolve();
+      expect(calls).toEqual([{ force: true }]);
+      hubConnection.set({ state: 'connected' } as never);
+      hubConnection.set(tooNew);
+      await Promise.resolve();
+      expect(calls).toHaveLength(2);
+    } finally {
+      stop();
+      hubConnection.set({ state: 'standalone' });
+      vi.mocked(invoke).mockReset();
+    }
+  });
+});
+
 describe('nextCheckMs', () => {
   it('follows the decision within an hour and a day', () => {
     expect(nextCheckMs(u({ next_check_secs: 7200 }))).toBe(7_200_000);

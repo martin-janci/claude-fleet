@@ -310,7 +310,7 @@
 {#snippet sideFoot()}
   <footer class="side-foot">
     {#if spend !== null}
-      <span class="today" data-testid="automation-today">Today {money(spend)}{#if running > 0}{' '}· {running} running{/if}</span>
+      <span class="today" data-testid="automation-today" title="Since midnight on this device. The routines budget beside it counts the UTC day (review w30-4).">Today {money(spend)}{#if running > 0}{' '}· {running} running{/if}</span>
     {/if}
     {#if fleetBudget?.budget_micros}
       <span

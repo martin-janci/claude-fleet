@@ -1136,14 +1136,38 @@ export function cronParts(cron: string | undefined): { days: string; at?: string
   return m ? { days: m[1], at: m[2] } : { days: words };
 }
 
-/** The newest run of each routine, from `list_runs` rows newest first. */
-export function lastRunByRoutine(runs: readonly RunRow[]): Map<number, RunRow> {
-  const out = new Map<number, RunRow>();
+/** A routine run as the list reads it: the newest fire that ran, and, when
+ *  fires after it were skipped, the newest skip's reason. */
+export type LastRun = RunRow & { skipped?: string; onlySkipped?: true };
+
+/** A skipped fire in the unified runs view: the hub maps `skipped` to
+ *  `nothing_to_do` and it started no session (store/runs.rs ROUTINE_BRANCH). */
+export function isSkippedFire(r: Pick<RunRow, 'outcome' | 'session_ids'>): boolean {
+  return r.outcome === 'nothing_to_do' && (r.session_ids?.length ?? 0) === 0;
+}
+
+/** The newest run of each routine that was not skipped, from `list_runs`
+ *  rows. A skip is not "nothing to do": the hub's `failing` passes over skips
+ *  too, so a failed run followed by a night of skips still reads failed
+ *  (review w85-2). A skip newer than that run rides along as `skipped`. */
+export function lastRunByRoutine(runs: readonly RunRow[]): Map<number, LastRun> {
+  const ran = new Map<number, RunRow>();
+  const skip = new Map<number, RunRow>();
   for (const r of runs) {
     if (r.routine_id === undefined) continue;
-    const had = out.get(r.routine_id);
-    if (!had || r.started_at > had.started_at) out.set(r.routine_id, r);
+    const into = isSkippedFire(r) ? skip : ran;
+    const had = into.get(r.routine_id);
+    if (!had || r.started_at > had.started_at) into.set(r.routine_id, r);
   }
+  const out = new Map<number, LastRun>();
+  for (const [id, sk] of skip) {
+    const r = ran.get(id);
+    if (!r || sk.started_at > r.started_at) {
+      const why = (sk.summary ?? '').replace(/^[a-z_]+(: )?/, '');
+      out.set(id, r ? { ...r, skipped: why } : { ...sk, skipped: why, onlySkipped: true });
+    }
+  }
+  for (const [id, r] of ran) if (!out.has(id)) out.set(id, r);
   return out;
 }
 
@@ -1163,8 +1187,10 @@ function inWords(secs: number): string {
 
 /** A routine's state as the list's dot says it: running now, its newest run
  *  failed, paused, or on. */
-export function routineDot(r: Pick<RoutineRow, 'enabled'>, last?: Pick<RunRow, 'outcome'>): OfState {
+export function routineDot(r: Pick<RoutineRow, 'enabled'>, last?: Pick<RunRow, 'outcome'> & Pick<LastRun, 'onlySkipped'>): OfState {
   if (last?.outcome === 'running') return 'working';
+  // Only skips so far: nothing ran, so nothing to call done.
+  if (last?.onlySkipped) return 'idle';
   if (last?.outcome === 'failed') return 'failed';
   if (last?.outcome === 'needs_person') return 'waiting';
   return r.enabled ? 'done' : 'idle';
@@ -1174,7 +1200,7 @@ export function routineDot(r: Pick<RoutineRow, 'enabled'>, last?: Pick<RunRow, '
  *  "Daily · running now on mercury", "Fridays 16:00 · paused by you". */
 export function routineLine(
   r: Pick<RoutineRow, 'enabled' | 'paused_reason' | 'trigger' | 'cron' | 'event' | 'next_run_at' | 'skip_next' | 'host_alias'>,
-  last: Pick<RunRow, 'outcome'> | undefined,
+  last: (Pick<RunRow, 'outcome'> & Pick<LastRun, 'skipped' | 'onlySkipped'>) | undefined,
   nowSec: number,
 ): string {
   const when = r.trigger === 'cron' ? cronParts(r.cron) : null;
@@ -1183,7 +1209,8 @@ export function routineLine(
   }
   const parts = [when ? when.days : triggerWords(r)];
   if (last?.outcome === 'running') return `${parts[0]} · running now on ${r.host_alias}`;
-  parts.push(last ? (LAST_WORDS[last.outcome] ?? 'last run done') : 'not run yet');
+  if (!last?.onlySkipped) parts.push(last ? (LAST_WORDS[last.outcome] ?? 'last run done') : 'not run yet');
+  if (last?.skipped !== undefined) parts.push(last.skipped ? `last fire skipped: ${last.skipped}` : 'last fire skipped');
   if (r.skip_next) parts.push('next one skipped');
   else if (r.next_run_at) parts.push(r.next_run_at > nowSec ? `next in ${inWords(r.next_run_at - nowSec)}` : 'due now');
   return parts.join(' · ');
@@ -1349,6 +1376,38 @@ export function zoneChoices(keep?: string | null): string[] {
   if (device) set.add(device);
   if (keep) set.add(keep);
   return [...set].sort((a, b) => a.localeCompare(b));
+}
+
+/** The clock a cron routine is read at, when it is not this device's: its
+ *  zone, or its UTC offset for a routine saved without one (every routine
+ *  saved over MCP, offset 0, reads "UTC"). Null when it matches the device,
+ *  so a local routine keeps its plain "09:00" (review w30-3). */
+export function routineClockLabel(
+  r: Pick<RoutineRow, 'time_zone' | 'utc_offset_min'>,
+  zone: string | null = deviceZone(),
+  offsetMin: number = deviceOffsetMin(),
+): string | null {
+  if (r.time_zone) return r.time_zone === zone ? null : r.time_zone;
+  const off = r.utc_offset_min ?? 0;
+  if (off === offsetMin) return null;
+  return off === 0 ? 'UTC' : offsetWords(off);
+}
+
+/** The start of the day `nowMs` falls in, in a routine's own clock: its
+ *  zone, else its offset. The hub reads a routine's day budget so
+ *  (`local_day_start_in`), not in this device's day (review w30-4). */
+export function routineDayStart(r: Pick<RoutineRow, 'time_zone' | 'utc_offset_min'>, nowMs: number): number {
+  const now = Math.floor(nowMs / 1000);
+  let off = r.utc_offset_min ?? 0;
+  if (r.time_zone) {
+    try {
+      off = zoneOffsetMin(now, r.time_zone);
+    } catch {
+      // An unknown zone: the saved offset.
+    }
+  }
+  const local = now + off * 60;
+  return local - (((local % 86400) + 86400) % 86400) - off * 60;
 }
 
 /** "UTC+02:00" from minutes east. */

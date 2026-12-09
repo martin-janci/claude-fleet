@@ -81,6 +81,14 @@ export interface SwitchDetail {
    *  Absent from an older backend. */
   failures?: number;
   next_try_at?: number;
+  /** Why it moved: the account ran out (`limit`), or its login is signed
+   *  out (`signed_out`, review w83-4). Absent from an older backend. */
+  reason?: 'limit' | 'signed_out';
+}
+
+/** Whether the attempt left a signed-out login rather than a spent account. */
+export function leftSignedOut(d: SwitchDetail | null): boolean {
+  return d?.reason === 'signed_out';
 }
 
 export function parseSwitchDetail(detail: string | null): SwitchDetail | null {
@@ -97,6 +105,7 @@ export function parseSwitchDetail(detail: string | null): SwitchDetail | null {
       continued: (d as { continue?: unknown }).continue === true,
       ...(typeof d.failures === 'number' ? { failures: d.failures } : {}),
       ...(typeof d.next_try_at === 'number' ? { next_try_at: d.next_try_at } : {}),
+      ...(d.reason === 'limit' || d.reason === 'signed_out' ? { reason: d.reason } : {}),
     };
   } catch {
     return null;
@@ -126,7 +135,8 @@ export function switchLines(
   }
   const used = d.used_pct == null ? '' : ` · ${leftOfUsed(d.used_pct)}% left`;
   const carry = d.continued ? ' · told to continue' : '';
-  return { message: `${name} resumed under ${to}`, sub: `${from} ran out${used}${carry}` };
+  const why = leftSignedOut(d) ? `${from} is signed out` : `${from} ran out`;
+  return { message: `${name} resumed under ${to}`, sub: `${why}${used}${carry}` };
 }
 
 /** Toast the automatic switches among `events` (the timeline push): one
@@ -149,11 +159,20 @@ export function announceAccountSwitches(events: readonly SessionEvent[]): void {
   });
   const switched = attempts.filter((a) => a.kind === EVENT_SWITCHED);
   if (switched.length > 1) {
-    const from = [...new Set(switched.map((a) => accountName(a.d.from_account)))].join(', ');
+    // One line per reason: a signed-out login is not a spent account
+    // (review w83-4).
+    const subs = (['limit', 'signed_out'] as const).flatMap((reason) => {
+      const group = switched.filter((a) => (leftSignedOut(a.d) ? 'signed_out' : 'limit') === reason);
+      if (group.length === 0) return [];
+      const from = [...new Set(group.map((a) => accountName(a.d.from_account)))].join(', ');
+      const many = from.includes(', ');
+      const verb = reason === 'signed_out' ? (many ? 'are signed out' : 'is signed out') : 'ran out';
+      return [`${from} ${verb} · ${group.map((a) => a.name).join(', ')}`];
+    });
     push({
       kind: 'info',
       message: `${switched.length} sessions resumed under other logins`,
-      sub: `${from} ran out · ${switched.map((a) => a.name).join(', ')}`,
+      sub: subs.join(' · '),
     });
   }
   for (const a of attempts) {

@@ -60,7 +60,15 @@
   } from './notify';
   import { fleetSettings } from './fleet_settings';
   import { attentionFacts, attentionFactsFrom } from './attention_facts';
-  import { fleetRows, fleetRowWaitsOnMe, fleets, openFleetSession } from './fleets';
+  import { fleetFilter, filterShows, fleetRows, fleetRowWaitsOnMe, fleets, openFleetSession, PRIMARY } from './fleets';
+
+  /** Open the Inbox on what rang: a fleet filter that hides that fleet is
+   *  lifted first, or the click lands on a list without it (review w90-2). */
+  function openInboxFor(fid: string | null) {
+    const filter = get(fleetFilter);
+    if (filter !== 'all' && (fid === null || !filterShows(filter, fid, get(fleets)))) fleetFilter.set('all');
+    sidebarView.set('inbox');
+  }
   import { hosts } from './hosts';
   import { accountUsage } from './account_usage_store';
   import { accountByUuid, accountLabel } from './accounts';
@@ -106,7 +114,7 @@
     if (!get(notifyStuckOs)) return;
     if (typeof document !== 'undefined' && document.hasFocus()) return;
     const { title, body } = quietSummary(out.count, out.names);
-    showOsNotification(title, body, 'quiet-summary', () => sidebarView.set('inbox'));
+    showOsNotification(title, body, 'quiet-summary', () => openInboxFor(null));
   }
 
   /** Latest announcement for the live region (screen readers read changes). */
@@ -281,7 +289,7 @@
         const title = causeTitle(cause, held.length, accountName);
         spoken.push(title);
         chimed =
-          notifyMatrix('blocked', title, body, `blocked-${cause.key}`, !chimed, () => sidebarView.set('inbox'), {
+          notifyMatrix('blocked', title, body, `blocked-${cause.key}`, !chimed, () => openInboxFor(PRIMARY), {
             name: title,
             waiting: () => causeCounts.get(cause.key) ?? 0,
           }) || chimed;
@@ -357,7 +365,7 @@
           if (up.has(cause.key)) continue;
           const title = causeTitle(cause, held.length, accountName);
           chimed =
-            notifyMatrix('blocked', title, label, `blocked-${fid}-${cause.key}`, !chimed, () => sidebarView.set('inbox'), {
+            notifyMatrix('blocked', title, label, `blocked-${fid}-${cause.key}`, !chimed, () => openInboxFor(fid), {
               name: `${title} (${label})`,
               waiting: () => (fleetCauses.get(fid)?.has(cause.key) ? held.length : 0),
             }) || chimed;
@@ -386,9 +394,15 @@
           }
         }
       }
-      // A fleet that is gone (or not watched now) forgets its baseline.
+      // A fleet that is gone (or not watched now) forgets its baseline, and
+      // takes its notifications down: nothing would withdraw them later, and
+      // a click would open whatever session has that id on the next hub to
+      // take the slot (review w90-5).
       for (const fid of [...fleetPrev.keys()]) {
         if (!watched.has(fid)) {
+          withdraw(fleetPrev.get(fid)!, new Map(), (st, id) => `${st}-${fid}-${id}`);
+          for (const id of fleetStuckPrev.get(fid)?.keys() ?? []) closeOsNotification(`stuck-${fid}-${id}`);
+          for (const key of fleetCauses.get(fid) ?? []) closeOsNotification(`blocked-${fid}-${key}`);
           fleetPrev.delete(fid);
           fleetOwnPrev.delete(fid);
           fleetStuckPrev.delete(fid);

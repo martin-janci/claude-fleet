@@ -121,6 +121,45 @@ describe('ScheduledPrompts', () => {
     expect(screen.queryByTestId('conv-scheduled')).toBeNull();
   });
 
+  it('shows a prompt whose typing failed, with Send again and Dismiss (review w92-3)', async () => {
+    const now = Math.floor(Date.now() / 1000);
+    rows = [
+      { id: 5, session_id: 7, body: 'deploy it', created_at: 1, failed_at: now - 60, error: 'may have been typed, not sent again' },
+      { id: 6, session_id: 7, body: 'ancient', created_at: 1, failed_at: now - 3 * 86400, error: 'x' },
+    ];
+    render(ScheduledPrompts, { sessionId: 7 });
+    await settle();
+    const failed = screen.getAllByTestId('conv-scheduled-failed');
+    expect(failed).toHaveLength(1);
+    expect(failed[0].textContent).toContain('deploy it');
+    expect(failed[0].textContent).toContain('may have been typed');
+    await fireEvent.click(screen.getByTestId('conv-scheduled-send-again'));
+    await settle();
+    expect(mocked).toHaveBeenCalledWith('queue_prompt', {
+      args: { session_id: 7, prompt: 'deploy it', client_msg_id: expect.any(String) },
+    });
+    expect(screen.queryByTestId('conv-scheduled-failed')).toBeNull();
+  });
+
+  it('a cancel whose answer was lost and that landed offers the words back (review w92-4)', async () => {
+    mocked.mockImplementation(async (cmd, args) => {
+      if (cmd === 'queued_prompts') return rows;
+      if (cmd === 'cancel_queued_prompt') {
+        const id = (args as { args: { id: number } }).args.id;
+        rows = rows.map((r) => (r.id === id ? { ...r, cancelled_at: 9 } : r));
+        throw { code: 'E_HUB_TIMEOUT', message: 'timed out', details: { outcome_unknown: true } };
+      }
+      return null;
+    });
+    toasts.set([]);
+    render(ScheduledPrompts, { sessionId: 7 });
+    await settle();
+    await fireEvent.click(screen.getAllByTestId('conv-scheduled-cancel')[0]);
+    await settle();
+    const t = get(toasts).find((x) => x.message === 'The scheduled prompt is no longer waiting');
+    expect(t?.action?.label).toBe('Undo');
+  });
+
   it('shows nothing when nothing waits', async () => {
     rows = [];
     render(ScheduledPrompts, { sessionId: 7 });

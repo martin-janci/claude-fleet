@@ -436,7 +436,7 @@ export function ruleLine(
   // automation.ts's `money`, kept here: automation imports this module.
   const usd = formatCostMicros;
   const budget =
-    r.budget_micros != null ? ` · ${usd(r.spent_today_micros ?? 0)} of ${usd(r.budget_micros)} today` : '';
+    r.budget_micros != null ? ` · ${usd(r.spent_today_micros ?? 0)} of ${usd(r.budget_micros)} today (UTC)` : ''; // the hub's UTC day (review w30-4)
   return `${r.scope} at ${r.level} on ${r.host_alias}${r.active ? '' : ' (expired)'}${budget}`;
 }
 

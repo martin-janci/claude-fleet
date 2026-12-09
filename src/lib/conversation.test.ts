@@ -726,6 +726,11 @@ describe('inlineEventFor', () => {
       detail: 'E_SSH',
       tone: 'warn',
     });
+    // Review w83-4: a signed-out login is not a spent account.
+    const out = JSON.stringify({ from_account: 'a', to_account: 'b', profile: 'w', used_pct: 1, error: null, reason: 'signed_out' });
+    expect(inlineEventFor(e('account_switched', out), { latestId: 1, blocked: false })?.label).toBe(
+      'Signed out: switched automatically',
+    );
     // Review w06-5: a backed-off session says which try it was and when the next comes.
     const next = new Date(2026, 10, 22, 14, 5).getTime() / 1000;
     const again = JSON.stringify({ from_account: 'a', to_account: 'b', profile: 'w', used_pct: 1, error: 'E_SSH', failures: 3, next_try_at: next });

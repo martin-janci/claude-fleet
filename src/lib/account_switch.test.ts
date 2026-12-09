@@ -80,6 +80,15 @@ describe('account_switch', () => {
     expect(t[0].action?.label).toBe('Open');
   });
 
+  it('says a signed-out login is signed out, not spent (review w83-4)', () => {
+    const d = parseSwitchDetail(detail({ reason: 'signed_out' }))!;
+    expect(d.reason).toBe('signed_out');
+    expect(switchLines(EVENT_SWITCHED, 'api', d, name).sub).toBe('ada@out is signed out · 88% left');
+    expect(switchLines(EVENT_SWITCHED, 'api', parseSwitchDetail(detail({ reason: 'limit' }))!, name).sub).toBe(
+      'ada@out ran out · 88% left',
+    );
+  });
+
   it('says when the session was told to carry on', () => {
     const d = parseSwitchDetail(detail({ continue: true }))!;
     expect(switchLines(EVENT_SWITCHED, 'api', d, name).sub).toBe('ada@out ran out · 88% left · told to continue');

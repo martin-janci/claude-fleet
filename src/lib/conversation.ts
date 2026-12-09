@@ -5,7 +5,7 @@ import type { ClaudeStatus, StuckKind, SessionAgent, SessionRow } from './sessio
 import { stuckKindLabel, contextLevel, type ContextLevel } from './attention';
 import type { SessionEvent } from './timeline';
 import { promptFirstLine, type TaskRow } from './tasks';
-import { parseSwitchDetail } from './account_switch';
+import { leftSignedOut, parseSwitchDetail } from './account_switch';
 import type { Attachment } from './attachments';
 
 export type ConvItem =
@@ -1630,18 +1630,19 @@ export function inlineEventFor(
     case 'account_switch_failed': {
       const d = parseSwitchDetail(e.detail);
       const login = d ? (d.profile ? `profile ${d.profile}` : "the host's own login") : null;
+      const why = leftSignedOut(d) ? 'Signed out' : 'Account ran out';
       return e.kind === 'account_switched'
         ? {
             id: e.id,
             at: e.at,
-            label: 'Account ran out: switched automatically',
+            label: `${why}: switched automatically`,
             detail: login && `now on ${login}${d?.continued ? ' · told to continue' : ''}`,
             tone: 'info',
           }
         : {
             id: e.id,
             at: e.at,
-            label: 'Account ran out: automatic switch failed',
+            label: `${why}: automatic switch failed`,
             detail: switchFailedDetail(d),
             tone: 'warn',
           };

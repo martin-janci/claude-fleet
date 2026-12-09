@@ -12,7 +12,9 @@
 // Automation.
 import { isFinal, type Mission } from './missions';
 import { derived, writable } from 'svelte/store';
-import { inboxQueue, inboxRows } from './inbox';
+import { inboxQueue, inboxRows, notWaitingSaid, proposedRows } from './inbox';
+import { showPrimary } from './fleets';
+import { waitsOnMeOf } from './access';
 import { attentionState, type AttentionOptions } from './attention';
 import { attentionFacts } from './attention_facts';
 import { effectiveHostFilter } from './hosts';
@@ -186,15 +188,18 @@ export function needsYouCount(inbox: number, operatorConfirms: number): number {
 
 // ── Needs you folds and search (G3.10, board MissionControl) ──
 
-/** The fleet as the Inbox sees it: the rail count's filters, with the
- *  attention options the model reads. */
+/** The fleet as the Inbox sees it: the rail count's filters (the fleet
+ *  filter's `showPrimary` included), with the attention options the model
+ *  reads. `mine` is the Inbox's "waits on me" test: a Watch share's or a
+ *  teammate's wait is its owner's, so it is not a Needs you row here either
+ *  (review w93-1). `setAside` is the Inbox's "Not waiting" set. */
 export const visibleFleet = derived(
-  [sessions, effectiveHostFilter, showBgAgents, effectiveScope, scopeOf, attentionIdleMinutes, attentionFacts],
-  ([$sessions, $host, $bg, $scope, $of, $idle, $facts]) => {
+  [sessions, effectiveHostFilter, showBgAgents, effectiveScope, scopeOf, attentionIdleMinutes, attentionFacts, showPrimary, waitsOnMeOf, notWaitingSaid],
+  ([$sessions, $host, $bg, $scope, $of, $idle, $facts, $showPrimary, $mine, $setAside]) => {
     const scope = $scope === 'all' ? null : { id: $scope, of: $of };
-    const rows = $sessions.filter((s) => sessionVisible(s, $host, $bg, null, scope));
+    const rows = $showPrimary ? $sessions.filter((s) => sessionVisible(s, $host, $bg, null, scope)) : [];
     const opts: AttentionOptions = { idleSecs: $idle * 60, now: Math.floor(Date.now() / 1000), facts: $facts };
-    return { rows, opts };
+    return { rows, opts, mine: $mine, setAside: $setAside };
   },
 );
 
@@ -207,22 +212,46 @@ export function matchesQuery(s: SessionRow, query: string): boolean {
 
 export interface FleetFolds {
   needs: SessionRow[];
+  /** Jev's "probably waiting" rows, apart from Needs you as in the Inbox. */
+  proposed: SessionRow[];
   running: SessionRow[];
   idle: SessionRow[];
   doneToday: SessionRow[];
+  /** A finished turn from before today nobody has read. */
+  done: SessionRow[];
+  /** Lost, ghost, a safe kill pending (`paused`). */
+  paused: SessionRow[];
 }
 
-/** Needs you and its folds: the Inbox's rows (worst first), then what is
- *  working, idle, and what finished a turn since local midnight, the same
- *  split as the Inbox's quiet line (`notWaiting`). */
+/** What else `fleetFolds` takes: the Inbox's "waits on me" test and its
+ *  "Not waiting" set. */
+export interface FoldScope {
+  mine?: (s: SessionRow) => boolean;
+  setAside?: ReadonlySet<string>;
+}
+
+/** Needs you and its folds: the Inbox's rows (worst first), then every other
+ *  state, the same split as the Inbox's quiet line (`notWaiting`): what is
+ *  working, idle, finished a turn since local midnight, finished before it
+ *  unread, paused, and Jev's "probably waiting" (review w93-2). */
 export function fleetFolds(
   rows: readonly SessionRow[],
   opts: AttentionOptions,
   query = '',
   since: number = localMidnight(opts.now * 1000),
+  scope: FoldScope = {},
 ): FleetFolds {
   const hit = rows.filter((s) => matchesQuery(s, query));
-  const out: FleetFolds = { needs: inboxRows(hit, opts), running: [], idle: [], doneToday: [] };
+  const mine = scope.mine ?? (() => true);
+  const out: FleetFolds = {
+    needs: inboxRows(hit.filter(mine), opts),
+    proposed: proposedRows(hit.filter(mine), opts, scope.setAside),
+    running: [],
+    idle: [],
+    doneToday: [],
+    done: [],
+    paused: [],
+  };
   const recent = (a: SessionRow, b: SessionRow) => (b.last_activity_at ?? 0) - (a.last_activity_at ?? 0);
   for (const s of hit) {
     const st = attentionState(s, opts);
@@ -230,9 +259,13 @@ export function fleetFolds(
     if (st === 'working') out.running.push(s);
     else if ((st === 'idle' || st === 'done') && today) out.doneToday.push(s);
     else if (st === 'idle') out.idle.push(s);
+    else if (st === 'done') out.done.push(s);
+    else if (st === 'paused') out.paused.push(s);
   }
   out.running.sort(recent);
   out.idle.sort(recent);
+  out.done.sort(recent);
+  out.paused.sort(recent);
   out.doneToday.sort((a, b) => (b.last_stop_at ?? 0) - (a.last_stop_at ?? 0));
   return out;
 }
@@ -245,6 +278,9 @@ export function fleetLine(f: FleetFolds): string {
   if (f.running.length) parts.push(`${f.running.length} running`);
   if (f.idle.length) parts.push(`${f.idle.length} idle`);
   if (f.doneToday.length) parts.push(`${f.doneToday.length} done today`);
+  if (f.done.length) parts.push(`${f.done.length} done`);
+  if (f.paused.length) parts.push(`${f.paused.length} paused`);
+  if (f.proposed.length) parts.push(`${f.proposed.length} probably waiting`);
   return parts.length ? parts.join(' · ') : 'Nothing running';
 }
 

@@ -24,6 +24,7 @@ import { onTimelineEvent } from './live_events';
 import { hubConnection, type HubConnection } from './hub_connection';
 import {
   sessionHistory,
+  unresolvedPartial,
   unresolvedWait,
   type SessionEvent,
   type UnresolvedPartial,
@@ -566,6 +567,29 @@ function settleWaitEnd(sessionId: number, e: SessionEvent): void {
   // Only a `refused` end ever carries a refusal.
   const waitRefusal = reason === 'refused' ? waitEndRefusal(e.detail) : null;
   put({ ...run, status: 'failed', waitEnded: reason, waitRefusal, error: null, settledAt: Date.now() });
+  // A partial end: both sessions run. The timeline's `session_move_partial`
+  // names the target, which Finish or Undo needs (review w91-1).
+  if (reason === 'partial') void settlePartialWaitEnd(sessionId);
+}
+
+async function settlePartialWaitEnd(sessionId: number): Promise<void> {
+  const h = await sessionHistory(sessionId);
+  const run = get(store).get(sessionId);
+  if (!run || run.status !== 'failed' || run.waitEnded !== 'partial') return;
+  const p = h.ok && Array.isArray(h.value) ? unresolvedPartial(h.value) : null;
+  if (!p) return;
+  put({
+    ...run,
+    status: 'partial',
+    waitEnded: null,
+    toHost: p.toHost !== '' ? p.toHost : run.toHost,
+    keepSource: p.keptSource,
+    error: {
+      code: 'E_MOVE_PARTIAL',
+      message: '',
+      details: { step: p.step, target_session_id: p.targetSessionId, target_host: p.toHost || run.toHost },
+    },
+  });
 }
 
 /**
@@ -962,7 +986,12 @@ export function applyMoveProgress(p: MoveProgress): void {
   }
 
   let settledLocal = false;
+  /** A step of the waiter's own attempt: its outcome (partial, a refusal
+   *  with its reason) comes as `session_move_wait_ended`, so a failed step
+   *  past `check` does not settle it (review w91-1). */
+  let waiterAttempt = false;
   if (run && waitOpen(run)) {
+    waiterAttempt = true;
     // An attempt of the waiter's own move. `check` failing is the source
     // found busy again (`run_wait` goes back to waiting); any other way the
     // check fails ends the wait with a `refused` `session_move_wait_ended`,
@@ -1020,7 +1049,7 @@ export function applyMoveProgress(p: MoveProgress): void {
   }
   let status: MoveStatus = run.status;
   if (run.origin === 'observed') {
-    if (p.state === 'failed') status = 'failed';
+    if (p.state === 'failed') status = waiterAttempt ? 'running' : 'failed';
     else if (i === MOVE_STEPS.length - 1 && (p.state === 'done' || p.state === 'warned')) status = 'done';
   }
   if (status !== 'running') unwatchWait(run.sessionId);

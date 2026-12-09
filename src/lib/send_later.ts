@@ -99,6 +99,22 @@ export function waitingPrompts<
   return rows.filter((q) => !q.delivered_at && !q.failed_at && !q.cancelled_at && !q.skipped_at);
 }
 
+/** How long a prompt whose typing failed stays on show (review w92-3). */
+export const FAILED_SHOWN_SECS = 24 * 3600;
+
+/** The prompts of a `queued_prompts` answer whose typing failed in the last
+ *  day, newest first: the hub keeps them with their `error`, and without
+ *  this they vanished as if sent (review w92-3). */
+export function failedPrompts<T extends { failed_at?: number | null; cancelled_at?: number | null; id: number }>(
+  rows: readonly T[],
+  nowSec: number,
+  dismissed: ReadonlySet<number> = new Set(),
+): T[] {
+  return rows
+    .filter((q) => !!q.failed_at && !q.cancelled_at && nowSec - q.failed_at <= FAILED_SHOWN_SECS && !dismissed.has(q.id))
+    .sort((a, b) => (b.failed_at ?? 0) - (a.failed_at ?? 0));
+}
+
 /** When a waiting prompt goes, in the words the sheet used to schedule it. */
 export function scheduledWhen(
   q: { not_before?: number | null; until_limit_reset?: boolean },
