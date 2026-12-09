@@ -374,6 +374,8 @@ fn a_spent_model_window_moves_only_the_sessions_on_that_model() {
 struct Fake {
     calls: Mutex<Vec<(String, String, String)>>,
     fail: bool,
+    /// Fails with `E_CONFLICT`: someone else is relaunching the pane.
+    conflict: bool,
 }
 
 #[async_trait::async_trait]
@@ -383,7 +385,12 @@ impl Switcher for Fake {
             .lock()
             .unwrap()
             .push((host.into(), name.into(), profile.into()));
-        if self.fail {
+        if self.conflict {
+            Err(IpcError::new(
+                crate::ipc_error::codes::E_CONFLICT,
+                "already being restarted",
+            ))
+        } else if self.fail {
             Err(IpcError::new(
                 crate::ipc_error::codes::E_SSH,
                 "host went away",
@@ -468,6 +475,38 @@ async fn a_failed_switch_is_recorded_with_its_code() {
     let d: serde_json::Value = serde_json::from_str(detail).unwrap();
     assert_eq!(d["failures"], 1);
     assert_eq!(d["next_try_at"], NOW + RETRY_AFTER_SECS);
+}
+
+/// Review w83-3: a person's own Switch now holds the pane. The overlapping
+/// automatic run records nothing, backs nothing off, and tries again next
+/// run.
+#[tokio::test]
+async fn a_switch_someone_else_is_relaunching_is_no_failure() {
+    let (s, id, _) = fleet();
+    let store = Arc::new(Mutex::new(s));
+    let fake = Fake {
+        conflict: true,
+        ..Default::default()
+    };
+    let recent = Mutex::new(Recent::default());
+    let r = run_with(&store, &fake, None, &recent, true, NOW)
+        .await
+        .unwrap();
+    assert_eq!(r, RunReport::default());
+    let ev = events(&store.lock().unwrap(), id);
+    assert!(
+        !ev.iter()
+            .any(|(k, _)| k == EVENT_SWITCH_FAILED || k == EVENT_SWITCHED),
+        "{ev:?}"
+    );
+    {
+        let r = recent.lock().unwrap();
+        assert!(r.sessions.is_empty() && r.targets.is_empty() && r.failures.is_empty());
+    }
+    run_with(&store, &fake, None, &recent, true, NOW + 60)
+        .await
+        .unwrap();
+    assert_eq!(fake.calls.lock().unwrap().len(), 2, "planned afresh");
 }
 
 /// Insert an event on `id` stamped `at` (the store stamps the real clock).
@@ -843,6 +882,18 @@ fn a_session_parked_by_a_quota_notification_still_moves() {
         assert_eq!(p.len(), 1, "{kind}: a quota-parked session is switched");
         assert_eq!(p[0].session_id, id);
     }
+    // Review w83-2: the parked turn has not ended (the newest turn end is
+    // an earlier `turn_done`), and the restart discards it: told to go on.
+    let (s, id, owner) = fleet();
+    s.set_person_auto_switch_continue(owner, true).unwrap();
+    turn_end(&s, id, "turn_done", "");
+    let (status, stuck) =
+        crate::service::hooks::notification_effect("quota_auto_resume_disabled").unwrap();
+    s.record_notification_hook_for_row(id, status, stuck)
+        .unwrap();
+    s.insert_session_event(id, "notification", Some("quota_auto_resume_disabled"))
+        .unwrap();
+    assert!(plan_now(&s)[0].continue_after);
     let (s, id, _) = fleet();
     let (status, stuck) = crate::service::hooks::notification_effect("permission_prompt").unwrap();
     s.record_notification_hook_for_row(id, status, stuck)
