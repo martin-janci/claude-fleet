@@ -186,7 +186,8 @@ pub(super) struct RecentSends {
     entries: std::collections::HashMap<(String, String), (std::time::Instant, SendOutcome)>,
 }
 
-/// How long a completed result is replayed to a repeat of its id.
+/// How long a completed result is replayed to a repeat of its id, counted
+/// from its last repeat.
 pub(super) const RECENT_SENDS_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 /// How long a reservation may be held before the sweep takes it back. A send
 /// is bounded by its SSH timeout plus the ack wait, well under this; anything
@@ -200,8 +201,13 @@ impl RecentSends {
     pub(super) fn reserve(&mut self, caller: &str, id: &str) -> Reservation {
         self.sweep();
         let key = (caller.to_string(), id.to_string());
-        match self.entries.get(&key) {
-            Some((_, SendOutcome::Done(v))) => return Reservation::Done(v.clone()),
+        match self.entries.get_mut(&key) {
+            // A repeat keeps its result alive (review w92-1): a client
+            // retrying past the TTL would type the prompt a second time.
+            Some((at, SendOutcome::Done(v))) => {
+                *at = std::time::Instant::now();
+                return Reservation::Done(v.clone());
+            }
             Some((_, SendOutcome::Pending)) => return Reservation::Pending,
             None => {}
         }

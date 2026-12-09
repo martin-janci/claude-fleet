@@ -219,10 +219,16 @@ pub async fn queue_prompt(
 ) -> Result<QueuePromptResult, IpcError> {
     let body = checked_body(&args)?;
     let _lane = typing_lane(store, args.session_id).await;
+    // An agent host without its agent, read as `deliver_due` does (never
+    // through `ssh.routes_through_agent`, which locks the store again).
+    let agent_down = |s: &Store, host: &str| {
+        ssh.agent_registry().is_some_and(|r| !r.connected(host))
+            && s.agent_host_alias(host).ok().flatten().is_some()
+    };
     // The clock is read once the lane is held: a claim stamped with a time
     // from before the wait can be older than the idle moment it takes, and
     // the next claimant of that moment would not see it (review r3).
-    queue_prompt_in_lane(args, body, store, now_unix(), |row, body| {
+    queue_prompt_in_lane(args, body, store, now_unix(), agent_down, |row, body| {
         let ssh = Arc::clone(ssh);
         async move {
             prompt::send_prompt_inner(
@@ -263,7 +269,7 @@ where
 {
     let body = checked_body(&args)?;
     let _lane = typing_lane(store, args.session_id).await;
-    queue_prompt_in_lane(args, body, store, now, type_it).await
+    queue_prompt_in_lane(args, body, store, now, |_, _| false, type_it).await
 }
 
 /// The decision of [`queue_prompt`], with the session's typing lane held:
@@ -274,6 +280,7 @@ async fn queue_prompt_in_lane<F, Fut>(
     body: String,
     store: &Mutex<Store>,
     now: i64,
+    agent_down: impl FnOnce(&Store, &str) -> bool,
     type_it: F,
 ) -> Result<QueuePromptResult, IpcError>
 where
@@ -333,9 +340,15 @@ where
         let held = timing.not_before.is_some_and(|t| t > now)
             || (timing.until_limit_reset && account_over(&s, &row, now)?);
         let id = s.insert_deferred_prompt_timed(row.id, &body, timing, now)?;
+        // A host the hub knows is down (review w92-2) or a move running
+        // off this session (review w91-2) keeps the prompt queued: the
+        // delivery waits for both, where a send now would fail and cancel.
         let send_now = idle_for_prompt(&row)
             && !ahead
             && !held
+            && !host_down(&s, &row.host_alias)?
+            && !agent_down(&s, &row.host_alias)
+            && !crate::service::move_session::move_in_flight(store, row.id)
             && s.claim_deferred_prompt_in(id, now, idle_moment(&row))?;
         if send_now {
             // Claimed is not typed (review w35-1): said under the claim's
@@ -685,6 +698,11 @@ where
         // session last seen idle still reads idle: the prompt waits, with no
         // attempt counted, and goes out on the first pass after it is back.
         if host_down(&s, &row.host_alias)? || agent_down(&s, &row.host_alias) {
+            return Ok(None);
+        }
+        // Its move is carrying it (review w91-2): a turn typed now forks
+        // the source; the prompt is re-pointed at the target at finalise.
+        if crate::service::move_session::move_in_flight(store, session_id) {
             return Ok(None);
         }
         let due = s.due_deferred_prompts(session_id, now)?;
@@ -1262,6 +1280,26 @@ mod tests {
             .next_deferred_prompt(id)
             .unwrap()
             .is_none());
+    }
+
+    /// Review w92-2: "when it is next idle" for an idle row on a host the
+    /// hub knows is down is queued, not typed (and failed and cancelled).
+    #[tokio::test]
+    async fn a_prompt_for_an_idle_session_on_a_down_host_is_queued() {
+        let (store, id) = store_with("idle");
+        let now = now_unix();
+        set_idle_since(&store, id, now - 10);
+        store
+            .lock()
+            .unwrap()
+            .update_host_probe("local", false, None, None, now)
+            .unwrap();
+        let r = queue_prompt_with(args(id, "later"), &store, now, |_, _| async {
+            panic!("nothing is typed to a host that does not answer")
+        })
+        .await
+        .unwrap();
+        assert!(!r.delivered && r.queued_id.is_some(), "{r:?}");
     }
 
     /// A host that does not answer keeps its last-known rows, so its idle
