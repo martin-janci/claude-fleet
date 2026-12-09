@@ -545,6 +545,33 @@ async fn the_code_is_pasted_from_stdin_into_the_login_pane() {
     assert!(call.script().unwrap().contains("-t '=fleet-login--api:'"));
 }
 
+/// An unreached host (ssh exit 255) is `E_SSH`, the transport, not
+/// `E_TMUX` carrying ssh's raw line: for the code pasted over ssh and for a
+/// login step run through tmux.
+#[tokio::test]
+async fn an_unreached_host_is_e_ssh_not_e_tmux() {
+    let store = store_with_host();
+    let ssh = Arc::new(FakeSsh::new());
+    ssh.unreachable("mercury");
+    let mut a = args("login_code");
+    a.code = Some("Zm9v#YmFy".into());
+    let e = run(
+        &a,
+        &store,
+        ssh.as_ref(),
+        &tmux(&ssh),
+        &FakeTransport::new(),
+        NOW,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code, codes::E_SSH, "{e:?}");
+    let e = run_tmux(&tmux(&ssh), "tmux list-sessions", "list")
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, codes::E_SSH, "{e:?}");
+}
+
 #[test]
 fn the_login_pane_is_never_a_session() {
     assert!(crate::tmux::is_login_session_name("fleet-login--work"));
