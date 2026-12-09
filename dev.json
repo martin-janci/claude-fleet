@@ -1,9 +1,9 @@
 {
   "schema": 1,
   "track": "dev",
-  "sequence": 327,
-  "generated_at": "2026-12-09T19:26:19Z",
-  "expires_at": "2026-12-23T19:26:19Z",
+  "sequence": 328,
+  "generated_at": "2026-12-09T19:47:07Z",
+  "expires_at": "2026-12-23T19:47:07Z",
   "current": "0.6.5-dev.717.desktop.g710a29f",
   "recommended": "0.6.5-dev.717.desktop.g710a29f",
   "minimum_supported": {},
@@ -14,7 +14,14 @@
     {
       "version": "0.6.5-dev.717.desktop.g710a29f",
       "manifest": "https://github.com/martin-janci/claude-fleet/releases/download/v0.6.5-dev.717.desktop.g710a29f/release-manifest.json",
-      "manifest_sha256": "2cd701ccbf4e167f8ce60693cd00f1bbeab8b49c4878eb3c19414df69af4312a"
+      "manifest_sha256": "2cd701ccbf4e167f8ce60693cd00f1bbeab8b49c4878eb3c19414df69af4312a",
+      "amendments": [
+        {
+          "component": "android",
+          "manifest": "https://raw.githubusercontent.com/martin-janci/claude-fleet/update-channels/amendments/0.6.5-dev.717.desktop.g710a29f/android.json",
+          "manifest_sha256": "7f6f9f5f2b2e8cc327b16e54c5a5b95bff37cf649cd3061651a3dada7e3dec81"
+        }
+      ]
     },
     {
       "version": "0.6.5-dev.714.desktop.ga264393",
