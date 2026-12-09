@@ -871,6 +871,12 @@ impl DownHosts {
         }
     }
 
+    /// When this process first saw `alias` fail in its current outage.
+    fn since(&self, alias: &str) -> Option<i64> {
+        let map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(alias).map(|d| d.since)
+    }
+
     /// How long `alias` was down, when that outage was reported; a held one
     /// that ended inside its grace says nothing.
     fn note_up(&self, alias: &str, now: i64) -> Option<i64> {
@@ -879,6 +885,14 @@ impl DownHosts {
             .filter(|d| d.warned_at.is_some())
             .map(|d| now - d.since)
     }
+}
+
+/// When this process first saw `alias` fail its probe in the outage it is
+/// in now; `None` while it answers or was never probed failing here. The
+/// operator move measures silence from it (review w81-1): the host's
+/// `last_reachable_at` includes time this machine itself was asleep.
+pub(crate) fn host_down_since(alias: &str) -> Option<i64> {
+    down_hosts().since(alias)
 }
 
 fn down_hosts() -> &'static DownHosts {
@@ -2066,12 +2080,20 @@ pub(super) async fn probe_with_timeout(
     // Latency (Orbit Fleet 4.6): one empty command, timed, once the host
     // has answered. Its own bound, like the PR probe below, so a slow
     // round trip never costs the host its "reachable" verdict.
+    // Sampled on the agents' once-a-minute cadence (review w62-4): every
+    // pass doubled the execs per host for a number shown to the ms. The
+    // other passes keep the stored reading.
     if probe.result.is_ok() {
+        let stored = probe.host.latency_ms;
         if let Some(h) = probe.health.as_mut() {
-            h.latency_ms = tokio::time::timeout(ROUND_TRIP_TIMEOUT, tmux.round_trip_ms())
-                .await
-                .ok()
-                .flatten();
+            h.latency_ms = if fetch_agents {
+                tokio::time::timeout(ROUND_TRIP_TIMEOUT, tmux.round_trip_ms())
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                stored
+            };
         }
     }
     // The PR probe is its own bounded step AFTER reachability is settled: it

@@ -139,6 +139,9 @@ pub enum What {
     Failed(Option<String>),
     /// Lost, with its `lost_reason`.
     Lost(String),
+    /// Lost for a reason auto-restore brings back by itself, while it is on
+    /// (review w82-2): a routine line, not a call to propose a Restore.
+    LostComingBack(String),
     AutoRestored,
     /// The automatic restore gave up (the budget is spent, the row cannot
     /// be resumed): a person's Restore is what is left.
@@ -168,7 +171,7 @@ impl What {
             What::Finished => "finished",
             What::Blocked => "blocked",
             What::Failed(_) => "failed",
-            What::Lost(_) => "lost",
+            What::Lost(_) | What::LostComingBack(_) => "lost",
             What::AutoRestored => "restored",
             What::NotRestorable => "not_restorable",
             What::RestoreRetrying => "restore_retrying",
@@ -187,6 +190,7 @@ impl What {
             What::Finished
             | What::AutoRestored
             | What::RestoreRetrying
+            | What::LostComingBack(_)
             | What::Merged
             | What::AccountSwitch(true) => false,
             // A daily limit resets by itself; a forbidden account does not.
@@ -208,6 +212,10 @@ impl What {
             What::Failed(None) => "failed".into(),
             What::Lost(r) => format!(
                 "was lost: {}",
+                crate::service::auto_restore::reason_words(r)
+            ),
+            What::LostComingBack(r) => format!(
+                "was lost ({}); fleet brings it back automatically",
                 crate::service::auto_restore::reason_words(r)
             ),
             What::AutoRestored => "was brought back automatically".into(),
@@ -264,6 +272,7 @@ pub fn classify(kind: &str, detail: Option<&str>) -> Option<What> {
             What::Failed(head_word(detail))
         }
         "lost" => What::Lost(detail.unwrap_or("missing").to_string()),
+        LOST_COMING_BACK => What::LostComingBack(detail.unwrap_or("missing").to_string()),
         k if k == EVENT_RESTORED => What::AutoRestored,
         k if k == EVENT_FAILED => What::RestoreRetrying,
         k if k == EVENT_SKIPPED => What::NotRestorable,
@@ -278,6 +287,26 @@ pub fn classify(kind: &str, detail: Option<&str>) -> Option<What> {
         crate::store::PR_EVENT_MERGED => What::Merged,
         _ => return None,
     })
+}
+
+/// The feed's own name for a `lost` event auto-restore will bring back
+/// (review w82-2); never written to the timeline.
+const LOST_COMING_BACK: &str = "lost:auto_restore";
+
+/// PURE: `events`' `lost` events for a reason auto-restore resumes, renamed
+/// [`LOST_COMING_BACK`] while it is on.
+pub fn mark_lost_coming_back(events: &mut [FeedEventRow], auto_restore: bool) {
+    if !auto_restore {
+        return;
+    }
+    for e in events.iter_mut().filter(|e| {
+        e.kind == "lost"
+            && e.detail
+                .as_deref()
+                .is_some_and(|d| crate::store::RESUMABLE_LOST_REASONS.contains(&d))
+    }) {
+        e.kind = LOST_COMING_BACK.to_string();
+    }
 }
 
 /// One line of a digest, with the key it is deduplicated on.
@@ -932,6 +961,10 @@ pub async fn run_with(
             crate::service::control_follow::follows(&s, Some(op.id), now)
         };
         events.retain(|e| told_of(&follows, e.session_id, &e.kind));
+        mark_lost_coming_back(
+            &mut events,
+            settings::get_bool(&s, settings::RECOVERY_AUTO_RESTORE),
+        );
         fold(&mut state, &events, now);
         let now_raised = conditions(&s, &follows, now);
         let mut fresh: Vec<String> = now_raised

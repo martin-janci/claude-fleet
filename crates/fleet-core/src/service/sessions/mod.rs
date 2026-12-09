@@ -66,7 +66,7 @@ pub use self::start_progress::{validate_start_token, START_TOKEN_MAX};
 // The two probe timeouts by name: a `pub` glob does not carry
 // `pub(crate)` items, and `store::reconcile` derives its kill-memory
 // window from them.
-pub(crate) use self::reconcile::{HOST_PROBE_TIMEOUT, PR_PROBE_TIMEOUT};
+pub(crate) use self::reconcile::{host_down_since, HOST_PROBE_TIMEOUT, PR_PROBE_TIMEOUT};
 pub use self::restore::*;
 pub use self::review::*;
 pub use self::sharing::*;
