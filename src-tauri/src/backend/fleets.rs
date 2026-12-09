@@ -58,8 +58,9 @@ pub const FLEET_EVENT: &str = "fleet:event";
 /// The event kinds an extra fleet's bridge subscribes to (`/events?kinds=`):
 /// what the window keeps of an extra fleet (`ROW_EVENTS` in
 /// `src/lib/fleets.ts`). The rest would cross the link and IPC only to be
-/// dropped (review w08-3).
-pub const EXTRA_FLEET_KINDS: &str = "session,host,project";
+/// dropped (review w08-3). `grant` carries `grant:changed`, which decides
+/// which of that fleet's rows wait on this person (review w90-1).
+pub const EXTRA_FLEET_KINDS: &str = "session,host,project,grant";
 
 /// The `fleet:event` name [`Fleets::load`] sends after it adds each fleet,
 /// so a window that listed the fleets first lists them again.
