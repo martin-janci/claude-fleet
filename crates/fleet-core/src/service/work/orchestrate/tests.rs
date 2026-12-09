@@ -687,6 +687,90 @@ async fn a_card_is_decided_once_and_never_by_an_agent() {
     );
 }
 
+/// Review w86-1: a `cancel` card holds its item, so the cancelled run
+/// (an attempt that failed) is not retried on the next tick.
+#[tokio::test]
+async fn a_cancel_card_holds_its_item() {
+    let fx = fixture();
+    let item = member(&fx, "one");
+    let card = lock(&fx.deps.store)
+        .unwrap()
+        .add_card(
+            fx.m.id,
+            &NewCard {
+                decision_id: "t:1",
+                source: "planner",
+                kind: "cancel",
+                work_item_id: Some(item),
+                payload: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let args = WorkLinkArgs {
+        action: "card_decide".into(),
+        card_id: Some(card.id),
+        ok: Some(true),
+        ..Default::default()
+    };
+    let c = decide_card(&args, &fx.deps, &fx.me).await.unwrap();
+    assert_eq!(c.state, "applied", "{c:?}");
+    assert!(lock(&fx.deps.store)
+        .unwrap()
+        .get_work_item(item)
+        .unwrap()
+        .unwrap()
+        .held_at
+        .is_some());
+    let steps = {
+        let m = mission_now(&fx);
+        let s = lock(&fx.deps.store).unwrap();
+        plan_for(&s, &m)
+            .unwrap()
+            .map(|p| p.steps)
+            .unwrap_or_default()
+    };
+    assert!(
+        !steps
+            .iter()
+            .any(|st| st.item_id == Some(item) && matches!(st.kind.as_str(), "run" | "retry")),
+        "{steps:?}"
+    );
+}
+
+/// Review w86-5: Apply on a `complete` card of a paused mission says the
+/// mission is paused, not that its tasks are unfinished.
+#[tokio::test]
+async fn a_complete_card_on_a_paused_mission_names_the_pause() {
+    let fx = fixture();
+    let card = {
+        let s = lock(&fx.deps.store).unwrap();
+        s.set_mission_state(fx.m.id, None, "paused", "ana").unwrap();
+        s.add_card(
+            fx.m.id,
+            &NewCard {
+                decision_id: "t:1",
+                source: "planner",
+                kind: "complete",
+                work_item_id: None,
+                payload: None,
+            },
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let args = WorkLinkArgs {
+        action: "card_decide".into(),
+        card_id: Some(card.id),
+        ok: Some(true),
+        ..Default::default()
+    };
+    let c = decide_card(&args, &fx.deps, &fx.me).await.unwrap();
+    assert_eq!(c.state, "refused");
+    let note = c.note.unwrap_or_default();
+    assert!(note.contains("is paused"), "{note}");
+}
+
 #[tokio::test]
 async fn a_tick_takes_the_lease_and_sets_the_next_wake() {
     let fx = fixture();
@@ -1238,6 +1322,44 @@ async fn red_ci_holds_the_complete_step() {
         r.detail
     );
     assert_eq!(mission_now(&fx).state, "active");
+}
+
+/// Review w86-4: a grant's budget counts the mission's whole spend, so one
+/// at or under what was spent already is refused, not braked a tick later.
+#[test]
+fn a_grant_budget_under_the_spend_so_far_is_refused() {
+    let fx = fixture();
+    let item = member(&fx, "a");
+    {
+        let s = lock(&fx.deps.store).unwrap();
+        s.upsert_host("h").unwrap();
+        let sid = s
+            .upsert_session("w1", "h", None, None, 0, 0, "running", None)
+            .unwrap();
+        s.conn_ref()
+            .execute(
+                "UPDATE sessions SET usage_cost_micros = 30000000 WHERE id = ?1",
+                [sid],
+            )
+            .unwrap();
+        s.conn_ref()
+            .execute(
+                "INSERT INTO tasks (worker_session_id, state, created_at, finished_at, nonce, \
+                                    work_item_id) VALUES (?1, 'done', 1, 2, 'w1', ?2)",
+                rusqlite::params![sid, item],
+            )
+            .unwrap();
+    }
+    let args = |cents: i64| WorkLinkArgs {
+        level: Some(2),
+        hours: Some(8),
+        budget_cents: Some(cents),
+        ..by_id("mission_grant", fx.m.id)
+    };
+    let e = grant(&args(500), &fx.deps.store, &fx.me).unwrap_err();
+    assert_eq!(e.code, codes::E_INVALID);
+    assert!(e.message.contains("$30.00"), "{}", e.message);
+    assert!(grant(&args(3_500), &fx.deps.store, &fx.me).is_ok());
 }
 
 /// Contract 14: the missions list carries each mission's spend and its
