@@ -21,7 +21,7 @@
 pub mod excludes;
 mod git;
 pub mod handoff;
-mod local;
+pub(crate) mod local;
 pub mod open;
 mod plan;
 mod remote;
@@ -1099,6 +1099,18 @@ fn normalize_local_path(p: &str) -> Result<String, IpcError> {
             .map(|h| h.join(rest).to_string_lossy().into_owned())
             .unwrap_or_else(|| p.to_string()),
         None => p.to_string(),
+    };
+    // `~/fleet/app` joined onto `C:\Users\me` keeps its `/`: rebuilt from
+    // its components, every separator is Windows' own, so the stored row
+    // and Open folder see one shape (w78-3).
+    let expanded = if cfg!(windows) {
+        Path::new(&expanded)
+            .components()
+            .collect::<std::path::PathBuf>()
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        expanded
     };
     let path = Path::new(&expanded);
     if !path.is_absolute() {
