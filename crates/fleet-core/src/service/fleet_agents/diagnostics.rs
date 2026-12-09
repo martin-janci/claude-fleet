@@ -930,6 +930,22 @@ pub fn timeline(s: &Store, args: &Value, now: i64) -> Result<Value, String> {
 /// `fleet`: the hub, its hosts and the update picture, now.
 pub fn fleet(store: &Mutex<Store>, src: &Sources<'_>, now: i64) -> Result<Value, String> {
     use crate::service::health;
+    // The hub-level signals the desktop and phone flag from `fleet_health`
+    // (w73-1): the run has no other way to see a failing loop, Pause all,
+    // a full disk or a stale backup, a down peer link or a failing tracker.
+    let signals = {
+        let s = lock(store).map_err(|e| e.to_string())?;
+        let h = health::health_for(&s, &health::HealthView::Fleet, Default::default());
+        json!({
+            "loops": h.loops,
+            "automation_paused": h.automation_paused,
+            "storage": h.storage,
+            "peer_links": { "down": h.peer_links_down, "total": h.peer_links_total },
+            "trackers": h.trackers,
+            "decide": h.decide,
+            "org_budgets": h.org_budgets,
+        })
+    };
     let hosts = {
         let s = lock(store).map_err(|e| e.to_string())?;
         let rows = s.list_hosts().map_err(|e| e.to_string())?;
@@ -993,6 +1009,7 @@ pub fn fleet(store: &Mutex<Store>, src: &Sources<'_>, now: i64) -> Result<Value,
         "hub": { "version": src.version, "file_log": src.log_dir.is_some() },
         "hosts": hosts,
         "update": update,
+        "health": signals,
     }))
 }
 
@@ -1054,12 +1071,24 @@ pub fn host_log_script(args: &Value, since: i64, until: i64) -> Result<String, S
                  else echo 'no journalctl on this host'; fi"
             )
         }
+        // An unreadable kernel log says so (w73-4): "0 lines" from a log
+        // this user cannot read is not "no OOM". A Mac has no kernel OOM
+        // killer to read; its unified log names jetsam's kills.
         "oom" => format!(
-            "if {journal}; then {{ journalctl --no-pager -q -k -o short-iso {window} 2>/dev/null; \
-             journalctl --no-pager -q -o short-iso -u systemd-oomd {window} 2>/dev/null; }}; \
-             else dmesg -T 2>/dev/null; fi | grep -iE {pat} | tail -n {n}; \
-             echo \"-- oom lines: $(if {journal}; then journalctl --no-pager -q -k {window} 2>/dev/null; else dmesg 2>/dev/null; fi | grep -ciE {pat})\"",
-            pat = quote(OOM_PATTERN)
+            "if [ \"$(uname -s)\" = Darwin ]; then \
+             log show --last {mins}m --style compact --predicate 'eventMessage CONTAINS \"jetsam\" OR eventMessage CONTAINS \"memorystatus\"' 2>&1 | tail -n {n}; \
+             echo '-- macOS: the unified log (jetsam, memorystatus) for the window'; \
+             elif {journal}; then \
+             if [ -z \"$(journalctl --no-pager -q -k -n 1 2>/dev/null)\" ]; then \
+             echo '-- the kernel log is not readable by this user (needs the adm or systemd-journal group): no answer about OOM'; \
+             else {{ journalctl --no-pager -q -k -o short-iso {window} 2>/dev/null; \
+             journalctl --no-pager -q -o short-iso -u systemd-oomd {window} 2>/dev/null; }} | grep -iE {pat} | tail -n {n}; \
+             echo \"-- oom lines: $(journalctl --no-pager -q -k {window} 2>/dev/null | grep -ciE {pat})\"; fi; \
+             elif dmesg >/dev/null 2>&1; then dmesg -T 2>/dev/null | grep -iE {pat} | tail -n {n}; \
+             echo \"-- oom lines: $(dmesg 2>/dev/null | grep -ciE {pat}) (dmesg: the whole ring buffer, not the window)\"; \
+             else echo '-- dmesg is not readable by this user (kernel.dmesg_restrict): no answer about OOM'; fi",
+            pat = quote(OOM_PATTERN),
+            mins = ((until - since).max(60) + 59) / 60,
         ),
         // Every install layout (w73-3): a user unit, a system unit, launchd's
         // log on a Mac, the nohup fallback's file.
