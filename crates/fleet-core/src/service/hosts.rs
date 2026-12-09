@@ -203,6 +203,10 @@ pub fn accounts_in_scope(
     s: &Store,
     scope: &crate::service::orgs::OrgScope,
 ) -> Option<std::collections::HashSet<String>> {
+    // This is the org boundary, not a privacy fence: accounts are the
+    // logins of hosts, and a host belongs to an org, never to a person, so
+    // an unfenced caller (a person's own device included) sees them all, as
+    // it sees every host.
     if matches!(scope, crate::service::orgs::OrgScope::All) {
         return None;
     }

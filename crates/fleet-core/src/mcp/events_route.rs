@@ -899,6 +899,11 @@ fn org_sees_account_frame(scope: &ViewScope, msg: &EventMessage, store: &Mutex<S
         "account_usage" => "account_uuid",
         _ => return true,
     };
+    // This is the org boundary, not a privacy fence: an account is a Claude
+    // login a HOST is signed in to, and hosts are filed under orgs with no
+    // person owner, so the only question is which company's logins a bound
+    // device hears about. An unbound device sees every account in
+    // `list_accounts` too.
     if matches!(scope.org, crate::service::orgs::OrgScope::All) {
         return true;
     }
