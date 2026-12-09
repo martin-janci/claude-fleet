@@ -3709,12 +3709,16 @@ async fn move_session_inner(
         }
         // Usage (G1): the target's transcript is a whole-line prefix copy of
         // the source's, so its usage cursor starts where the source's stands
-        // and the copied history is not counted twice.
-        if let Err(e) = s.inherit_usage_cursor(
-            row.id,
-            snap.row.id,
-            i64::try_from(copied).unwrap_or(i64::MAX),
-        ) {
+        // and the copied history is not counted twice. A kept source reads
+        // its own unread tail, so the target starts after the copy (review
+        // w17-1).
+        let copied_bytes = i64::try_from(copied).unwrap_or(i64::MAX);
+        let inherited = if args.keep_source {
+            s.start_usage_cursor_after_copy(row.id, snap.row.id, copied_bytes)
+        } else {
+            s.inherit_usage_cursor(row.id, snap.row.id, copied_bytes)
+        };
+        if let Err(e) = inherited {
             tracing::warn!(
                 "move_session: inheriting the usage cursor on {} failed: {e}",
                 row.id

@@ -999,6 +999,20 @@ pub fn preview(
         .iter()
         .find(|l| l.login.profile.as_deref() == profile)
         .cloned();
+    // A login the routine names is never stepped off: one on an account its
+    // project forbids skips every fire, so say so now (review w16-4).
+    let problem = match problem {
+        None if host_seen && profile.is_some() => {
+            crate::service::project_accounts::forbidden_reason(
+                &s,
+                Some(input.project_id),
+                alias,
+                profile,
+                now,
+            )?
+        }
+        p => p,
+    };
     Ok(RoutinePreview {
         next_runs,
         utc_offset_min: offset,

@@ -4133,6 +4133,7 @@ fn routed_mutation_cases_but_the_catalog() -> Vec<Case> {
                     b,
                     commands::work::DraftTaskTitleArgs {
                         notes: "Round the totals once".into(),
+                        project_id: None,
                     },
                     s,
                     &ssh(),

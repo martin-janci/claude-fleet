@@ -284,6 +284,9 @@ describe('routing', () => {
   it("refuses to attach a session on another hub's own machine", () => {
     expect(fleetAttachRefusal({ host_alias: 'local' })).toMatch(/local/);
     expect(fleetAttachRefusal({ host_alias: 'mac' })).toBeNull();
+    // Review w12-2: a hub-supplied name that would be an ssh option.
+    expect(fleetAttachRefusal({ host_alias: "-oProxyCommand=sh -c 'x'" })).toMatch(/not a host alias/);
+    expect(fleetAttachRefusal({ host_alias: 'a b' })).toMatch(/not a host alias/);
   });
 
   it("starts the New… form on a host its picker shows", () => {

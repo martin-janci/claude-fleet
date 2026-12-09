@@ -456,7 +456,7 @@ pub fn spawn_account_usage_tick(
                 async move {
                     let next = Some(USAGE_POLL_INTERVAL);
                     let hosts: Vec<HostRow> = match store.lock() {
-                        Ok(s) => match s.list_hosts() {
+                        Ok(s) => match drained_then_hosts(&s) {
                             // One hidden/local rule for every host loop (hub-ops F6).
                             Ok(h) => crate::service::hosts::active_hosts(
                                 h,
@@ -491,6 +491,15 @@ pub fn spawn_account_usage_tick(
         )
         .await;
     })
+}
+
+/// The account-usage tick's host list, after recording the queued
+/// signed-out notes. Every tick, not only after a subscription fetch
+/// (review w14-3): a fleet of setup-token or API-key logins has no fetch to
+/// wait for, and its revoked token was never recorded.
+fn drained_then_hosts(s: &crate::store::Store) -> Result<Vec<HostRow>, rusqlite::Error> {
+    crate::service::login_health::drain_noted(s, crate::store::now_unix());
+    s.list_hosts()
 }
 
 /// The clock a lease is stamped with: read when the lease is taken, not

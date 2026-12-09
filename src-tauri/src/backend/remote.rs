@@ -552,7 +552,7 @@ impl HubBackend {
     /// headers, so the token cannot appear here — it is scrubbed anyway,
     /// because "cannot" is a claim about code on the other side of a network.
     fn tool_error(&self, tool: &str, result: &Value) -> IpcError {
-        hub_origin(self.tool_error_inner(tool, result))
+        hub_origin(older_hub_refusal(tool, self.tool_error_inner(tool, result)))
     }
 
     fn tool_error_inner(&self, tool: &str, result: &Value) -> IpcError {
@@ -739,6 +739,30 @@ fn first_text(result: &Value) -> String {
 /// poisoned lock or a failed query on the hub is not this app's, and
 /// restarting the desktop does nothing for it. `details.origin = "hub"`,
 /// which `error_copy.ts` reads.
+/// A hub older than the tool, seen through a paired device: its policy gate
+/// fails closed on a name it has no row for and answers `E_FORBIDDEN "<tool>
+/// is not a client-callable tool"` before rmcp's router could say "tool not
+/// found". That refusal for THE TOOL JUST CALLED is the same fact as the
+/// JSON-RPC `error` the master token gets, so it gets the same code, and
+/// every "the hub is older" fallback runs for a paired desktop too (review
+/// w89-1). Any other `E_FORBIDDEN` is a real refusal and stays one.
+fn older_hub_refusal(tool: &str, err: IpcError) -> IpcError {
+    if err.code == codes::E_FORBIDDEN
+        && err
+            .message
+            .starts_with(&format!("{tool} is not a client-callable tool"))
+    {
+        return IpcError::new(
+            codes::E_HUB_PROTOCOL,
+            format!(
+                "the hub refused the {tool} call: tool not found on this hub ({})",
+                err.message
+            ),
+        );
+    }
+    err
+}
+
 fn hub_origin(err: IpcError) -> IpcError {
     if err.code != codes::E_LOCK && err.code != codes::E_SQLITE {
         return err;

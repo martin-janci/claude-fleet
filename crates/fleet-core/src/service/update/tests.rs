@@ -2114,6 +2114,16 @@ async fn the_mirror_serves_only_what_a_signed_manifest_lists() {
         .await
         .unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    // Review w13-3: a kept file cut short (a power loss) is fetched again,
+    // not served.
+    std::fs::write(&path, &bytes[..5]).unwrap();
+    assert_eq!(
+        mirror::local_copy(&store, &fetch, &k, &sha, NOW)
+            .await
+            .unwrap(),
+        path
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
     fetch.0.lock().unwrap().remove(tarball);
     assert_eq!(
         mirror::local_copy(&store, &fetch, &k, &sha, NOW)

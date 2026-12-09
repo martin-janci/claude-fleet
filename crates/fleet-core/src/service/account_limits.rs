@@ -495,7 +495,7 @@ pub fn daily_limit_hit(
 /// Refuse a start under the login `profile` on `host_alias` whose account
 /// spent its daily limit today (`E_ACCOUNT_LIMIT`). Unlike
 /// [`refuse_over_limit`] a person cannot start anyway: the limit is the
-/// person's own cap, raised or cleared on the Accounts page. A login with
+/// person's own cap, raised or cleared through `add_account` (review w49-1). A login with
 /// no account or no limit is never refused.
 pub fn refuse_over_daily_limit(
     s: &Store,
@@ -523,7 +523,9 @@ pub fn refuse_over_daily_limit(
     Err(IpcError::new(
         codes::E_ACCOUNT_LIMIT,
         format!(
-            "the account of {who} {}; raise or clear the limit on the Accounts page",
+            "the account of {who} {}; it resets at 00:00 UTC. To raise or clear the limit, \
+             add the key to that profile again with a new daily limit (+ Add account → API key), \
+             or ask Control to set it (add_account daily_limit)",
             hit.reason()
         ),
     )

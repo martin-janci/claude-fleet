@@ -234,9 +234,26 @@ static SECRET_ASSIGN_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// `redactLog` does.
 static SECRET_JSON_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)("[A-Za-z_]*(?:token|secret|api_key|apikey|password|passwd)"\s*:\s*")((?:[^"\\]|\\.)+)"#,
+        r#"(?i)("[A-Za-z_-]*(?:token|secret|api_key|api-key|apikey|password|passwd)"\s*:\s*")((?:[^"\\]|\\.)+)"#,
     )
     .expect("secret json regex")
+});
+/// The userinfo of a URL that carries a password
+/// (`postgres://app:s3cret@db/app`, `https://bob:pw@git.corp/x`): masked
+/// whatever the surrounding variable is called (review w10-3). A user
+/// alone (`ssh://git@host`) is not a secret and stays.
+static URL_USERINFO_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@:'"]+:[^\s/@'"]+@"#)
+        .expect("url userinfo regex")
+});
+/// A header-style line with a secret name (`X-Api-Key: …`,
+/// `Private-Token: …`, `password: …`): the value (group 2) is masked when
+/// it is token-shaped and not a plain number (review w10-3).
+static SECRET_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)\b([A-Za-z-]*(?:api[-_]?key|token|secret|password)[ \t]*:[ \t]*)([^\s"',;]{8,})"#,
+    )
+    .expect("secret header regex")
 });
 static QUERY_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)([?&](?:access_)?token=)[^&\s"'#]+"#).expect("query token regex")
@@ -342,6 +359,15 @@ pub fn redact(input: &str) -> Cow<'_, str> {
     if let Cow::Owned(s) = mask_matches(&SECRET_JSON_RE, &out, |c| {
         (&c[2] != REDACTED).then(|| format!("{}{REDACTED}", &c[1]))
     }) {
+        out = Cow::Owned(s);
+    }
+    if let Cow::Owned(s) = mask_matches(&SECRET_HEADER_RE, &out, |c| {
+        (&c[2] != REDACTED && is_token_shaped(&c[2]) && !c[2].bytes().all(|b| b.is_ascii_digit()))
+            .then(|| format!("{}{REDACTED}", &c[1]))
+    }) {
+        out = Cow::Owned(s);
+    }
+    if let Cow::Owned(s) = URL_USERINFO_RE.replace_all(&out, format!("${{1}}{REDACTED}@")) {
         out = Cow::Owned(s);
     }
     if let Cow::Owned(s) = QUERY_TOKEN_RE.replace_all(&out, format!("${{1}}{REDACTED}")) {
@@ -742,6 +768,43 @@ pub(crate) mod capture {
 
 #[cfg(test)]
 mod tests {
+    /// Review w10-3: URL userinfo with a password, header-style secrets
+    /// and dashed JSON keys are masked; a user alone and counts stay.
+    #[test]
+    fn redact_masks_url_passwords_and_header_secrets() {
+        use super::{redact, REDACTED};
+        let cases = [
+            (
+                "DATABASE_URL=postgres://app:s3cretpw@db/app",
+                format!("DATABASE_URL=postgres://{REDACTED}@db/app"),
+            ),
+            (
+                "git clone https://bob:Hunter2pass@git.corp/x",
+                format!("git clone https://{REDACTED}@git.corp/x"),
+            ),
+            (
+                r#"curl -H "X-Api-Key: Zx81kq0Pz7aa""#,
+                format!(r#"curl -H "X-Api-Key: {REDACTED}""#),
+            ),
+            (
+                r#"{"x-api-key": "Zx81kq0Pz7aa"}"#,
+                format!(r#"{{"x-api-key": "{REDACTED}"}}"#),
+            ),
+        ];
+        for (input, want) in cases {
+            assert_eq!(redact(input), want, "{input}");
+        }
+        for kept in [
+            "ssh://git@github.com/o/r.git",
+            "git@github.com:o/r.git",
+            "https://host:8443/path",
+            "max_tokens: 100000000",
+            "the token: is missing",
+        ] {
+            assert_eq!(redact(kept), kept, "{kept}");
+        }
+    }
+
     #[test]
     fn panic_payloads_read_as_text() {
         let s: Box<dyn std::any::Any + Send> = Box::new("static msg");

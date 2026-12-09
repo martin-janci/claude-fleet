@@ -29,27 +29,45 @@ pub struct Proxy {
     authorization: Option<String>,
 }
 
+/// `url` as an error may show it: `scheme://***@rest` when it has userinfo
+/// (everything up to the last `@` before the first `/`, `?` or `#` after
+/// the scheme).
+fn shown(url: &str) -> String {
+    let (scheme, rest) = match url.find("://") {
+        Some(i) => url.split_at(i + 3),
+        None => ("", url),
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    match rest[..end].rfind('@') {
+        Some(at) => format!("{scheme}***{}", &rest[at..]),
+        None => url.to_string(),
+    }
+}
+
 impl Proxy {
     /// `http://[user[:pass]@]host[:port][/]`. The port defaults to 80; any
     /// other scheme is refused, as is a path.
     pub fn parse(url: &str) -> Result<Self, String> {
         let url = url.trim();
+        // Every error names the URL without its userinfo (review w10-2):
+        // the line goes to the agent's log, and a proxy password with it.
+        let shown = shown(url);
         let Some(rest) = url.strip_prefix("http://") else {
             return Err(format!(
-                "proxy {url:?}: only an http:// proxy is supported (it tunnels the agent's \
+                "proxy {shown:?}: only an http:// proxy is supported (it tunnels the agent's \
                  own TLS with CONNECT)"
             ));
         };
         let rest = rest.strip_suffix('/').unwrap_or(rest);
         if rest.contains('/') || rest.contains('?') || rest.contains('#') {
-            return Err(format!("proxy {url:?}: a proxy URL has no path"));
+            return Err(format!("proxy {shown:?}: a proxy URL has no path"));
         }
         let (userinfo, authority) = match rest.rsplit_once('@') {
             Some((u, a)) => (Some(u), a),
             None => (None, rest),
         };
         let (host, port) = split_host_port(authority)
-            .ok_or_else(|| format!("proxy {url:?}: no host, or a port that is not a number"))?;
+            .ok_or_else(|| format!("proxy {shown:?}: no host, or a port that is not a number"))?;
         let authorization = userinfo.map(|u| {
             let (user, pass) = u.split_once(':').unwrap_or((u, ""));
             let plain = format!("{}:{}", percent_decode(user), percent_decode(pass));
@@ -307,6 +325,23 @@ pub fn no_proxy_matches(list: &str, host: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// Review w10-2: no parse error carries the proxy's password.
+    #[test]
+    fn no_parse_error_carries_the_password() {
+        for url in [
+            "https://alice:Corp%2Fpw@proxy.corp:8443",
+            "http://alice:Corp%2Fpw@proxy.corp:8443/path",
+            "http://alice:Corp%2Fpw@proxy.corp:port",
+            "socks5://alice:Corp%2Fpw@proxy.corp",
+        ] {
+            let Err(e) = super::Proxy::parse(url) else {
+                panic!("{url} parsed")
+            };
+            assert!(!e.contains("Corp%2Fpw") && !e.contains("alice"), "{e}");
+            assert!(e.contains("***@proxy.corp"), "{e}");
+        }
+    }
+
     use super::*;
     use std::collections::HashMap;
 

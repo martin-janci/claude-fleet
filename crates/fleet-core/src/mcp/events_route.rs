@@ -490,7 +490,8 @@ pub(crate) const KIND_FENCES: &[(&str, KindFence)] = &[
         "account",
         KindFence::NoSessionContent(
             "an `AccountRow`: a Claude account, its plan and its limits; or a removed \
-            account's uuid",
+            account's uuid. An org-fenced stream gets only the accounts its hosts are \
+            logged in to (`org_sees_account_frame`, review w88-3)",
         ),
     ),
     (
@@ -858,6 +859,9 @@ pub(crate) fn fence_frame_as(
     if delivery == Delivery::Replay {
         return None;
     }
+    if !org_sees_account_frame(scope, msg, store) {
+        return None;
+    }
     match kind_fence(msg.kind()) {
         None => {
             tracing::warn!(
@@ -883,6 +887,28 @@ pub(crate) fn fence_frame_as(
             }
         },
     }
+}
+
+/// An `account:*` or `account_usage:*` frame reaches an org-fenced stream
+/// only for an account a host of its scope is logged in to: what
+/// `list_accounts` and `account_usage` serve it (review w88-3). Every other
+/// kind, and an unfenced stream, passes.
+fn org_sees_account_frame(scope: &ViewScope, msg: &EventMessage, store: &Mutex<Store>) -> bool {
+    let field = match msg.kind() {
+        "account" => "uuid",
+        "account_usage" => "account_uuid",
+        _ => return true,
+    };
+    if matches!(scope.org, crate::service::orgs::OrgScope::All) {
+        return true;
+    }
+    let Some(uuid) = msg.payload.get(field).and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    let Ok(s) = store.lock() else {
+        return false;
+    };
+    crate::service::hosts::accounts_in_scope(&s, &scope.org).is_none_or(|seen| seen.contains(uuid))
 }
 
 /// A `session:*` frame. See [`fence_frame`] for the two shapes, and
@@ -3254,5 +3280,69 @@ mod tests {
         // Projected like any other frame, for the same reason.
         let projected = departure_event(42, Some(&vec!["id".to_string()]), 7, 3);
         assert_eq!(format!("{projected:?}"), format!("{real:?}"));
+    }
+
+    /// Review w88-3: a stream bound to org A gets `account:*` and
+    /// `account_usage:*` frames only for the accounts A's hosts are logged
+    /// in to; an unbound stream gets them all.
+    #[test]
+    fn an_org_bound_stream_gets_only_its_hosts_accounts() {
+        let s = Store::open_in_memory().unwrap();
+        let a = s.add_org("Company A", None, false).unwrap().id;
+        let b = s.add_org("Company B", None, false).unwrap().id;
+        for (host, org, uuid) in [("h-a", a, "ua"), ("h-b", b, "ub")] {
+            s.upsert_host(host).unwrap();
+            s.set_host_org(host, Some(org)).unwrap();
+            s.upsert_account(&crate::store::AccountRow {
+                uuid: uuid.into(),
+                ..Default::default()
+            })
+            .unwrap();
+            s.set_host_account(host, Some(uuid)).unwrap();
+        }
+        let store = Mutex::new(s);
+        let scope_of = |org_id: Option<i64>| {
+            let caller = Caller {
+                api: None,
+                host_alias: None,
+                client: Some(super::super::auth::ClientRef {
+                    id: 1,
+                    name: "phone".into(),
+                    trusted: false,
+                    org_id,
+                    person_id: None,
+                }),
+                mode: crate::mcp::auth::TokenMode::Full,
+                pane: None,
+                is_personal_owner: false,
+                is_fleet_admin: false,
+            };
+            caller.view_scope(&store.lock().unwrap()).unwrap()
+        };
+        let frame = |name: &'static str, payload: serde_json::Value| EventMessage {
+            name,
+            payload,
+            seq: 1,
+        };
+        let (bound, free) = (scope_of(Some(a)), scope_of(None));
+        for uuid in ["ua", "ub"] {
+            let frames = [
+                frame("account:upserted", serde_json::json!({ "uuid": uuid })),
+                frame("account:removed", serde_json::json!({ "uuid": uuid })),
+                frame(
+                    "account_usage:updated",
+                    serde_json::json!({ "account_uuid": uuid }),
+                ),
+            ];
+            for f in &frames {
+                assert_eq!(
+                    fence_frame(&bound, f, &store).is_some(),
+                    uuid == "ua",
+                    "{} {uuid}",
+                    f.name
+                );
+                assert!(fence_frame(&free, f, &store).is_some(), "{}", f.name);
+            }
+        }
     }
 }

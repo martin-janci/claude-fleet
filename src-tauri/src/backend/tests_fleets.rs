@@ -526,7 +526,7 @@ fn one_hub_added_twice_under_two_urls_is_spotted_by_its_fleet_id() {
             .duplicate_of
             .clone()
     };
-    // The first in slot order keeps working; the later one is the duplicate.
+    // The first added keeps working; the later one is the duplicate.
     assert_eq!(dup("company"), None);
     assert_eq!(dup("company-2").as_deref(), Some("\"company\""));
     assert_eq!(dup("lab"), None);
@@ -541,6 +541,35 @@ fn one_hub_added_twice_under_two_urls_is_spotted_by_its_fleet_id() {
     let err = w.fleets.select(&primary, Some("company-2")).unwrap_err();
     assert_eq!(err.code, codes::E_EXISTS);
     assert!(w.fleets.select(&primary, Some("company")).is_ok());
+}
+
+/// Review w12-3: of two fleets naming one hub, the one added later is the
+/// duplicate, whatever their slot ids sort as.
+#[test]
+fn the_fleet_added_later_is_the_duplicate_whatever_its_slot_sorts_as() {
+    let w = world(
+        &[
+            record("work", "https://fleet.papayapos.dev"),
+            record("company", "https://10.0.0.7"),
+        ],
+        Tokens::with(&[("work", "cl_a"), ("company", "cl_b")]),
+    );
+    for slot in ["work", "company"] {
+        w.fleets
+            .status_of(slot)
+            .unwrap()
+            .hub_fleet_id(Some("f-1".to_string()));
+    }
+    let list = w.fleets.list(&standalone());
+    let dup = |slot: &str| {
+        list.iter()
+            .find(|f| f.id == slot)
+            .unwrap()
+            .duplicate_of
+            .clone()
+    };
+    assert_eq!(dup("work"), None, "the fleet added first stays shown");
+    assert_eq!(dup("company").as_deref(), Some("\"work\""));
 }
 
 #[test]

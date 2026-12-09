@@ -263,7 +263,7 @@ Parameters (* required): `host`
 
 SSH hosts in the user's ~/.ssh/config: candidates for add_host.
 
-Access: the master, a paired device or a per-host token · readonly tokens too · deadline 60 s.
+Access: the master or a fleet admin's own device · readonly tokens too · deadline 60 s.
 
 ### `discover_lost_sessions`
 
@@ -1167,7 +1167,7 @@ Parameters (* required): `forbidden_org_ids`, `forbidden_project_ids`, `uuid`*
 
 ### `set_client_trust`
 
-Grant or withdraw trust in a paired client by name: a trusted client's prompts and messages are delivered without the untrusted-content marker, like the master's raw=true. Trust a device you type on, never an agent's token. E_NOTFOUND for an unknown live name. Master token only.
+Grant or withdraw trust in a paired client by name. Trust is its person's: every full device of theirs may change fleet settings, orgs and devices, add hosts and install fleet-agent, add accounts and tracker credentials, and approve held calls, and their prompts and messages are delivered without the untrusted-content marker, like the master's raw=true. Trust a device you type on, never an agent's token. E_NOTFOUND for an unknown live name. Master token only.
 
 Access: the master token only · deadline 60 s.
 

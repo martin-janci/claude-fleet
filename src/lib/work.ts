@@ -586,8 +586,10 @@ export interface TitleDraft {
 
 /** A title drafted from a new task's notes: one model call on a host,
  *  behind `work.draft_task_titles`. Nothing is stored. */
-export function draftTaskTitle(notes: string): Promise<Result<TitleDraft>> {
-  return invokeCmd<TitleDraft>('draft_task_title', { args: { notes: notes.trim() } });
+export function draftTaskTitle(notes: string, projectId: number | null = null): Promise<Result<TitleDraft>> {
+  // The project picks its org's hosts: an org's notes never run on another
+  // org's host (review w18-3).
+  return invokeCmd<TitleDraft>('draft_task_title', { args: { notes: notes.trim(), project_id: projectId } });
 }
 
 /** The statuses a person may give a native item (`blocked` is a session's

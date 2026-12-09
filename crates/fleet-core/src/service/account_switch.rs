@@ -331,9 +331,12 @@ pub fn plan(
     // Accounts some live session in the fleet runs on: their use moves, so
     // an old reading of theirs may be hours behind. A session on a
     // signed-out login spends nothing (review w10-2).
+    // Claude panes only, as placement counts them (review w15-3): a shell
+    // pane carries the host's account and spends nothing on it.
     let in_use: BTreeSet<&str> = sessions
         .iter()
         .filter(|r| r.status != "ghost" && r.lost_at.is_none())
+        .filter(|r| r.kind != "shell" && r.agent == crate::store::AGENT_CLAUDE)
         .filter(|r| !signed_out_at(&r.host_alias, r.claude_profile.as_deref()))
         .filter_map(|r| r.account_uuid.as_deref())
         .collect();

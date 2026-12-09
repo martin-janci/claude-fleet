@@ -82,18 +82,27 @@ pub fn plan(ctx: &DecideCtx, req: &DecideRequest) -> Option<Job> {
     // Not `control_route` (review 23b w12-2): its one request holds the
     // targets of every consenting org under `org_id: None`, so the host's
     // org cannot fence it.
+    // Not a feature that may carry Claude's own text (review w18-2):
+    // mission triage, duplicate and quick answer add it when the org has
+    // D48, and the D48 consent names Jev only as its recipient.
     if req.caller() != Caller::Live
         || !matches!(req.request.question, Question::Choice { .. })
         || req.feature.sends_reply_text()
+        || req.feature.reply_text_words().is_some()
         || req.feature == Feature::ControlRoute
     {
         return None;
     }
     let now = ctx.now();
     let s = lock(&ctx.store).ok()?;
+    // Jev's kill switch and the org's consent (D31) hold for the second
+    // opinion too (review w18-1): two adapters call `decide` without a gate
+    // of their own.
     if !settings::get_bool(&s, settings::DECIDE_HAIKU_SHADOW)
         || FeatureMode::of(&s, req.feature) == FeatureMode::Off
         || !owns_the_fleet(&s)
+        || !settings::get_bool(&s, settings::DECIDE_JEV_ENABLED)
+        || !super::consents(&s, req.feature, req.org_id)
     {
         return None;
     }

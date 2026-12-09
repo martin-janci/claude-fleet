@@ -1011,12 +1011,15 @@ impl FleetTools {
             &caller,
         )?;
         let s = lock(&self.store).map_err(to_mcp_err)?;
-        let row = tasks::cancel_task_by_person(
-            &s,
-            task.id,
-            &format!("cancelled by {}", caller.label()),
-            &caller.label(),
-        )
+        let reason = format!("cancelled by {}", caller.label());
+        // Only a person's cancel holds the mission item: a session's own
+        // (its worker, stuck) counts as a failed attempt, as before, and
+        // `work_link {hold}` refuses a session the same way (review w07-2).
+        let row = if caller.work_decider() == crate::store::Decider::Person {
+            tasks::cancel_task_by_person(&s, task.id, &reason, &caller.label())
+        } else {
+            tasks::cancel_task(&s, task.id, &reason)
+        }
         .map_err(to_mcp_err)?;
         ok_json(&row)
     }
@@ -1736,6 +1739,7 @@ impl FleetTools {
                     self.ssh.as_ref(),
                     notes,
                     args.host_alias.as_deref(),
+                    args.project_id,
                     &scope,
                 )
                 .await

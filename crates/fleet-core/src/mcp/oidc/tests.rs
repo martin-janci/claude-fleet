@@ -704,3 +704,22 @@ async fn the_providers_error_and_a_bad_device_name_end_on_a_page() {
     let (status, _, _) = get(&app, "/auth/oidc/start?name=a%0Ab", None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+/// Review w08-3: a full map of pending sign-ins refuses the next start
+/// instead of dropping the oldest, which is a person's own sign-in still at
+/// the provider.
+#[tokio::test]
+async fn a_full_pending_map_refuses_a_new_start_and_keeps_the_oldest() {
+    let fake = fake_with_discovery();
+    let oidc = OidcProvider::with_transport(config(), Arc::new(fake.clone()));
+    let redirect = format!("{HUB}/auth/oidc/callback");
+    let (url, first) = oidc.begin(&redirect, None).await.unwrap();
+    for _ in 1..MAX_PENDING_LOGINS {
+        oidc.begin(&redirect, None).await.unwrap();
+    }
+    let err = oidc.begin(&redirect, None).await.unwrap_err();
+    assert!(matches!(err, Refusal::Busy(_)), "{err:?}");
+    assert_eq!(err.status(), StatusCode::TOO_MANY_REQUESTS);
+    token_answer(&fake, &id_claims(&query_param(&url, "nonce")), &[]);
+    oidc.finish(&redirect, "c", &first).await.unwrap();
+}

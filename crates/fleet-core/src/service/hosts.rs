@@ -194,6 +194,34 @@ pub fn list_accounts(store: &Mutex<Store>) -> Result<Vec<crate::store::AccountRo
     s.list_accounts().map_err(IpcError::from)
 }
 
+/// The Claude accounts an org-fenced caller sees: those a host in its
+/// scope is logged in to, by its own login or a profile. `None` for an
+/// unfenced caller, who sees every account. A device bound to one company
+/// never reads another company's billing emails, plans or usage (review
+/// w88-3), as `suggest_placement` never weighs another org's logins.
+pub fn accounts_in_scope(
+    s: &Store,
+    scope: &crate::service::orgs::OrgScope,
+) -> Option<std::collections::HashSet<String>> {
+    if matches!(scope, crate::service::orgs::OrgScope::All) {
+        return None;
+    }
+    Some(
+        crate::service::health::hosts_in_scope(s, scope)
+            .into_iter()
+            .flat_map(|h| {
+                let profiles: Vec<String> = h
+                    .claude_profiles
+                    .iter()
+                    .flatten()
+                    .filter_map(|p| p.account_uuid.clone())
+                    .collect();
+                h.account_uuid.into_iter().chain(profiles)
+            })
+            .collect(),
+    )
+}
+
 #[derive(Serialize, Deserialize, rmcp::schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars", rename = "AddHostParams")]
 pub struct AddHostArgs {

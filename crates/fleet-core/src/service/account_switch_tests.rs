@@ -261,6 +261,33 @@ fn an_idle_logins_old_reading_still_makes_it_a_target() {
     assert_eq!(p[0].target.profile.as_deref(), Some("spare"));
 }
 
+/// Review w15-3: a shell pane on the spare login spends nothing on it, so
+/// the login keeps the idle allowance for its old reading.
+#[test]
+fn a_shell_pane_does_not_make_a_spare_login_busy() {
+    let (s, _, _) = fleet();
+    session(&s, "s2", "acct-work", None);
+    let sh = session(&s, "mac-sh", "acct-spare", None);
+    s.conn_for_test()
+        .execute(
+            "UPDATE sessions SET kind = 'shell', agent = 'shell' WHERE id = ?1",
+            [sh],
+        )
+        .unwrap();
+    s.conn_for_test()
+        .execute(
+            "UPDATE account_usage_snapshots SET fetched_at = ?1 WHERE account_uuid = 'acct-spare'",
+            [NOW - 9 * 3600],
+        )
+        .unwrap();
+    let p = plan_now(&s);
+    assert!(
+        p.iter()
+            .any(|x| x.target.profile.as_deref() == Some("spare")),
+        "{p:?}"
+    );
+}
+
 #[test]
 fn a_busy_logins_old_reading_is_no_target() {
     let (s, _, _) = fleet();

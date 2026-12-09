@@ -82,6 +82,25 @@ pub fn validate_client_name(name: &str) -> Result<String, crate::ipc_error::IpcE
     Ok(trimmed.to_string())
 }
 
+/// Refuse the name Control's own token holds (review w19-1). Every
+/// operator fence is a name test (`Caller::is_operator`), so a device
+/// renamed or paired as `ux-agent` would pass for Control, and Control's
+/// token renamed away from it would turn into a trusted owner device. Only
+/// `operator::ensure_operator` inserts that name, through
+/// [`Store::insert_client_token`] directly.
+pub fn refuse_reserved_client_name(name: &str) -> Result<(), crate::ipc_error::IpcError> {
+    if name.trim() == crate::service::operator::OPERATOR_CLIENT_NAME {
+        return Err(crate::ipc_error::IpcError::new(
+            codes::E_VALIDATE,
+            format!(
+                "the client name '{}' is reserved for Control's own token",
+                crate::service::operator::OPERATOR_CLIENT_NAME
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Check a client mode: one of [`CLIENT_MODES`].
 pub fn validate_client_mode(mode: &str) -> Result<(), crate::ipc_error::IpcError> {
     if CLIENT_MODES.contains(&mode) {
@@ -459,6 +478,8 @@ impl Store {
     ) -> Result<ClientTokenRow, crate::ipc_error::IpcError> {
         let name = name.trim();
         let to = &validate_client_name(to)?;
+        refuse_reserved_client_name(name)?;
+        refuse_reserved_client_name(to)?;
         let n = self
             .conn
             .execute(
@@ -1042,6 +1063,29 @@ mod tests {
             s.set_client_person(name, person).unwrap();
         }
         (token, row.id)
+    }
+
+    /// Review w19-1: Control's token name is reserved both ways. A device
+    /// renamed to `ux-agent` would pass every operator fence, and Control's
+    /// token renamed away would become a trusted owner device.
+    #[test]
+    fn nothing_is_renamed_to_or_from_controls_token_name() {
+        let s = store();
+        let op = crate::service::operator::OPERATOR_CLIENT_NAME;
+        pair_test(&s, op, "full", None);
+        pair_test(&s, "laptop", "full", None);
+        let e = s.rename_client_token(op, "Control").unwrap_err();
+        assert_eq!(e.code, codes::E_VALIDATE, "{e:?}");
+        let e = s
+            .rename_client_token("laptop", &format!(" {op} "))
+            .unwrap_err();
+        assert_eq!(e.code, codes::E_VALIDATE, "{e:?}");
+        assert!(
+            s.live_client_token(op).is_ok(),
+            "Control's row is untouched"
+        );
+        assert!(s.live_client_token("laptop").is_ok());
+        assert!(crate::store::refuse_reserved_client_name("phone").is_ok());
     }
 
     /// [`pair_test`]'s token.

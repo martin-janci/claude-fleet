@@ -1159,7 +1159,23 @@ pub(super) fn find_audit_session(
         return None;
     }
     let (host, name) = store.get_controller().ok().flatten()?;
-    store.get_session(&name, &host).ok().flatten().map(|r| r.id)
+    // The record is kept by name: a later session that took the name is
+    // the controller only while it is the hub's (review w02-3), so another
+    // person's row never collects the fleet's session-less audit.
+    let row = store.get_session(&name, &host).ok().flatten()?;
+    let hubs =
+        row.owner_person_id.is_none() || controller_row_is_the_hubs(store, &row).unwrap_or(false);
+    hubs.then_some(row.id)
+}
+
+/// `row` belongs to the hub's owner, or the hub has one person.
+fn controller_row_is_the_hubs(
+    store: &Store,
+    row: &crate::store::SessionRow,
+) -> Result<bool, IpcError> {
+    let sole = store.sole_enabled_person()?;
+    let owner = store.personal_owner_id()?;
+    Ok(sole.is_some() || (owner.is_some() && row.owner_person_id == owner))
 }
 
 /// May this caller make `row` the fleet's controller (review w44-1)?
@@ -1168,9 +1184,12 @@ pub(super) fn find_audit_session(
 /// on its timeline, and kill / GC / auto-restore / account switch all step
 /// around it. So reaching the row (`drive`) is not enough:
 ///
-/// * the master and a fleet admin's own device may, for any row they reach;
-/// * a per-host token (the agent inside the session) may when the row is the
-///   hub owner's, or the hub has one person;
+/// * the master may, for any row it reaches;
+/// * Control never: it has no reason to move the controller (review w07-1);
+/// * a fleet admin's own device and a per-host token (the agent inside the
+///   session) may when the row is the hub owner's, nobody's, or the hub has
+///   one person. A non-owner fleet admin's own row would otherwise collect
+///   the owner's session-less audit rows (review w07-1);
 /// * any other person may only for a row they OWN (no grant confers it), and
 ///   only when they are the hub's owner or its one person.
 pub(super) fn may_register_controller(
@@ -1178,13 +1197,18 @@ pub(super) fn may_register_controller(
     caller: &Caller,
     row: &crate::store::SessionRow,
 ) -> Result<bool, IpcError> {
-    if caller.is_master_or_fleet_admin_device() {
+    if caller.is_master() {
         return Ok(true);
+    }
+    if caller.is_operator() {
+        return Ok(false);
+    }
+    let rows_person_is_the_hubs = controller_row_is_the_hubs(store, row)?;
+    if caller.is_master_or_fleet_admin_device() {
+        return Ok(rows_person_is_the_hubs || row.owner_person_id.is_none());
     }
     let sole = store.sole_enabled_person()?;
     let owner = store.personal_owner_id()?;
-    let rows_person_is_the_hubs =
-        sole.is_some() || (owner.is_some() && row.owner_person_id == owner);
     if caller.host_alias.is_some() {
         return Ok(rows_person_is_the_hubs);
     }
