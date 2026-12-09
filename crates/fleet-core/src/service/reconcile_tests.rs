@@ -975,10 +975,12 @@ async fn stale_probe_does_not_ghost_a_row_stamped_after_it_started() {
         let s = f.store.lock().unwrap();
         s.upsert_session("fresh", "alpha", None, None, 1, 1, "running", None)
             .unwrap();
-        s.mark_sessions_reconciled("alpha", &["fresh".to_string()], now_unix())
+        let stamp = now_unix();
+        s.mark_sessions_reconciled("alpha", &["fresh".to_string()], stamp)
             .unwrap();
+        stamp
     };
-    let (res, ()) = tokio::join!(
+    let (res, fresh_stamp) = tokio::join!(
         reconcile_sessions_with(&f.store, &f.deps),
         concurrent_create
     );
@@ -991,11 +993,22 @@ async fn stale_probe_does_not_ghost_a_row_stamped_after_it_started() {
         "a row stamped after the probe started is not this probe's to ghost"
     );
 
-    // A probe that starts in a later second is authoritative for it.
-    next_unix_second().await;
+    // A probe that starts in a later second is authoritative for it. Waited
+    // for against `fresh`'s own stamp, not "a second after now": a wall
+    // clock stepped back meanwhile (a WSL2 runner's Hyper-V time sync) would
+    // otherwise start this pass in the stamp's second, where the guard
+    // rightly protects the row (CI, 2026-12-03, on APOLLO).
+    while now_unix() <= fresh_stamp {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     f.list("alpha", "");
     f.pass().await;
-    assert_eq!(f.row("fresh", "alpha").status, "ghost");
+    assert_eq!(
+        f.row("fresh", "alpha").status,
+        "ghost",
+        "fresh stamped {fresh_stamp}; this pass started at {:?}",
+        f.deps.newest_written("alpha")
+    );
 }
 
 // ── 3. bg agents ────────────────────────────────────────────────────────────
