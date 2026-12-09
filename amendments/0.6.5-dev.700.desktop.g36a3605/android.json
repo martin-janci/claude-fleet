@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "version": "0.6.5-dev.700.desktop.g36a3605",
+  "mobile_accepts": [
+    0,
+    18
+  ],
+  "components": {
+    "android": {
+      "version": "0.6.5-dev.700.desktop.g36a3605",
+      "artifacts": [
+        {
+          "kind": "apk",
+          "url": "https://github.com/martin-janci/fleet-mobile/releases/download/v0.6.5-dev.700.desktop.g36a3605/fleet-mobile-0.6.5-dev.700.desktop.g36a3605.apk",
+          "sha256": "87069bfd12e24cc28ebca713a8ab48227591d467da30ca5c27a2c343731c0e7a",
+          "size": 18598208,
+          "version_code": 492946,
+          "signer_sha256": "87081ff376e7ad2cb3082bf8f48dac2f451bffda66693b575c31cd4c354b9a15"
+        }
+      ]
+    }
+  }
+}
