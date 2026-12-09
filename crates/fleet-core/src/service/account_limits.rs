@@ -367,9 +367,10 @@ impl OverLimit {
         }
     }
 
-    /// [`Self::reason`] without what it means for the next run: the login,
-    /// how far past the line it is, and when it resets.
-    pub fn state(&self) -> String {
+    /// Whose limit it is, the words [`Self::reason`] starts with: "profile
+    /// work on mac (ada@x)", or "the account of …" for a daily limit. It
+    /// holds still while the usage numbers after it move (w69-2).
+    pub fn subject(&self) -> String {
         let who = match &self.login.profile {
             Some(p) => format!("profile {p} on {}", self.host_alias),
             None => format!("{}'s own login", self.host_alias),
@@ -378,8 +379,19 @@ impl OverLimit {
             Some(e) => format!("{who} ({e})"),
             None => who,
         };
+        if self.daily.is_some() {
+            format!("the account of {who}")
+        } else {
+            who
+        }
+    }
+
+    /// [`Self::reason`] without what it means for the next run: the login,
+    /// how far past the line it is, and when it resets.
+    pub fn state(&self) -> String {
+        let who = self.subject();
         if let Some(d) = &self.daily {
-            return format!("the account of {who} {}", d.reason());
+            return format!("{who} {}", d.reason());
         }
         let reset = match self.resets_at {
             Some(at) => format!(" · resets {}", utc_stamp(at)),

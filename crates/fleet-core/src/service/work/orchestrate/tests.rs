@@ -2387,3 +2387,34 @@ fn the_waiting_list_holds_only_missions_that_wait_on_a_person() {
         .unwrap()
         .is_empty());
 }
+
+/// w69-3: a person's cancel of a member's implement run holds the item, so
+/// the loop does not start a retry beside the worker still running; a
+/// cancelled review leaves no hold.
+#[test]
+fn cancelling_a_members_implement_run_holds_its_item() {
+    let fx = fixture();
+    let (one, two) = (member(&fx, "one"), member(&fx, "two"));
+    let s = lock(&fx.deps.store).unwrap();
+    s.upsert_host("h").unwrap();
+    let task = |name: &str, item: i64, role: &str| -> i64 {
+        let sid = s
+            .upsert_session(name, "h", None, None, 0, 0, "running", None)
+            .unwrap();
+        s.conn_ref()
+            .execute(
+                "INSERT INTO tasks (worker_session_id, state, created_at, nonce, work_item_id, role) \
+                 VALUES (?1, 'running', 1, ?2, ?3, ?4)",
+                rusqlite::params![sid, name, item, role],
+            )
+            .unwrap();
+        s.conn_ref().last_insert_rowid()
+    };
+    let held = |item: i64| s.get_work_item(item).unwrap().unwrap().held_at.is_some();
+    let impl_run = task("w1", one, "implement");
+    crate::service::tasks::cancel_task_by_person(&s, impl_run, "x", "ana").unwrap();
+    assert!(held(one), "the implement run's item is on hold");
+    let review = task("w2", two, "review");
+    crate::service::tasks::cancel_task_by_person(&s, review, "x", "ana").unwrap();
+    assert!(!held(two), "a cancelled review holds nothing");
+}
