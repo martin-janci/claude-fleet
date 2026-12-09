@@ -474,10 +474,16 @@ impl ServerHandler for FleetTools {
         // own protocol errors (unknown tool, bad arguments) stay JSON-RPC.
         // `approval` is how a gated call was let through (F1/F2), for its
         // receipt.
-        let (answer, approval) = guard::tracking_approval(guard::with_call_args(
-            call_args,
-            bounded(&tool, tool_deadline(&tool), self.tool_router.call(tcc)),
-        ))
+        // Every line the call logs (`audit`'s included) names who made it
+        // (w72-3): for a call that names no session it is the only trace.
+        let span = tracing::info_span!("mcp", caller = %guard::scrub_line(&label));
+        let (answer, approval) = tracing::Instrument::instrument(
+            guard::tracking_approval(guard::with_call_args(
+                call_args,
+                bounded(&tool, tool_deadline(&tool), self.tool_router.call(tcc)),
+            )),
+            span,
+        )
         .await;
         // One counter write per call, on the same dimension the rate limiter
         // and the stream cap key on — so a number on `/metrics` lines up with
