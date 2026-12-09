@@ -34,6 +34,12 @@ pub enum StuckKind {
     PressEnter,
 }
 
+/// Claude Code's first-run screen (the theme picker), lowercased as the
+/// pane is read. A fleet session shows it only under a login that was never
+/// set up, and the sign-in menu is the screen after it: read as
+/// [`StuckKind::AuthMenu`].
+const FIRST_RUN_THEME_CUE: &str = "choose the text style that looks best";
+
 impl StuckKind {
     /// Every value, in documentation order.
     pub const ALL: &'static [StuckKind] = &[
@@ -675,6 +681,7 @@ pub(crate) fn detect_stuck(text: &str) -> Option<StuckKind> {
             || l.contains("choose an account")
             || l.contains("select an account")
             || l.contains("log in to claude")
+            || l.contains(FIRST_RUN_THEME_CUE)
             || (login_and_subscription && (l.contains("login") || l.contains("subscription")))
     });
     // And, as for the trust prompt, not when a tool call or a permission
@@ -690,7 +697,8 @@ pub(crate) fn detect_stuck(text: &str) -> Option<StuckKind> {
         let named = lines[at].contains("select login method")
             || lines[at].contains("choose an account")
             || lines[at].contains("select an account")
-            || lines[at].contains("log in to claude");
+            || lines[at].contains("log in to claude")
+            || lines[at].contains(FIRST_RUN_THEME_CUE);
         let menu_row = || {
             lines[at..].iter().any(|l| {
                 l.contains("claude account with subscription")
@@ -1679,6 +1687,27 @@ mod tests {
         }
         let footer = format!("{}\n  press enter to continue\n", pane.trim_end());
         assert_eq!(analyze(&footer).stuck, None, "under the box");
+    }
+
+    #[test]
+    fn the_first_run_theme_picker_is_the_sign_in_flow() {
+        // 2026-12-09, apollo: a session started under a login that had never
+        // been set up sat on Claude Code's first screen for a day, read as
+        // an idle session. The sign-in menu is the screen after it.
+        let intel = analyze(
+            " Let's get started.\n\n Choose the text style that looks best with your terminal\n \
+             To change this later, run /theme\n\n ❯ 1. Dark mode ✔\n   2. Light mode\n\n \
+             ╌╌╌╌╌╌╌╌╌╌╌╌\n  2 -  console.log(\"Hello, World!\");\n  2 +  console.log(\"Hello, Claude!\");\n \
+             ╌╌╌╌╌╌╌╌╌╌╌╌\n  Syntax theme: Monokai Extended (ctrl+t to disable)\n",
+        );
+        assert_eq!(intel.stuck, Some(StuckKind::AuthMenu));
+        assert_eq!(intel.derived_status, Some(ClaudeStatus::Blocked));
+        // A session that quotes the words above its input box is not there.
+        let quoted = analyze(
+            "● It says \"Choose the text style that looks best with your terminal\".\n\n\
+             ────────────\n❯ \n────────────\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n",
+        );
+        assert_eq!(quoted.stuck, None);
     }
 
     #[test]

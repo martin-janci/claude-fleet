@@ -65,8 +65,11 @@ impl Config {
         if !settings::get_bool(s, settings::AUTOFIX_DETECTOR_OPERATOR) {
             off.push("operator_unbound");
         }
+        // One answer for both host detectors: a host's stale files and a
+        // host fleet cannot reach are the same "watch my hosts".
         if !settings::get_bool(s, settings::AUTOFIX_DETECTOR_HOST) {
             off.push("host");
+            off.push(super::host_unreachable::KIND);
         }
         if !settings::get_bool(s, settings::AUTOFIX_DETECTOR_MCP_ENTRY) {
             off.push("host_mcp_entry");
@@ -209,6 +212,17 @@ pub trait FixExec: Send + Sync {
         tmux_name: &str,
     ) -> Result<PressEnterOutcome, IpcError>;
     async fn recreate(&self, session_id: i64) -> Result<(), IpcError>;
+    /// Resume the session under `profile` (`""` = the host's own login):
+    /// `restart_session { profile }`.
+    async fn switch_login(
+        &self,
+        host: &str,
+        tmux_name: &str,
+        profile: &str,
+    ) -> Result<(), IpcError>;
+    /// Restart the host's `fleet-agent` service over SSH, past the agent
+    /// transport (`host_unreachable::RESTART_AGENT_SCRIPT`).
+    async fn restart_agent(&self, host: &str) -> Result<(), IpcError>;
 }
 
 /// The connected agents as `(alias, agent version)`, for the re-scan.
@@ -334,6 +348,101 @@ impl FixExec for SshFixExec<'_> {
         .await
         .map(|_| ())
     }
+
+    async fn switch_login(
+        &self,
+        host: &str,
+        tmux_name: &str,
+        profile: &str,
+    ) -> Result<(), IpcError> {
+        crate::service::sessions::restart_session(
+            crate::service::sessions::RestartSessionArgs {
+                host_alias: host.to_string(),
+                name: tmux_name.to_string(),
+                force: false,
+                profile: Some(profile.to_string()),
+                model: None,
+                effort: None,
+            },
+            self.store,
+            self.ssh,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn restart_agent(&self, host: &str) -> Result<(), IpcError> {
+        let script = crate::shell::quote(super::host_unreachable::RESTART_AGENT_SCRIPT);
+        let out = self
+            .ssh
+            .run_over_ssh(
+                host,
+                &["bash", "-c", &script],
+                std::time::Duration::from_secs(10),
+                std::time::Duration::from_secs(30),
+            )
+            .await?;
+        restart_result(host, &out)
+    }
+}
+
+/// The restart worked only when the script exited 0 and printed
+/// `restarted` (it prints why not, and still exits 0, on a host that runs
+/// the agent with no service).
+fn restart_result(host: &str, out: &std::process::Output) -> Result<(), IpcError> {
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if out.status.success() && stdout.lines().any(|l| l.trim() == "restarted") {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let said = format!("{} {}", stdout.trim(), stderr.trim());
+    Err(IpcError::new(
+        codes::E_INTERNAL,
+        format!(
+            "the fleet agent on {host} was not restarted: {}",
+            said.trim()
+        ),
+    ))
+}
+
+/// `(host, address)` for every host the hub's ssh config gives a HostName,
+/// and the ssh alias itself for the rest (an alias no config block names is
+/// the name ssh resolves). Read at most once in [`ADDRESSES_TTL`]: the scan
+/// runs under the store's guard, and the file changes when a person edits it.
+fn host_addresses(hosts: &[crate::store::HostRow]) -> Vec<(String, String)> {
+    use std::sync::LazyLock;
+    use std::time::{Duration, Instant};
+    const ADDRESSES_TTL: Duration = Duration::from_secs(300);
+    type Cached = Option<(Instant, Vec<crate::ssh_config::SshHost>)>;
+    static CONFIG: LazyLock<Mutex<Cached>> = LazyLock::new(|| Mutex::new(None));
+    // A test never reads the machine's own ssh config.
+    let config = if cfg!(test) {
+        Vec::new()
+    } else {
+        let Ok(mut c) = CONFIG.lock() else {
+            return Vec::new();
+        };
+        match c.as_ref() {
+            Some((at, hosts)) if at.elapsed() < ADDRESSES_TTL => hosts.clone(),
+            _ => {
+                let read = crate::ssh_config::load_user_config();
+                *c = Some((Instant::now(), read.clone()));
+                read
+            }
+        }
+    };
+    hosts
+        .iter()
+        .filter_map(|h| {
+            let ssh_alias = h.ssh_alias.as_deref().filter(|a| !a.is_empty())?;
+            let address = config
+                .iter()
+                .find(|c| c.alias == ssh_alias)
+                .and_then(|c| c.hostname.clone())
+                .unwrap_or_else(|| ssh_alias.to_string());
+            Some((h.alias.clone(), address))
+        })
+        .collect()
 }
 
 /// The agent was pinned (it installs at its next update check) but its
@@ -392,6 +501,7 @@ pub fn gather(s: &Store, live_agents: &[(String, String)], now: i64) -> Result<S
         now,
         owner: s.personal_owner_id()?,
         client_tokens,
+        host_addresses: host_addresses(&hosts),
         hosts,
         health: rows,
         sessions,
@@ -484,6 +594,47 @@ async fn execute(store: &Mutex<Store>, exec: &dyn FixExec, plan: &FixPlan) -> Re
                 ));
             }
             exec.recreate(*session_id).await
+        }
+        FixPlan::SwitchLogin {
+            session_id,
+            host,
+            tmux_name,
+            profile,
+        } => {
+            // As for the keystrokes: the plan names a pane, and it is
+            // followed only while that pane is still this session's and
+            // still shows the sign-in menu.
+            let row = still_stuck(store, *session_id, "auth_menu")?;
+            if row.host_alias != *host || row.tmux_name != *tmux_name {
+                return Err(IpcError::new(
+                    codes::E_INVALID,
+                    format!(
+                        "that session is now {} on {}, not the {tmux_name} on {host} this \
+                         finding named; it was not restarted (the next pass refreshes it)",
+                        row.tmux_name, row.host_alias
+                    ),
+                ));
+            }
+            exec.switch_login(&row.host_alias, &row.tmux_name, profile)
+                .await
+        }
+        FixPlan::RestartAgent { host } => {
+            // Re-read under the guard: an agent that redialled while the
+            // finding waited needs no restart, and one would drop the calls
+            // it is carrying.
+            {
+                let s = lock(store)?;
+                let row = s
+                    .get_host_row(host)?
+                    .ok_or_else(|| IpcError::new(codes::E_NOTFOUND, format!("no host {host}")))?;
+                if row.reachable {
+                    return Err(IpcError::new(
+                        codes::E_INVALID,
+                        format!("{host} answers again; its agent was not restarted"),
+                    ));
+                }
+            }
+            exec.restart_agent(host).await
         }
     }
 }
@@ -760,6 +911,7 @@ mod tests {
         presses: AtomicUsize,
         trusts: AtomicUsize,
         recreates: AtomicUsize,
+        switches: Mutex<Vec<String>>,
         attached: bool,
         fail: bool,
     }
@@ -807,6 +959,25 @@ mod tests {
         }
         async fn recreate(&self, _session_id: i64) -> Result<(), IpcError> {
             self.recreates.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn switch_login(
+            &self,
+            host: &str,
+            tmux_name: &str,
+            profile: &str,
+        ) -> Result<(), IpcError> {
+            self.switches
+                .lock()
+                .unwrap()
+                .push(format!("{host}/{tmux_name}/{profile}"));
+            Ok(())
+        }
+        async fn restart_agent(&self, host: &str) -> Result<(), IpcError> {
+            self.switches
+                .lock()
+                .unwrap()
+                .push(format!("restart-agent/{host}"));
             Ok(())
         }
     }
@@ -1138,6 +1309,138 @@ mod tests {
         .unwrap();
         assert_eq!(exec.recreates.load(Ordering::SeqCst), 1);
         assert_eq!(row.state, "cleared");
+    }
+
+    fn switch_plan(sid: i64) -> FixPlan {
+        FixPlan::SwitchLogin {
+            session_id: sid,
+            host: "h1".into(),
+            tmux_name: "work-1".into(),
+            profile: "spare".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_at_the_sign_in_menu_is_resumed_under_the_named_login() {
+        let (store, id, sid) = stuck_seed("auth_menu", switch_plan);
+        let exec = FakeExec::default();
+        let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &|s| {
+            s.set_session_stuck_for_test(sid, None, None);
+            Ok(scan_all(&gather(s, &[], 20)?))
+        })
+        .await
+        .unwrap();
+        assert_eq!(*exec.switches.lock().unwrap(), ["h1/work-1/spare"]);
+        assert_eq!(row.state, "cleared");
+    }
+
+    #[tokio::test]
+    async fn a_session_past_the_sign_in_menu_is_not_restarted() {
+        // Someone signed in between the scan and the apply: the menu is
+        // gone, and a restart would cut off the turn they started.
+        let (store, id, sid) = stuck_seed("auth_menu", switch_plan);
+        store
+            .lock()
+            .unwrap()
+            .set_session_stuck_for_test(sid, None, None);
+        let exec = FakeExec::default();
+        let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &|_| Ok(vec![]))
+            .await
+            .unwrap();
+        assert!(exec.switches.lock().unwrap().is_empty());
+        assert_eq!(row.state, "apply_failed");
+    }
+
+    #[tokio::test]
+    async fn the_controller_is_never_switched() {
+        let (store, id, _sid) = stuck_seed("auth_menu", switch_plan);
+        store
+            .lock()
+            .unwrap()
+            .set_controller("h1", "work-1")
+            .unwrap();
+        let exec = FakeExec::default();
+        let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &|_| Ok(vec![]))
+            .await
+            .unwrap();
+        assert!(exec.switches.lock().unwrap().is_empty());
+        assert_eq!(row.state, "apply_failed");
+    }
+
+    /// A live `host_unreachable` finding for agent host `h1`, with the
+    /// restart fix; the host row says `reachable`.
+    fn agent_down_seed(reachable: bool) -> (Mutex<Store>, i64) {
+        let s = Store::open_in_memory().unwrap();
+        s.insert_host("h1", Some("h1")).unwrap();
+        s.update_host_probe("h1", reachable, None, None, 5).unwrap();
+        let mut fix = safe_fix(true);
+        fix.plan = FixPlan::RestartAgent { host: "h1".into() };
+        let id = sync(&s, &[finding_with(fix, "host_unreachable")], Scope::All, 10)
+            .unwrap()
+            .opened[0];
+        (Mutex::new(s), id)
+    }
+
+    #[tokio::test]
+    async fn an_offline_agent_is_restarted_and_the_row_waits_for_it_to_dial_in() {
+        let (store, id) = agent_down_seed(false);
+        let exec = FakeExec::default();
+        // The agent has not redialled by the re-scan: still found.
+        let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &|s| {
+            let mut fix = safe_fix(true);
+            fix.plan = FixPlan::RestartAgent { host: "h1".into() };
+            let _ = s;
+            Ok(vec![finding_with(fix, "host_unreachable")])
+        })
+        .await
+        .unwrap();
+        assert_eq!(*exec.switches.lock().unwrap(), ["restart-agent/h1"]);
+        assert_eq!(row.state, "verifying");
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_came_back_is_not_restarted() {
+        let (store, id) = agent_down_seed(true);
+        let exec = FakeExec::default();
+        let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &|_| Ok(vec![]))
+            .await
+            .unwrap();
+        assert!(exec.switches.lock().unwrap().is_empty());
+        assert_eq!(row.state, "apply_failed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_restart_counts_only_when_the_script_says_restarted() {
+        use std::os::unix::process::ExitStatusExt;
+        let out = |code: i32, stdout: &str| std::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: Vec::new(),
+        };
+        assert!(restart_result("h1", &out(0, "restarted\n")).is_ok());
+        let e =
+            restart_result("h1", &out(0, "no fleet-agent service here: start it\n")).unwrap_err();
+        assert!(
+            e.message.contains("no fleet-agent service here"),
+            "{}",
+            e.message
+        );
+        assert!(restart_result("h1", &out(1, "restarted\n")).is_err());
+    }
+
+    #[test]
+    fn the_host_toggle_switches_both_host_detectors() {
+        let s = Store::open_in_memory().unwrap();
+        let cfg = Config::read(&s);
+        assert!(cfg.detector_on("host.hooks_silent"));
+        assert!(cfg.detector_on("host_unreachable"));
+        s.set_setting(settings::AUTOFIX_DETECTOR_HOST, "false")
+            .unwrap();
+        let cfg = Config::read(&s);
+        assert!(!cfg.detector_on("host.hooks_silent"));
+        assert!(!cfg.detector_on("host_unreachable"));
+        assert!(cfg.detector_on("stuck.auth_menu"));
     }
 
     #[tokio::test]
@@ -1622,6 +1925,12 @@ mod tests {
             Ok(PressEnterOutcome::Sent)
         }
         async fn recreate(&self, _session_id: i64) -> Result<(), IpcError> {
+            Ok(())
+        }
+        async fn switch_login(&self, _h: &str, _t: &str, _p: &str) -> Result<(), IpcError> {
+            Ok(())
+        }
+        async fn restart_agent(&self, _host: &str) -> Result<(), IpcError> {
             Ok(())
         }
     }

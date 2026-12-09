@@ -17,6 +17,7 @@
     isLost,
     lostLine,
     lostSince,
+    diagnoseLink,
     SIGNAL_LOST_AFTER_MS,
   } from './hub_connection';
   import { checkForUpdate, desktopUpdate, installUpdate } from './updates';
@@ -32,6 +33,9 @@
   const lost = $derived(isLost(c) ? c : null);
   const text = $derived(lostLine(c, $lostSince, hubUrl) ?? connectionBanner(c, hubUrl, { live: true }));
   const retrying = $derived(c.state === 'reconnecting' || c.state === 'offline');
+  // What the transport's words mean and what to do about it, in the line
+  // itself: the words stay under Details.
+  const diagnosis = $derived(lost && lost.reason ? diagnoseLink(lost.reason, hubUrl) : null);
 
   // The next try, as a deadline on this window's clock: set each time the
   // backend reports a new wait, counted down once a second.
@@ -127,6 +131,11 @@
         {/if}
         <!-- Review r13: the transport's own words ("error sending request …
              (os error 111)") are for Details, not the line. -->
+        {#if diagnosis}
+          <span class="diagnosis" data-testid="hub-lost-diagnosis" data-cause={diagnosis.cause} data-vpn={diagnosis.vpn}
+            >{diagnosis.what} {diagnosis.fix}</span
+          >
+        {/if}
         {#if lost && lost.reason}<details class="reason" data-testid="hub-lost-reason"><summary>Details</summary>{lost.reason}</details>{/if}
       {/snippet}
       {#snippet action()}

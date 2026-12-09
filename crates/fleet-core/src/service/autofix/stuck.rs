@@ -6,7 +6,7 @@
 //! |---------------|-----------------------------|------------------------------------------|
 //! | reconnect     | press Enter                 | NeedsApproval                            |
 //! | trust_prompt  | choose the yes row          | NeedsApproval                            |
-//! | auth_menu     | none: a login on the host   | n/a                                      |
+//! | auth_menu     | resume under another signed-in login on the host; none without one: a login on the host | Safe and automatic onto a login of the session's own account, else NeedsApproval |
 //! | press_enter   | press Enter                 | Safe when `playbooks.press_enter` is on (the playbook runs it), else NeedsApproval |
 //! | oom           | recreate                    | Safe when `playbooks.oom_recreate` is on (the playbook runs it), else NeedsApproval |
 //!
@@ -77,6 +77,72 @@ fn accept_trust(r: &SessionRow, kind: &str) -> Fix {
     }
 }
 
+/// The login a session stopped at the sign-in menu can be resumed under:
+/// another login on its host that fleet does not know to be signed out, one
+/// of the session's own account first (the same subscription, so nothing
+/// about who pays changes), a setup token before a `/login` among equals.
+/// `(profile, same account)`; the profile is `""` for the host's own login.
+fn other_login(cx: &ScanCx, r: &SessionRow) -> Option<(String, bool)> {
+    use crate::service::login_health::{is_setup_token, is_signed_out};
+    let host = cx.hosts.iter().find(|h| h.alias == r.host_alias)?;
+    let own = r.claude_profile.as_deref().filter(|p| !p.is_empty());
+    let account = r.account_uuid.as_deref().or(match own {
+        None => host.account_uuid.as_deref(),
+        Some(p) => host
+            .claude_profiles
+            .iter()
+            .flatten()
+            .find(|x| x.name == p)
+            .and_then(|x| x.account_uuid.as_deref()),
+    });
+    crate::service::account_limits::host_logins(host, &[], cx.now)
+        .into_iter()
+        .filter(|l| l.profile.as_deref() != own)
+        .filter(|l| !is_signed_out(host, l.profile.as_deref()))
+        .map(|l| {
+            let same = account == Some(l.account_uuid.as_str());
+            let token = is_setup_token(host, l.profile.as_deref());
+            // Stable: the first of the best rank wins, in the host's order.
+            ((!same, !token), l.profile.unwrap_or_default(), same)
+        })
+        .min_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, profile, same)| (profile, same))
+}
+
+/// The `auth_menu` fix: resume the session under `profile`.
+fn switch_login(r: &SessionRow, profile: &str, same_account: bool) -> Fix {
+    let login = if profile.is_empty() {
+        format!("{}'s own login", r.host_alias)
+    } else {
+        format!("the login {profile}")
+    };
+    Fix {
+        summary: format!("Resume {} under {login}", name(r)),
+        changes: vec![format!(
+            "Restarts the session's Claude Code on {} under {login}, which is signed in, and              resumes the same conversation. {} The login it leaves stays signed out until              someone signs it in.",
+            r.host_alias,
+            if same_account {
+                "It is the same account, so its usage is counted where it was."
+            } else {
+                "It is another account, so the session's usage is counted there from now on."
+            }
+        )],
+        safety: if same_account {
+            Safety::Safe
+        } else {
+            Safety::NeedsApproval
+        },
+        reversible: true,
+        auto: same_account,
+        plan: FixPlan::SwitchLogin {
+            session_id: r.id,
+            host: r.host_alias.clone(),
+            tmux_name: r.tmux_name.clone(),
+            profile: profile.to_string(),
+        },
+    }
+}
+
 const CONTROLLER: &str = " This is Control's own session, and fleet never types into it: open it \
                           and answer the prompt yourself.";
 
@@ -140,19 +206,30 @@ pub fn scan(cx: &ScanCx) -> Vec<Finding> {
                 Some(accept_trust(r, kind)),
                 None,
             ),
-            "auth_menu" => (
-                Severity::Blocking,
-                format!("{n} needs you to sign in"),
-                format!(
-                    "Claude Code on {host} lost its sign-in and is asking which account to \
-                         use. Fleet cannot sign in for you: log in on {host}, then the session \
-                         carries on."
-                ),
-                None,
-                Some(ClientAction::Login {
-                    host: host.to_string(),
-                }),
-            ),
+            "auth_menu" => {
+                let other = other_login(cx, r);
+                (
+                    Severity::Blocking,
+                    format!("{n} needs you to sign in"),
+                    match &other {
+                        Some(_) => format!(
+                            "Claude Code on {host} lost its sign-in and is asking which \
+                             account to use. Fleet cannot sign in for you, but another login \
+                             on {host} is signed in: the session can carry on under it. Log in \
+                             on {host} to keep it on the login it had."
+                        ),
+                        None => format!(
+                            "Claude Code on {host} lost its sign-in and is asking which \
+                             account to use. Fleet cannot sign in for you: log in on {host}, \
+                             then the session carries on."
+                        ),
+                    },
+                    other.map(|(profile, same)| switch_login(r, &profile, same)),
+                    Some(ClientAction::Login {
+                        host: host.to_string(),
+                    }),
+                )
+            }
             "press_enter" => (
                 Severity::Degraded,
                 format!("{n} is waiting for Enter"),
@@ -344,6 +421,107 @@ mod tests {
             f.body.action,
             Some(ClientAction::Login { host: "h1".into() })
         );
+    }
+
+    /// `cx("auth_menu")` with a host row: its own login on account `a`, and
+    /// the given profiles as `(name, account, setup token)`.
+    fn auth_cx(profiles: &[(&str, &str, bool)]) -> ScanCx {
+        use crate::store::HostProfileRow;
+        let mut c = cx("auth_menu");
+        let s = Store::open_in_memory().unwrap();
+        s.insert_host("h1", Some("h1")).unwrap();
+        let mut h = s.list_hosts().unwrap().remove(0);
+        h.account_uuid = Some("a".into());
+        h.claude_profiles = Some(
+            profiles
+                .iter()
+                .map(|(name, account, token)| HostProfileRow {
+                    name: (*name).into(),
+                    account_uuid: Some((*account).into()),
+                    email: None,
+                    credential: token.then(|| "setup_token".to_string()),
+                })
+                .collect(),
+        );
+        c.hosts = vec![h];
+        c
+    }
+
+    fn switch_to(c: &ScanCx) -> Option<(String, Safety, bool)> {
+        only(c).body.fix.map(|f| match f.plan {
+            FixPlan::SwitchLogin {
+                session_id,
+                host,
+                tmux_name,
+                profile,
+            } => {
+                assert_eq!(session_id, c.sessions[0].id);
+                assert_eq!((host.as_str(), tmux_name.as_str()), ("h1", "work-1"));
+                (profile, f.safety, f.auto)
+            }
+            other => panic!("{other:?}"),
+        })
+    }
+
+    #[test]
+    fn an_auth_menu_moves_onto_another_login_of_its_own_account_by_itself() {
+        // 2026-12-09, apollo: the host's own login was signed out and two
+        // sessions on it sat at "Select login method" for a day, while a
+        // setup-token profile of the same account was signed in beside it.
+        let c = auth_cx(&[
+            ("other", "b", true),
+            ("mine", "a", false),
+            ("tok", "a", true),
+        ]);
+        assert_eq!(
+            switch_to(&c),
+            Some(("tok".into(), Safety::Safe, true)),
+            "its own account first, a setup token before a /login"
+        );
+        // The login a person can still do stays offered beside the fix.
+        assert_eq!(
+            only(&c).body.action,
+            Some(ClientAction::Login { host: "h1".into() })
+        );
+    }
+
+    #[test]
+    fn an_auth_menu_moves_onto_another_account_only_when_someone_says_so() {
+        let c = auth_cx(&[("other", "b", true)]);
+        assert_eq!(
+            switch_to(&c),
+            Some(("other".into(), Safety::NeedsApproval, false)),
+            "another account pays from then on: a person decides"
+        );
+    }
+
+    #[test]
+    fn an_auth_menu_never_moves_onto_a_signed_out_login_or_its_own() {
+        use crate::store::SignedOutLogin;
+        let mut c = auth_cx(&[("mine", "a", false), ("tok", "a", true)]);
+        c.hosts[0].signed_out_logins = vec![SignedOutLogin {
+            profile: Some("tok".into()),
+            since: 1,
+            checked_at: 1,
+        }];
+        assert_eq!(switch_to(&c).map(|s| s.0).as_deref(), Some("mine"));
+        // A session on a profile leaves that profile: the host's own login
+        // (`""`) is as good as any other.
+        c.sessions[0].claude_profile = Some("mine".into());
+        assert_eq!(switch_to(&c).map(|s| s.0).as_deref(), Some(""));
+        c.hosts[0].signed_out_logins.push(SignedOutLogin {
+            profile: None,
+            since: 1,
+            checked_at: 1,
+        });
+        assert_eq!(switch_to(&c), None, "nowhere signed in to go");
+    }
+
+    #[test]
+    fn the_controller_at_an_auth_menu_is_never_switched() {
+        let mut c = auth_cx(&[("tok", "a", true)]);
+        c.controller = Some(("h1".into(), "work-1".into()));
+        assert!(only(&c).body.fix.is_none());
     }
 
     #[test]

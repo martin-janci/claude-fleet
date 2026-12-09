@@ -544,9 +544,17 @@ the Control paragraph above).
 
 **Autofix** is landed and ON by default (#939, #940; `service/autofix/`,
 migration 198, MCP `autofix`, loop `autofix`; mechanics in
-`docs/architecture.md`). Four detectors (`autofix.detector.*`: an unbound
+`docs/architecture.md`). Five detectors (`autofix.detector.*`: an unbound
 operator token, a host's out-of-date fleet files or old agent, a host's
-missing or wrong `~/.claude.json` fleet entry, a stuck session) are all on.
+missing or wrong `~/.claude.json` fleet entry, a stuck session, a host
+fleet cannot reach, which follows the host toggle) are all on. A session
+at Claude Code's sign-in menu is resumed under another signed-in login of
+its own account on that host by itself (another account's waits for
+Apply); an unreachable host's finding names the cause (agent not
+connected, DNS, timeout, SSH refused or denied, host key, a VPN that looks
+down from the host's private address) and restarts a disconnected agent's
+service over SSH by itself. The desktop's lost-hub banner reads the
+transport's words the same way (`diagnoseLink` in `src/lib/hub_connection.ts`).
 With `autofix.auto_safe` (on) the fixes marked safe run unattended on the
 reconcile tick, up to `autofix.max_attempts` (3) tries per problem in 24 h,
 and then tell you; the rest (a new token, a sign-in, typing into a session)

@@ -77,6 +77,124 @@ export function lostLine(c: HubConnection, lostAt: number | null, url: string | 
   return `${head} · try ${c.attempt} · your sessions keep running on their hosts${cached}`;
 }
 
+/** Why the link is down, read from the transport's own words. */
+export type LinkCause =
+  | 'dns'
+  | 'network'
+  | 'timeout'
+  | 'refused'
+  | 'hub_restarting'
+  | 'tunnel_down'
+  | 'auth'
+  | 'tls'
+  | 'recycled'
+  | 'silent';
+
+export interface LinkDiagnosis {
+  cause: LinkCause;
+  /** What is wrong, in one sentence. */
+  what: string;
+  /** What to do about it; '' when waiting is all there is. */
+  fix: string;
+  /** The hub's address is a private one and the failure is the kind a VPN
+   *  that is down gives. */
+  vpn: boolean;
+}
+
+/** Whether `url`'s host is reachable only over a VPN or a private network:
+ *  an RFC 1918 or link-local address, 100.64.0.0/10 (Tailscale and other
+ *  meshes), a unique-local IPv6 one, or a name only a private resolver
+ *  knows. The same rule the hub's `host_unreachable` detector uses
+ *  (`private_net` in `service/autofix/host_unreachable.rs`). */
+export function privateHubAddress(url: string | null): boolean {
+  if (!url) return false;
+  let host: string;
+  try {
+    host = new URL(url.includes('://') ? url : `https://${url}`).hostname;
+  } catch {
+    return false;
+  }
+  host = host.replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase();
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (v4) {
+    const [a, b] = [Number(v4[1]), Number(v4[2])];
+    return (
+      a === 10 ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 169 && b === 254) ||
+      (a === 100 && b >= 64 && b <= 127)
+    );
+  }
+  if (host.includes(':')) return /^f[cd][0-9a-f]{2}:/.test(host) || /^fe[89ab][0-9a-f]:/.test(host);
+  return ['.ts.net', '.lan', '.local', '.internal', '.home.arpa', '.localdomain', '.intranet', '.corp', '.vpn', '.wg'].some(
+    (sfx) => host.endsWith(sfx),
+  );
+}
+
+const LINK_CAUSES: [LinkCause, RegExp][] = [
+  // Cloudflare's own answers first: a 530 carrying 1033 is its tunnel, not the hub.
+  ['tunnel_down', /answered 530\b|error code: 1033\b/i],
+  ['hub_restarting', /answered 50[234]\b/i],
+  ['auth', /answered 40[13]\b/i],
+  ['dns', /no such host is known|os error 11001\b|failed to lookup address|name or service not known|nodename nor servname|temporary failure in name resolution|dns error/i],
+  ['network', /unreachable network|network is unreachable|no route to host|os error (10051|10065|101|113|51|65)\b/i],
+  ['refused', /connection refused|actively refused|os error (10061|111|61)\b/i],
+  ['tls', /certificate|unknownissuer|invalid peer/i],
+  ['timeout', /timed out|os error (10060|110|60)\b/i],
+  ['recycled', /forcibly closed|connection reset|close_notify|os error (10054|104|54)\b|closed the event stream/i],
+  ['silent', /went silent/i],
+];
+
+/** What the reason of a lost link means and what to do, or null when its
+ *  words are none this recognises (the banner then shows them as they are).
+ *  `url` is the hub's: a private address turns a DNS failure, a timeout or
+ *  an unreachable network into "check your VPN". */
+export function diagnoseLink(reason: string, url: string | null): LinkDiagnosis | null {
+  const cause = LINK_CAUSES.find(([, re]) => re.test(reason))?.[0];
+  if (!cause) return null;
+  const vpn = privateHubAddress(url) && (cause === 'dns' || cause === 'network' || cause === 'timeout');
+  const vpnFix = 'The hub is at a private address: connect this computer to its VPN (WireGuard, Tailscale) or network.';
+  const text: Record<LinkCause, [string, string]> = {
+    dns: [
+      "This computer cannot look up the hub's name.",
+      vpn ? vpnFix : 'It is offline, or its DNS is not answering: check the network connection here.',
+    ],
+    network: [
+      'This computer has no route to the hub.',
+      vpn ? vpnFix : 'It is offline or between networks: check the connection here.',
+    ],
+    timeout: [
+      'The hub does not answer in time.',
+      vpn ? vpnFix : "The network here is slow or down, or the hub's machine is: check the connection, then the hub.",
+    ],
+    refused: [
+      "The hub's machine answers, but nothing is listening for the app there.",
+      'The hub is stopped: start it (its container or service) on that machine.',
+    ],
+    hub_restarting: [
+      'The proxy in front of the hub has no hub to hand the request to.',
+      'The hub is restarting, as it does during an upgrade; it is usually back within a minute. If not, look at its container.',
+    ],
+    tunnel_down: [
+      "Cloudflare cannot reach the hub's tunnel.",
+      "The cloudflared tunnel on the hub's machine is down: restart it there.",
+    ],
+    auth: [
+      "The hub refused this app's token.",
+      'The token was revoked or replaced: pair this app with the hub again in Settings.',
+    ],
+    tls: [
+      "The hub's certificate was not accepted.",
+      'It expired, or something else is answering at that address: check the certificate before going on.',
+    ],
+    recycled: ['The connection was closed from the other side.', 'A proxy recycles long connections now and then; this reconnects by itself.'],
+    silent: ['The connection stopped carrying anything, even the keep-alive.', 'This reconnects by itself; if it keeps happening, the network here drops idle connections.'],
+  };
+  const [what, fix] = text[cause];
+  return { cause, what, fix, vpn };
+}
+
 /** Runs after the backend's event bridge re-listed sessions, hosts, tasks
  * and accounts following a gap it could not replay (`hub:resynced`). The
  * app installs the loaders for the stores whose list tools answer a

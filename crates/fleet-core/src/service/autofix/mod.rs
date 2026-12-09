@@ -8,6 +8,7 @@
 pub mod api;
 pub mod apply;
 pub mod host_stale;
+pub mod host_unreachable;
 pub mod mcp_entry;
 pub mod operator_unbound;
 pub mod owner;
@@ -79,6 +80,24 @@ pub enum FixPlan {
     /// action). Refused for the controller and while a turn is running.
     Recreate {
         session_id: i64,
+    },
+    /// Resume a session that stopped at Claude Code's sign-in menu under
+    /// another login on its host that is signed in (`restart_session {
+    /// profile }`, the Switch account button's call). `profile` is a login
+    /// profile's name, or `""` for the host's own login. Refused for the
+    /// controller, and when the session no longer shows `auth_menu`.
+    SwitchLogin {
+        session_id: i64,
+        host: String,
+        tmux_name: String,
+        profile: String,
+    },
+    /// Restart the `fleet-agent` service of an agent host whose agent is
+    /// not connected, over SSH (`host_unreachable::RESTART_AGENT_SCRIPT`):
+    /// the one fix that reaches a host past its own transport. Refused once
+    /// the agent is connected again.
+    RestartAgent {
+        host: String,
     },
 }
 
@@ -156,6 +175,10 @@ pub struct ScanCx {
     pub revoked_client_tokens: Vec<ClientTokenRow>,
     /// Detector 2: the operator's token hash (`operator.token_sha`).
     pub operator_sha: Option<String>,
+    /// Detector 5: `(host, the address the hub signs in to it at)`, from
+    /// the hub's ssh config (`apply::host_addresses`); a host it does not
+    /// name is reached at its ssh alias.
+    pub host_addresses: Vec<(String, String)>,
 }
 
 impl ScanCx {
@@ -209,6 +232,10 @@ pub const DETECTORS: &[Detector] = &[
     Detector {
         id: "stuck",
         scan: stuck::scan,
+    },
+    Detector {
+        id: host_unreachable::KIND,
+        scan: host_unreachable::scan,
     },
 ];
 

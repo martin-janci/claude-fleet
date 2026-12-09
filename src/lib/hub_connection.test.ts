@@ -19,8 +19,7 @@ import {
   lostSince,
   lostLine,
   SIGNAL_LOST_AFTER_MS,
-  type HubConnection,
-} from './hub_connection';
+  type HubConnection, diagnoseLink, privateHubAddress } from './hub_connection';
 import HubConnectionBanner from './HubConnectionBanner.svelte';
 
 const inv = () => invoke as ReturnType<typeof vi.fn>;
@@ -138,6 +137,58 @@ describe('what the banner says', () => {
   });
 });
 
+describe('why the link is down (the transport\'s words, read)', () => {
+  const HUB = 'https://fleet.example.com';
+  // Every reason here is one a desktop logged against a live hub
+  // (2026-12-05 … 12-09, Windows; the 2026-09-27 audit, macOS).
+  const cases: [string, string][] = [
+    ['connect fleet.rlt.sk:443: No such host is known. (os error 11001)', 'dns'],
+    ['connect hub:443: failed to lookup address information: Name or service not known', 'dns'],
+    ['connect fleet.rlt.sk:443: A socket operation was attempted to an unreachable network. (os error 10051)', 'network'],
+    ['connect fleet.rlt.sk:443: Network is unreachable (os error 51)', 'network'],
+    ['connect fleet.rlt.sk:443: timed out after 5s', 'timeout'],
+    ['connect 127.0.0.1:4180: Connection refused (os error 111)', 'refused'],
+    ['the hub answered 502 to GET /events: error code: 502', 'hub_restarting'],
+    ['the hub answered 530 to GET /events: error code: 1033', 'tunnel_down'],
+    ['the hub answered 401 to GET /events: unauthorized', 'auth'],
+    ['read from fleet.rlt.sk:443: An existing connection was forcibly closed by the remote host. (os error 10054)', 'recycled'],
+    ['read from fleet.rlt.sk:443: peer closed connection without sending TLS close_notify', 'recycled'],
+    ['the event stream went silent (not even the hub\'s keep-alive)', 'silent'],
+    ['connect fleet.rlt.sk:443: invalid peer certificate: UnknownIssuer', 'tls'],
+  ];
+  it.each(cases)('%s → %s', (reason, cause) => {
+    const d = diagnoseLink(reason, HUB)!;
+    expect(d.cause).toBe(cause);
+    expect(d.what.length).toBeGreaterThan(10);
+    expect(d.vpn).toBe(false);
+  });
+
+  it('says nothing about words it does not know', () => {
+    expect(diagnoseLink('something nobody has seen', HUB)).toBeNull();
+    expect(diagnoseLink('', HUB)).toBeNull();
+  });
+
+  it('a Cloudflare 530 is the tunnel, never "the hub is restarting"', () => {
+    expect(diagnoseLink('the hub answered 530 to GET /events: error code: 1033', HUB)!.fix).toContain('cloudflared');
+  });
+
+  it('a hub at a private address that stops resolving or answering points at the VPN', () => {
+    for (const url of ['http://10.8.0.1:4180', 'https://100.101.102.103', 'http://[fd7a:115c:a1e0::1]:4180', 'https://hub.tailnet.ts.net', 'http://nas.lan:4180', '192.168.13.113:4180']) {
+      expect(privateHubAddress(url), url).toBe(true);
+      const d = diagnoseLink('connect x:443: timed out after 5s', url)!;
+      expect(d.vpn, url).toBe(true);
+      expect(d.fix).toContain('VPN');
+    }
+    for (const url of ['https://fleet.rlt.sk', 'https://203.0.113.7', 'http://100.63.0.1', 'http://172.32.0.1', 'http://[2001:db8::1]', null, 'not a url at all ::']) {
+      expect(privateHubAddress(url), String(url)).toBe(false);
+    }
+    // A refusal got through the tunnel: the VPN is up.
+    const refused = diagnoseLink('connect 10.8.0.1:4180: Connection refused (os error 111)', 'http://10.8.0.1:4180')!;
+    expect(refused.vpn).toBe(false);
+    expect(refused.fix).not.toContain('VPN');
+  });
+});
+
 describe('the banner', () => {
   it('is absent while connected', () => {
     hubConnection.set({ state: 'connected' });
@@ -185,6 +236,26 @@ describe('the banner counts down and offers Retry now (step 10.6)', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('says what the reason means and what to do, the words themselves under Details', () => {
+    hubConnection.set({
+      state: 'offline',
+      attempt: 4,
+      retry_in_secs: 8,
+      reason: 'connect fleet.rlt.sk:443: No such host is known. (os error 11001)',
+    });
+    render(HubConnectionBanner, { props: { hubUrl: 'https://fleet.example.com' } });
+    const d = screen.getByTestId('hub-lost-diagnosis');
+    expect(d.dataset.cause).toBe('dns');
+    expect(d.textContent).toContain("cannot look up the hub's name");
+    expect(screen.getByTestId('hub-lost-reason').textContent).toContain('os error 11001');
+  });
+
+  it('adds nothing for a reason it does not recognise', () => {
+    hubConnection.set({ state: 'offline', attempt: 1, retry_in_secs: 8, reason: 'x' });
+    render(HubConnectionBanner, { props: { hubUrl: 'https://fleet.example.com' } });
+    expect(screen.queryByTestId('hub-lost-diagnosis')).toBeNull();
   });
 
   it('Retry now asks the backend to try at once, and a new state restarts the count', async () => {
