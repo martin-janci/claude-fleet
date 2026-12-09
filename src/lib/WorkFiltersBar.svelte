@@ -26,6 +26,7 @@
   import {
     activeFilterCount,
     activeWorkViewId,
+    clearWorkFilters,
     conflictNotice,
     deleteWorkView,
     HAS_FILTER_LABELS,
@@ -247,10 +248,9 @@
   }
   function clearAll() {
     cancelSearch();
-    // Group and Sort arrange the tree rather than narrow it
-    // (`activeFilterCount`), so Clear leaves them (review w12-8).
-    const { group_by, sort } = normalizeFilters(get(workViewFilters));
-    workViewFilters.set(normalizeFilters({ group_by, sort }));
+    // Group, Sort and Archived arrange the tree rather than narrow it
+    // (`activeFilterCount`), so Clear leaves them (review w12-8, w47-4).
+    clearWorkFilters();
     search = '';
   }
 

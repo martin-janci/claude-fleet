@@ -43,7 +43,13 @@ import {
   FAILING_SETTLE_MS,
   type FailingRoutine,
   type RoutineRow,
+  lastRunByRoutine,
+  routineLine,
+  routineDot,
+  routineClockLabel,
+  routineDayStart,
 } from './routines';
+import type { RunRow } from './runs';
 import { inboxCount } from './inbox';
 import { accountsPageRequest } from './account_pill';
 import { hostsViewRequest } from './app_views';
@@ -232,7 +238,7 @@ describe('the Inbox', () => {
     vi.useRealTimers();
   });
 
-  it('a step while the window is blurred reads once on focus, not before', async () => {
+  it('a step while the window is blurred reads at once, so a failure is notified (review w58-1)', async () => {
     vi.useFakeTimers();
     const load = vi.fn().mockResolvedValue({ ok: true, value: [] });
     let emit: (e: { payload: unknown }) => void = () => {};
@@ -246,7 +252,8 @@ describe('the Inbox', () => {
     win.dispatchEvent(new Event('blur'));
     emit({ payload: { run_ref: 'routine:9' } });
     await vi.advanceTimersByTimeAsync(FAILING_GAP_MS * 2);
-    expect(load).toHaveBeenCalledTimes(1);
+    expect(load).toHaveBeenCalledTimes(2);
+    // Nothing was missed, so focus reads nothing more.
     win.dispatchEvent(new Event('focus'));
     await vi.advanceTimersByTimeAsync(0);
     expect(load).toHaveBeenCalledTimes(2);
@@ -395,5 +402,53 @@ describe('the Debug tab words (migration 186)', () => {
     expect(debugDot('dropped')).toBe('waiting');
     expect(debugDot('block')).toBe('failed');
     expect(debugDot('filtered')).toBe('idle');
+  });
+});
+
+describe('a skipped fire is not "nothing to do" (review w85-2)', () => {
+  const run = (over: Partial<RunRow>): RunRow => ({
+    id: 'routine:1', source: 'routine', kind: 'routine', owner: 'Hourly', started_at: 0,
+    outcome: 'ok', session_ids: [5], routine_id: 3, ...over,
+  });
+  const r = { enabled: true, paused_reason: undefined, trigger: 'cron', cron: '0 * * * *', event: undefined, next_run_at: undefined, skip_next: false, host_alias: 'pine' } as unknown as RoutineRow;
+
+  it('keeps the failed run and says the later fires were skipped', () => {
+    const last = lastRunByRoutine([
+      run({ id: 'routine:3', started_at: 300, outcome: 'nothing_to_do', session_ids: [], summary: 'cron: its login is past the line' }),
+      run({ id: 'routine:2', started_at: 200, outcome: 'nothing_to_do', session_ids: [], summary: 'cron: overlap' }),
+      run({ id: 'routine:1', started_at: 100, outcome: 'failed', session_ids: [5] }),
+    ]).get(3)!;
+    expect(last.outcome).toBe('failed');
+    expect(routineDot(r, last)).toBe('failed');
+    expect(routineLine(r, last, 0)).toContain('last run failed · last fire skipped: its login is past the line');
+  });
+
+  it('a routine that only ever skipped is not shown as done', () => {
+    const last = lastRunByRoutine([run({ outcome: 'nothing_to_do', session_ids: [], summary: 'cron: spent' })]).get(3)!;
+    expect(routineDot(r, last)).toBe('idle');
+    expect(routineLine(r, last, 0)).not.toContain('nothing to do');
+  });
+
+  it('a run that found nothing still reads so', () => {
+    const last = lastRunByRoutine([run({ outcome: 'nothing_to_do', session_ids: [5] })]).get(3)!;
+    expect(routineLine(r, last, 0)).toContain('last run had nothing to do');
+  });
+});
+
+describe('a routine read at another clock says so (review w30-3/4)', () => {
+  it('names the zone or the offset only when it is not the device\'s', () => {
+    expect(routineClockLabel({ utc_offset_min: 0 }, 'Europe/Bratislava', 60)).toBe('UTC');
+    expect(routineClockLabel({ utc_offset_min: 60 }, 'Europe/Bratislava', 60)).toBeNull();
+    expect(routineClockLabel({ utc_offset_min: 330 }, 'Europe/Bratislava', 60)).toBe('UTC+05:30');
+    expect(routineClockLabel({ utc_offset_min: 0, time_zone: 'America/New_York' }, 'Europe/Bratislava', 60)).toBe('America/New_York');
+    expect(routineClockLabel({ utc_offset_min: 0, time_zone: 'Europe/Bratislava' }, 'Europe/Bratislava', 60)).toBeNull();
+  });
+
+  it('starts a routine\'s day in its own clock', () => {
+    // 2026-12-08 00:30 UTC: still the 7th in New York, already the 8th in UTC.
+    const now = Date.UTC(2026, 11, 8, 0, 30);
+    expect(routineDayStart({ utc_offset_min: 0 }, now)).toBe(Date.UTC(2026, 11, 8) / 1000);
+    expect(routineDayStart({ utc_offset_min: 0, time_zone: 'America/New_York' }, now)).toBe(Date.UTC(2026, 11, 7, 5) / 1000);
+    expect(routineDayStart({ utc_offset_min: 330 }, now)).toBe(Date.UTC(2026, 11, 7, 18, 30) / 1000);
   });
 });

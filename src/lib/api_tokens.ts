@@ -62,8 +62,9 @@ export async function revokeApiToken(name: string): Promise<Result<ApiTokenRow>>
 
 
 /** "expires in 12 d", "expired", or "" for a token that never expires. */
-export function expiryLabel(expiresAt: number | null, now: number): string {
-  if (expiresAt === null) return '';
+// `undefined` too: the hub's compact JSON drops a null `expires_at` (w70-1).
+export function expiryLabel(expiresAt: number | null | undefined, now: number): string {
+  if (expiresAt == null) return '';
   const left = expiresAt - now;
   if (left <= 0) return 'expired';
   const days = Math.floor(left / 86_400);

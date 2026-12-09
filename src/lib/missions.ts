@@ -1036,7 +1036,7 @@ function loginWords(l: NonNullable<LimitWait['login']>): string {
 /** "15:00", or "Oct 20, 15:00" when the reset is not today. */
 function resetWords(at: number, now: number): string {
   const d = new Date(at * 1000);
-  const time = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const time = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
   return d.toDateString() === new Date(now * 1000).toDateString()
     ? time
     : `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${time}`;
@@ -1125,7 +1125,7 @@ export function grantMission(missionId: number, g: GrantInput): Promise<Result<M
  *  15:10" named no day. */
 export function untilWords(expiresAt: number, now = Date.now() / 1000): string {
   const d = new Date(expiresAt * 1000);
-  const time = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const time = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
   const n = new Date(now * 1000);
   const sameDay = d.getFullYear() === n.getFullYear() && d.getMonth() === n.getMonth() && d.getDate() === n.getDate();
   if (sameDay) return time;
@@ -1353,6 +1353,16 @@ export interface MissionFilters {
   projectId?: number | null;
   /** `finite` | `continuous`. */
   mode?: string | null;
+}
+
+/** A stored `MissionFilters` (the pref `work.missions.filters`, review
+ *  w47-7): each field of its own type, or absent. */
+export function isMissionFilters(v: unknown): v is MissionFilters {
+  if (typeof v !== 'object' || v === null || Array.isArray(v)) return false;
+  const f = v as Record<string, unknown>;
+  const flag = (x: unknown) => x === undefined || typeof x === 'boolean';
+  const id = (x: unknown) => x === undefined || x === null || (typeof x === 'number' && Number.isInteger(x));
+  return flag(f.needsYou) && flag(f.mine) && id(f.orgId) && id(f.projectId) && (f.mode === undefined || f.mode === null || typeof f.mode === 'string');
 }
 
 /** How many filters are on: the Filters button's count. */

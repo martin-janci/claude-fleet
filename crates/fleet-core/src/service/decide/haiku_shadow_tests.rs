@@ -54,9 +54,11 @@ fn world(host: &'static str, answer: &'static str) -> World {
         (settings::DECIDE_HAIKU_SHADOW, "true"),
         (settings::DECIDE_HAIKU_HOST, host),
         (settings::DECIDE_JEV_WORK_LINK, "shadow"),
+        (settings::DECIDE_JEV_ENABLED, "true"),
     ] {
         settings::set(&s, k, v).unwrap();
     }
+    s.set_org_jev_allowed(org, true).unwrap();
     World {
         store: Arc::new(Mutex::new(s)),
         org,
@@ -120,6 +122,28 @@ fn each_fence_keeps_the_question_out() {
     let w = world("hs-fences", ACME_1);
     let req = request(Feature::WorkLink, Some(w.org));
     assert!(w.plan(&req).is_some(), "the world is cleared");
+
+    // Review w18-1: Jev's kill switch and the org's consent hold here too.
+    w.set(settings::DECIDE_JEV_ENABLED, "false");
+    assert!(w.plan(&req).is_none(), "the kill switch is off");
+    w.set(settings::DECIDE_JEV_ENABLED, "true");
+    w.store
+        .lock()
+        .unwrap()
+        .set_org_jev_allowed(w.org, false)
+        .unwrap();
+    assert!(w.plan(&req).is_none(), "Acme never allowed Jev");
+    w.store
+        .lock()
+        .unwrap()
+        .set_org_jev_allowed(w.org, true)
+        .unwrap();
+    assert!(w.plan(&req).is_some());
+    // Review w18-2: a feature that may carry Claude's own text never goes.
+    w.set(settings::DECIDE_JEV_MISSION_TRIAGE, "shadow");
+    assert!(w
+        .plan(&request(Feature::MissionTriage, Some(w.org)))
+        .is_none());
 
     // Another org's question never goes to this host, nor one with none.
     assert!(w.plan(&request(Feature::WorkLink, None)).is_none());
@@ -193,8 +217,8 @@ fn one_question_at_a_time_per_host() {
 async fn the_answer_is_recorded_beside_jevs() {
     let w = world("hs-record", ACME_1);
     let out = decide(&w.ctx(), request(Feature::WorkLink, Some(w.org))).await;
-    // Jev's own path is as it was: its flag is off.
-    assert_eq!(out.fallback, Some(Fallback::FlagOff));
+    // Jev's own path is as it was: cleared, but no key is stored.
+    assert_eq!(out.fallback, Some(Fallback::NoKey));
     let mut haiku = Vec::new();
     for _ in 0..200 {
         haiku = w.runs(PROVIDER_HAIKU);

@@ -278,7 +278,8 @@
     padding: 0.05rem 0.45rem;
     border-radius: var(--radius-pill);
     background: var(--accent-soft);
-    color: var(--accent);
+    /* --fg on a tint, as .of-chip.accent: accent text there is under 4.5:1 in Light (review w42-1). */
+    color: var(--fg);
   }
   .kbd {
     margin-left: 0.4rem;

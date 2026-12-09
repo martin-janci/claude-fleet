@@ -49,6 +49,14 @@ describe('ensureAgent: waking the agent', () => {
     expect(get(operatorSession)?.id).toBe(7);
   });
 
+  it('a wake that fails says why under the button (review w44-1)', async () => {
+    invoke.mockResolvedValueOnce({ ready: false, session: null, blocked: 'absent' });
+    invoke.mockRejectedValueOnce({ code: 'E_TMUX', message: 'tmux: server exited' });
+    await ensureAgent();
+    expect(get(operatorState)).toBe('absent');
+    expect(get(operatorError)).toMatch(/^Couldn't start the agent: /);
+  });
+
   it('a blocked agent does not get woken, and the reason survives', async () => {
     invoke.mockResolvedValueOnce({ ready: false, session: null, blocked: 'no_mcp' });
     await ensureAgent();

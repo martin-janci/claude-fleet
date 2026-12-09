@@ -236,8 +236,9 @@ pub fn call_script(
     Ok(format!(
         "out=$(mktemp) || exit 1\n\
          trap 'rm -f \"$out\"' EXIT\n\
+         t=''; if command -v timeout >/dev/null 2>&1; then t='timeout {kill}'; elif command -v gtimeout >/dev/null 2>&1; then t='gtimeout {kill}'; fi\n\
          {{ printf '%s\\n' {msgs}; i=0; while [ $i -lt {timeout_secs} ] && ! grep -Eq '\"id\": ?{CALL_ID}[,}}]' \"$out\"; do sleep 1; i=$((i+1)); done; }} \
-         | timeout {kill} env {env} {argv} > \"$out\" 2>/dev/null\n\
+         | $t env {env} {argv} > \"$out\" 2>/dev/null\n\
          grep -E '\"id\": ?{CALL_ID}[,}}]' \"$out\" | head -n1\n",
         msgs = lines.join(" "),
         kill = timeout_secs + 5,
@@ -357,7 +358,8 @@ mod tests {
             s.contains("'node' '/opt/sa/dist/mcp/graylog/index.js'"),
             "{s}"
         );
-        assert!(s.contains("timeout 65 env"));
+        assert!(s.contains("t='timeout 65'"));
+        assert!(s.contains("| $t env"), "w79-2: no bare `timeout` on a Mac");
         assert!(s.contains(r#""name":"search_logs""#));
         assert!(call_script(&json!({ "type": "http", "url": "u" }), "t", &json!({}), 60).is_err());
         assert!(call_script(

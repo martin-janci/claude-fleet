@@ -105,7 +105,8 @@
   import HintLayer from './lib/HintLayer.svelte';
   import McpConfirmDialog from './lib/McpConfirmDialog.svelte';
   import type { AgentContextInput } from './lib/agent_context';
-  import { onboardingWelcomed, onboardingDismissed } from './lib/onboarding';
+  import { onboardingWelcomed, onboardingDismissed, welcomeHostCount } from './lib/onboarding';
+  import { tourSeen } from './lib/tour';
   import { loadComposerPresets, refreshComposerPresetsIfIdle } from './lib/composer_presets';
   import { hubStatus, loadHubStatus } from './lib/hub';
   import HubUnavailableBanner from './lib/HubUnavailableBanner.svelte';
@@ -434,7 +435,7 @@
     // transient DB error.
     if (sr.ok) restoreLastSession();
     // First-run welcome: only when never shown AND the fleet is empty.
-    const visibleHostCount = get(hosts).filter((h) => !h.hidden).length;
+    const visibleHostCount = welcomeHostCount(get(hosts));
     const workSessionCount = get(sessions).filter((s) => !hasNoPane(s)).length;
     if (!get(onboardingWelcomed) && visibleHostCount === 0 && workSessionCount === 0) {
       showWelcome = true;
@@ -461,6 +462,9 @@
     // paired with a hub), so no gap can make them stale.
     void loadLocalWorkspaces();
     setGapHandler(() => {
+      // Nothing on the wire removes a task the caller may no longer see:
+      // re-list them, and the list drops it (review w23-2).
+      void loadTasks();
       void loadDownloads();
       void loadProjects();
       void loadTrackers();
@@ -534,6 +538,27 @@
     void recheckWaitingRuns();
   }
 
+  // After a sleep the window that was in front gets no `focus`: re-fetch also
+  // when it turns visible or the network comes back, and skip the throttle
+  // when the clock jumped (the machine slept) (review w81-3).
+  function onVisible() {
+    if (document.visibilityState === 'visible') onFocus();
+  }
+  const WAKE_TICK_MS = 10_000;
+  let lastWakeTick = Date.now();
+  function onWakeTick() {
+    const now = Date.now();
+    const slept = now - lastWakeTick > WAKE_TICK_MS + 60_000;
+    lastWakeTick = now;
+    // A hidden window's timers are throttled, so a late tick there is not a
+    // sleep; it re-fetches on `visibilitychange` when it returns (w99-4).
+    if (slept && document.visibilityState === 'visible') {
+      lastFocusFetch = 0;
+      onFocus();
+    }
+  }
+  let wakeTimer: ReturnType<typeof setInterval> | null = null;
+
   // A drop that reaches the window navigates a WKWebView to file://… and
   // takes the whole app state with it: no router, no recovery. Drop
   // targets call stopPropagation(), so this only ever sees strays.
@@ -564,6 +589,9 @@
 
   onMount(() => {
     window.addEventListener('focus', onFocus);
+    window.addEventListener('online', onFocus);
+    document.addEventListener('visibilitychange', onVisible);
+    wakeTimer = setInterval(onWakeTick, WAKE_TICK_MS);
     window.addEventListener('keydown', onKeydown);
     // Capture phase: the app chords must beat the terminal's own keydown
     // handler (same approach as the quick switcher).
@@ -625,6 +653,9 @@
 
   onDestroy(() => {
     window.removeEventListener('focus', onFocus);
+    window.removeEventListener('online', onFocus);
+    document.removeEventListener('visibilitychange', onVisible);
+    if (wakeTimer) clearInterval(wakeTimer);
     window.removeEventListener('keydown', onKeydown);
     window.removeEventListener('keydown', onChordKeydown, true);
     window.removeEventListener('dragover', swallowDrag);
@@ -976,6 +1007,12 @@
     boardTask ||
       (!!$selectedSession && !fleetSessionShown && !wideMode && !boardShown && !missionsShown && !detailsMain),
   );
+  // The session pane is on screen: nothing covers it (a fleet page, another
+  // fleet's session, the Board, Missions, Details, Settings). Its polls
+  // (transcript, pane probe, capture, shell list) run only then (w63-1).
+  const paneOnScreen = $derived(
+    !fleetPageShown && !fleetSessionShown && !boardShown && !missionsShown && !detailsMain && !$settingsOpen,
+  );
   const inspectorShown = $derived(!$settingsOpen && (boardTask || (inspectorRoom && inspectorOpen)));
   // Step 5.3: the pane's shells, for the Terminals tab. It is current while
   // the pane shows one of them (alone or split beside the agent).
@@ -1260,6 +1297,8 @@
     }}
     onskip={() => {
       onboardingWelcomed.set(true);
+      // Skip skips the tour too; Settings › Tour still replays it (w59-2).
+      tourSeen.set(true);
       showWelcome = false;
     }}
   />
@@ -1339,7 +1378,7 @@
              normal session reconnects its PTY. The Conversation is the only
              view these rows have. -->
         <div class="view-slot">
-          <ConversationPanel session={$selectedSession} visible={!fleetPageShown && !fleetSessionShown} />
+          <ConversationPanel session={$selectedSession} visible={paneOnScreen} />
         </div>
       {:else}
         <!-- TerminalView stays mounted underneath so the PTY and its ANSI
@@ -1374,10 +1413,10 @@
             <WatchView
               session={$selectedSession}
               access={selAccess}
-              visible={!fleetPageShown && !fleetSessionShown && $destination !== 'files' && !conversationMode}
+              visible={paneOnScreen && $destination !== 'files' && !conversationMode}
             />
           {:else}
-            <TerminalView />
+            <TerminalView visible={paneOnScreen} />
           {/if}
         </div>
         {#if $destination === 'files' && $selectedSession}
@@ -1389,7 +1428,7 @@
           <div class="view-slot overlay">
             <ConversationPanel
               session={$selectedSession}
-              visible={!fleetPageShown && !fleetSessionShown}
+              visible={paneOnScreen}
               onOpenTerminal={() => setSessionView('terminal')}
             />
           </div>

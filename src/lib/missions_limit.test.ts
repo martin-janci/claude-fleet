@@ -4,7 +4,7 @@ import { eventSentence, limitWaitSentence, plannerLimitWait, plannerWaiting, typ
 
 const now = new Date(2026, 9, 19, 10, 0).getTime() / 1000;
 const at = new Date(2026, 9, 19, 15, 0).getTime() / 1000;
-const time = new Date(at * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+const time = new Date(at * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 
 const login: LimitWait = {
   login: { host: 'mac', profile: null },

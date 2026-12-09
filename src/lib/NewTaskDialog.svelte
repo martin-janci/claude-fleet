@@ -96,7 +96,7 @@
     const seq = ++draftSeq;
     drafting = true;
     draftError = null;
-    const r = await draftTaskTitle(from);
+    const r = await draftTaskTitle(from, projectId);
     if (seq !== draftSeq) return;
     drafting = false;
     draftedFrom = from;

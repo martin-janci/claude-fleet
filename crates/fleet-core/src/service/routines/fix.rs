@@ -18,6 +18,9 @@ pub const E_RUN_BUDGET: &str = "E_RUN_BUDGET";
 pub const E_RUN_TIME_CAP: &str = "E_RUN_TIME_CAP";
 /// No turn finished in `tick::RUN_STALE_SECS`.
 pub const E_RUN_STALE: &str = "E_RUN_STALE";
+/// No turn finished in `tick::RUN_STALE_SECS` because its session waits
+/// at a question for a person (review w85-1); its turn is left open.
+pub const E_RUN_WAITING: &str = "E_RUN_WAITING";
 /// The run's turn ended in an API error that is neither below.
 pub const E_TURN_FAILED: &str = "E_TURN_FAILED";
 /// The run's turn ended in an authentication error (401/403).
@@ -104,6 +107,7 @@ pub fn fix(r: &RoutineRow, run: &RoutineRunRow) -> Option<RunFix> {
         E_RUN_STALE | E_TURN_FAILED | E_PROMPT_NOT_DELIVERED => {
             ("Open its session".to_string(), "session")
         }
+        E_RUN_WAITING => ("Answer its question".to_string(), "session"),
         E_SESSION_LOST => ("Restore its session".to_string(), "session"),
         E_SESSION_REMOVED | E_PROMPT_NOT_QUEUED => ("Run it again".to_string(), "retry"),
         _ => ("Check the routine".to_string(), "edit"),

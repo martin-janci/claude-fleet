@@ -89,6 +89,39 @@ fn a_named_host_is_held_to_the_same_fence() {
     }
 }
 
+/// Review w18-3: an org's notes never run on another org's host. With a
+/// project, its org's hosts only; with none, an unassigned host, or a
+/// refusal when the hosts span orgs and none is unassigned.
+#[test]
+fn a_task_is_drafted_on_its_projects_org_or_an_unassigned_host() {
+    let hosts = vec![
+        (host("acme-dev", true), Some(1)),
+        (host("zeta-box", true), Some(2)),
+    ];
+    let pick = |project| pick_host_for(&hosts, &OrgScope::All, None, project);
+    assert_eq!(pick(Some(Some(2))).unwrap(), "zeta-box");
+    assert_eq!(pick(Some(Some(1))).unwrap(), "acme-dev");
+    assert_eq!(pick(None).unwrap_err().code, codes::E_INVALID);
+    assert_eq!(
+        pick_host_for(&hosts, &OrgScope::All, Some("acme-dev"), Some(Some(2)))
+            .unwrap_err()
+            .code,
+        codes::E_NOTFOUND
+    );
+    let mut with_free = hosts.clone();
+    with_free.push((host("spare", true), None));
+    assert_eq!(
+        pick_host_for(&with_free, &OrgScope::All, None, None).unwrap(),
+        "spare"
+    );
+    // One org only: its hosts, as before.
+    let one = vec![(host("acme-dev", true), Some(1))];
+    assert_eq!(
+        pick_host_for(&one, &OrgScope::All, None, None).unwrap(),
+        "acme-dev"
+    );
+}
+
 // ── the prompt and the reply ────────────────────────────────────────────
 
 #[test]
@@ -177,6 +210,7 @@ async fn a_title_is_drafted_from_the_notes_on_the_picked_host_and_booked() {
         &fake,
         "Sums drift when each line is rounded; round at the end.",
         None,
+        None,
         &OrgScope::All,
     )
     .await
@@ -213,7 +247,7 @@ async fn a_title_is_drafted_from_the_notes_on_the_picked_host_and_booked() {
 async fn nothing_runs_while_the_setting_is_off_or_without_notes() {
     let fake = FakeSsh::new();
     let off = store_with(&["mercury"], false);
-    let e = draft_title(&off, &fake, "notes", None, &OrgScope::All)
+    let e = draft_title(&off, &fake, "notes", None, None, &OrgScope::All)
         .await
         .unwrap_err();
     assert_eq!(e.code, codes::E_INVALID_STATE);
@@ -223,7 +257,7 @@ async fn nothing_runs_while_the_setting_is_off_or_without_notes() {
         e.message
     );
     let on = store_with(&["mercury"], true);
-    let e = draft_title(&on, &fake, "  \n", None, &OrgScope::All)
+    let e = draft_title(&on, &fake, "  \n", None, None, &OrgScope::All)
         .await
         .unwrap_err();
     assert_eq!(e.code, codes::E_INVALID);
@@ -239,7 +273,7 @@ async fn a_host_without_claude_or_an_empty_reply_is_an_error_not_a_title() {
         Match::script_contains(TAG),
         Reply::ok(&format!("{TAG}noclaude\n")),
     );
-    let e = draft_title(&st, &fake, "notes", None, &OrgScope::All)
+    let e = draft_title(&st, &fake, "notes", None, None, &OrgScope::All)
         .await
         .unwrap_err();
     assert_eq!(e.code, codes::E_CLAUDE_CLI);
@@ -248,7 +282,7 @@ async fn a_host_without_claude_or_an_empty_reply_is_an_error_not_a_title() {
     let st = store_with(&["venus"], true);
     let fake = FakeSsh::new();
     fake.on_host("venus", Match::script_contains(TAG), reply("\\\"\\\""));
-    let e = draft_title(&st, &fake, "notes", None, &OrgScope::All)
+    let e = draft_title(&st, &fake, "notes", None, None, &OrgScope::All)
         .await
         .unwrap_err();
     assert_eq!(e.code, codes::E_CLAUDE_CLI);

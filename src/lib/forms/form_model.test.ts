@@ -59,6 +59,22 @@ describe('a field named like an Object.prototype member', () => {
   });
 });
 
+// Review w29-3: a field type from a newer hub is answered as typed text
+// instead of throwing inside the wizard.
+describe('a field type this app does not know', () => {
+  it('walks and submits the typed answer', () => {
+    const newer = {
+      spec: 'fleet.form/1',
+      title: 't',
+      steps: [{ title: 'a', fields: [{ name: 'when', type: 'date', label: 'When', required: true }] }],
+    } as unknown as FormSpec;
+    expect(visibleSteps(newer, { when: '2026-12-09' }).map((s) => s.title)).toEqual(['a']);
+    const r = checkAnswers(newer, { when: '2026-12-09' });
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.answers).toEqual({ when: '2026-12-09' });
+  });
+});
+
 describe('unknown keys', () => {
   it('are reported in sorted order, as the Rust validator does', () => {
     const r = checkAnswers(spec, { zz: 1, aa: 2, mm: 3 });

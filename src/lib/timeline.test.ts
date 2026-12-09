@@ -44,6 +44,11 @@ describe('eventCategory', () => {
     expect(eventCategory(ev(8, 'mcp_call'))).toBe('ops');
     expect(eventCategory(ev(9, 'task_started'))).toBe('ops');
     expect(eventCategory(ev(10, 'message_undeliverable'))).toBe('ops');
+    for (const k of ['lost', 'session_restored', 'auto_restored', 'auto_restore_deferred', 'auto_restore_skipped', 'operator_moved'])
+      expect(eventCategory(ev(11, k))).toBe('ops');
+    // A failed recovery is still an error (review w82-6).
+    expect(eventCategory(ev(12, 'auto_restore_failed'))).toBe('errors');
+    expect(eventCategory(ev(13, 'operator_move_failed'))).toBe('errors');
   });
 
   it('maps conversation lifecycle and turn/compact kinds to turns', () => {

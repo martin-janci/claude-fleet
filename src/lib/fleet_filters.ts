@@ -210,8 +210,9 @@ export const anchor = derived(
 
 /** Which facets of an anchor are on, in words: `machine`, `org`, or both. */
 export function anchorFacetWord(a: Anchor): string {
-  if (a.host !== null && a.scope !== null) return 'machine and org filters';
-  return a.host !== null ? 'machine filter' : 'org filter';
+  // "Host", as the Group menu and the Hosts view say (review w56-6).
+  if (a.host !== null && a.scope !== null) return 'host and org filters';
+  return a.host !== null ? 'host filter' : 'org filter';
 }
 
 /** The primary's own list is hidden by an extra fleet's anchor. */
@@ -219,12 +220,12 @@ export function primaryHiddenByAnchor(a: Anchor | null): boolean {
   return a !== null && a.fleet !== PRIMARY;
 }
 
-/** "Machine: eva-air · Org: PapayaPOS on Papaya POS (hub)" — what the
+/** "Host: eva-air · Org: PapayaPOS on Papaya POS (hub)" — what the
  *  hidden-rows notice names, so the person can tell which fleet's filter it
  *  is and why another fleet's rows are gone. */
 export function anchorText(a: Anchor, known: readonly FleetInfo[], scopeLabel: (id: ScopeId) => string): string {
   const parts: string[] = [];
-  if (a.host !== null) parts.push(`Machine: ${a.host}`);
+  if (a.host !== null) parts.push(`Host: ${a.host}`);
   if (a.scope !== null) parts.push(`Org: ${scopeLabel(a.scope)}`);
   const label = known.find((f) => f.id === a.fleet)?.label ?? a.fleet;
   return `${parts.join(' · ')} on ${label}`;

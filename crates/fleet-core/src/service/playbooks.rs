@@ -223,9 +223,10 @@ pub struct RealPlaybookExec {
 
 /// The exact script sent for `press_enter`. Pure so the quoting is testable.
 pub fn press_enter_script(tmux_name: &str) -> String {
+    let t = quote(&crate::tmux::exact_pane(tmux_name));
     format!(
-        "tmux send-keys -t {} Enter",
-        quote(&crate::tmux::exact_pane(tmux_name))
+        "{}tmux send-keys -t {t} Enter",
+        crate::tmux::leave_pane_mode(&t)
     )
 }
 
@@ -1107,7 +1108,9 @@ mod tests {
             .iter()
             .filter_map(|c| c.script())
             .filter_map(|s| {
-                s.strip_prefix("tmux send-keys -t '=work-1:' ")
+                s.strip_prefix(&crate::tmux::leave_pane_mode("'=work-1:'"))
+                    .unwrap_or(&s)
+                    .strip_prefix("tmux send-keys -t '=work-1:' ")
                     .map(str::to_string)
             })
             .collect()
@@ -1280,7 +1283,10 @@ mod tests {
     fn press_enter_script_quotes_the_session_name() {
         assert_eq!(
             press_enter_script("dev-x's"),
-            "tmux send-keys -t '=dev-x'\\''s:' Enter"
+            format!(
+                "{}tmux send-keys -t '=dev-x'\\''s:' Enter",
+                crate::tmux::leave_pane_mode("'=dev-x'\\''s:'")
+            )
         );
     }
 

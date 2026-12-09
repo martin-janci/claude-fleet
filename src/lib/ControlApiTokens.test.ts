@@ -95,6 +95,15 @@ describe('named tokens (G2.8)', () => {
     expect(screen.getByTestId('token-used-named:Grafana').textContent).toBe('never');
   });
 
+  it('w70-1: a paired hub row with no expires_at and no hosts has no limits line', async () => {
+    named = [{ id: 6, name: 'Hubbed', scope: 'read', created_at: NOW - 86_400, last_used_at: null, revoked_at: null } as never];
+    render(ControlApiTokens, { props: { now: () => NOW } });
+    await waitFor(() => expect(screen.getByTestId('token-row-named:Hubbed')).toBeTruthy());
+    expect(screen.queryByTestId('token-limits-named:Hubbed')).toBeNull();
+    expect(screen.getByTestId('token-row-named:Hubbed').textContent).not.toContain('NaN');
+    expect(expiryLabel(undefined, NOW)).toBe('');
+  });
+
   it('creates a token through the form and shows it once', async () => {
     render(ControlApiTokens, { props: { now: () => NOW } });
     await fireEvent.click(await screen.findByTestId('token-new'));

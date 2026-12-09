@@ -87,4 +87,20 @@ describe('PaneUnreadableNotice', () => {
     await flush();
     expect(screen.queryByTestId('pane-unreadable')).toBeNull();
   });
+
+  it('w63-4: holds only the kinds it reads, and still finds the newest after many pushes', async () => {
+    history = [];
+    render(PaneUnreadableNotice, { session: { id: 7, claude_status: 'idle' } });
+    await flush();
+    dispatchTimelineEvents([ev(10, 'pane_unreadable')]);
+    dispatchTimelineEvents(Array.from({ length: 100 }, (_, i) => ev(11 + i, 'mcp_call')));
+    await flush();
+    expect(screen.getByTestId('pane-unreadable')).toBeTruthy();
+    dispatchTimelineEvents(Array.from({ length: 50 }, (_, i) => ev(200 + i, 'turn_done')));
+    await flush();
+    expect(screen.queryByTestId('pane-unreadable')).toBeNull();
+    dispatchTimelineEvents([ev(300, 'pane_unreadable')]);
+    await flush();
+    expect(screen.getByTestId('pane-unreadable')).toBeTruthy();
+  });
 });

@@ -14,19 +14,26 @@
   import TerminalView from './TerminalView.svelte';
   import Toasts from './Toasts.svelte';
   import { loadHubStatus, hubStatus } from './hub';
-  import { loadSessions, applySessionEvents, sessions } from './sessions';
+  import { loadSessions, applySessionEvents, sessions, showFriendlyNames } from './sessions';
+  import { displayName } from './attention';
+  import { errorText } from './error_copy';
+  import type { IpcError } from './result';
+  import { getCurrentWindow } from '@tauri-apps/api/window';
   import { loadHosts, applyHostEvents } from './hosts';
   import { loadMyGrants, applyGrantChanges } from './access';
   import { subscribeToRowEvents } from './events';
   import { selectSession, selectedSession } from './selection';
-  import type { PopoutTarget } from './terminal_popout';
+  import { popoutTitle, type PopoutTarget } from './terminal_popout';
 
   let { popout }: { popout: PopoutTarget } = $props();
 
   /** `loading`, then `ready`; `gone` when the session is not in the fleet
    *  (killed while the window was opening), `unavailable` when no hub
    *  answers. */
-  let phase: 'loading' | 'ready' | 'gone' | 'unavailable' = $state('loading');
+  let phase: 'loading' | 'ready' | 'gone' | 'unavailable' | 'failed' = $state('loading');
+  /** Why the first session list failed: not a sign the session is gone
+   *  (review w50-4). */
+  let loadError = $state<IpcError | null>(null);
   let unlisten: UnlistenFn | null = null;
   let destroyed = false;
 
@@ -48,15 +55,40 @@
       return;
     }
     unlisten = off;
+    await firstList();
+  });
+
+  async function firstList() {
+    phase = 'loading';
     const [sr] = await Promise.all([loadSessions(), loadHosts(), loadMyGrants()]);
     if (destroyed) return;
-    const row = sr.ok ? get(sessions).find((s) => s.id === popout.sessionId) : undefined;
+    if (!sr.ok) {
+      loadError = sr.error;
+      phase = 'failed';
+      return;
+    }
+    const row = get(sessions).find((s) => s.id === popout.sessionId);
     if (!row) {
       phase = 'gone';
       return;
     }
     selectSession(row, { follow: true, remember: false });
     phase = 'ready';
+  }
+
+  // The window's title follows the session: a rename, a friendly name, the
+  // Show friendly names switch (review w50-3).
+  $effect(() => {
+    const sel = $selectedSession;
+    if (phase !== 'ready' || !sel) return;
+    const title = popoutTitle(displayName(sel, $showFriendlyNames), popout.shell ?? null);
+    try {
+      void getCurrentWindow()
+        .setTitle(title)
+        .catch(() => {});
+    } catch {
+      /* outside Tauri */
+    }
   });
 
   // The session leaving the fleet clears the selection; say so rather than
@@ -76,6 +108,11 @@
     <TerminalView popout={popout.label} shell={popout.shell ?? undefined} />
   {:else if phase === 'loading'}
     <p class="note" data-testid="terminal-popout-loading">Opening the terminal…</p>
+  {:else if phase === 'failed' && loadError}
+    <p class="note" data-testid="terminal-popout-failed">
+      Couldn't read the sessions: {errorText(loadError, { read: true })}.
+      <button type="button" class="btn" data-testid="terminal-popout-retry" onclick={() => void firstList()}>Try again</button>
+    </p>
   {:else if phase === 'gone'}
     <p class="note" data-testid="terminal-popout-gone">This session is no longer in the fleet. Close this window.</p>
   {:else}

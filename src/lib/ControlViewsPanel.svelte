@@ -130,13 +130,19 @@
   const siblingsTitle = $derived($selectedSession ? siblingsLabel($selectedSession, (id) => missionNames.get(id) ?? null) : '');
 
   let query = $state('');
-  const folds = $derived(fleetFolds($visibleFleet.rows, $visibleFleet.opts, query));
+  const foldScope = $derived({ mine: $visibleFleet.mine, setAside: $visibleFleet.setAside });
+  const folds = $derived(fleetFolds($visibleFleet.rows, $visibleFleet.opts, query, undefined, foldScope));
   /** The line counts the whole fleet, not what the search left. */
-  const line = $derived(fleetLine(query.trim() ? fleetFolds($visibleFleet.rows, $visibleFleet.opts) : folds));
+  const line = $derived(
+    fleetLine(query.trim() ? fleetFolds($visibleFleet.rows, $visibleFleet.opts, '', undefined, foldScope) : folds),
+  );
   const FOLDS = [
+    { key: 'proposed', label: 'Probably waiting' },
     { key: 'running', label: 'Working' },
     { key: 'idle', label: 'Idle' },
     { key: 'doneToday', label: 'Done today' },
+    { key: 'done', label: 'Done, unread' },
+    { key: 'paused', label: 'Paused' },
   ] as const;
 
   /** ⤢: the view's own place. */

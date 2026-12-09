@@ -5,7 +5,7 @@
 import { render, screen, waitFor } from '@testing-library/svelte';
 import { describe, it, beforeAll, expect, beforeEach, afterEach, vi } from 'vitest';
 import App from './App.svelte';
-import { onboardingDismissed, onboardingWelcomed } from './lib/onboarding';
+import { onboardingDismissed, onboardingWelcomed, prereqsFixture } from './lib/onboarding';
 import { clearToasts } from './lib/toasts';
 import { clearSelection } from './lib/selection';
 import { settingsOpen } from './lib/app_views';
@@ -54,7 +54,7 @@ beforeEach(async () => {
       case 'tunnel_status':
         return [];
       case 'check_local_prereqs':
-        return { tmux: true, claude: true, git: true, ssh: true };
+        return prereqsFixture();
       default:
         return original ? original(cmd, ...rest) : null;
     }

@@ -229,11 +229,34 @@ pub fn tally(s: &Store, r: &UpdateRolloutRow) -> Result<WaveTally, IpcError> {
         t.in_wave += 1;
         if o.version == r.version {
             t.installed += 1;
-        } else if FAILED_PHASES.contains(&o.phase.as_str()) {
+        } else if FAILED_PHASES.contains(&o.phase.as_str()) && failed_this_rollout(s, r, &o)? {
             t.failed += 1;
         }
     }
     Ok(t)
+}
+
+/// Whether `o`'s failure belongs to rollout `r` (w69-1): reported since the
+/// rollout began, by an attempt at `r.version`. A target still showing a
+/// failed install of an earlier release must not halt a healthy rollout.
+/// An attempt whose events name no target version is counted (as before).
+fn failed_this_rollout(
+    s: &Store,
+    r: &UpdateRolloutRow,
+    o: &crate::store::UpdateObservedRow,
+) -> Result<bool, IpcError> {
+    if o.reported_at < r.created_at {
+        return Ok(false);
+    }
+    let Some(attempt) = o.attempt.as_deref() else {
+        return Ok(true);
+    };
+    let to = s
+        .update_events(&o.target, 50)?
+        .into_iter()
+        .filter(|e| e.attempt == attempt)
+        .find_map(|e| e.to_version);
+    Ok(to.is_none_or(|v| v == r.version))
 }
 
 /// What [`advance`] did to one rollout.

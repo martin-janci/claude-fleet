@@ -19,6 +19,9 @@
     lostSince,
     SIGNAL_LOST_AFTER_MS,
   } from './hub_connection';
+  import { checkForUpdate, desktopUpdate, installUpdate } from './updates';
+  import { openUrl } from '@tauri-apps/plugin-opener';
+  import { push, pushError } from './toasts';
   import Loader from './Loader.svelte';
   import Banner from './kit/Banner.svelte';
   import Button from './kit/Button.svelte';
@@ -53,6 +56,41 @@
   const left = $derived(Math.max(0, Math.ceil((deadline - now) / 1000)));
   // The ticking `now` above turns the well into Signal lost on time.
   const signalLost = $derived(lost !== null && $lostSince !== null && now - $lostSince >= SIGNAL_LOST_AFTER_MS);
+
+  // Review w89-2: "Update this app" gets a way to do it.
+  const canInstall = $derived(
+    $desktopUpdate?.status === 'update_available' && $desktopUpdate.install === 'in_place',
+  );
+  let checking = $state(false);
+  async function updateApp() {
+    if (canInstall) {
+      void installUpdate();
+      return;
+    }
+    checking = true;
+    const r = await checkForUpdate(true);
+    checking = false;
+    // Review w99-8: every outcome says something, or the banner's one
+    // button looks dead. An in-place update turns it into "Update now".
+    if (!r.ok) {
+      pushError(r.error, 'Update check failed', undefined, { read: true });
+      return;
+    }
+    const u = r.value;
+    if (u.status !== 'update_available') {
+      push({ kind: 'info', message: 'No newer version of this app yet', sub: `This is ${u.installed}.` });
+    } else if (u.install !== 'in_place') {
+      const url = u.download_url;
+      push({
+        kind: 'info',
+        message: `${u.version ?? 'A newer version'} is available`,
+        sub: url
+          ? 'This install does not update itself: download it to update.'
+          : 'This install does not update itself: update it the way it was installed.',
+        ...(url ? { action: { label: 'Download', run: () => void openUrl(url) } } : {}),
+      });
+    }
+  }
 
   async function retry() {
     pressed = true;
@@ -94,6 +132,10 @@
       {#snippet action()}
         {#if retrying}
           <Button size="sm" disabled={pressed} testid="hub-retry-now" onclick={() => void retry()}>Retry now</Button>
+        {:else if c.state === 'hub_too_new'}
+          <Button size="sm" disabled={checking} testid="hub-update-app" onclick={() => void updateApp()}
+            >{canInstall ? 'Update now' : checking ? 'Checking…' : 'Check for updates'}</Button
+          >
         {/if}
       {/snippet}
     </Banner>

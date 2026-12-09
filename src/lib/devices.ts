@@ -43,6 +43,11 @@ export interface Pairing {
   qr: string[];
 }
 
+/** A device mode as the Pair wizard words it (w59-6). */
+export function modeLabel(mode: string): string {
+  return ({ full: 'full', answer: 'answer only', readonly: 'watch only' } as Record<string, string>)[mode] ?? mode;
+}
+
 export const devices = writable<DeviceSummary[]>([]);
 
 /** `list_people`: a person this hub knows (Settings → People). */

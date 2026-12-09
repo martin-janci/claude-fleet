@@ -50,6 +50,7 @@ export interface MultiStart {
 /** Start one ticket in several repositories, on the hub when paired. */
 export async function startWorkMulti(
   args: StartWorkArgs & { project_ids: number[] },
+  opts: { retryOfSiblings?: boolean } = {},
 ): Promise<Result<MultiStart>> {
   const r = await invokeCmd<MultiStart>('start_work_multi', { args });
   if (r.ok) {
@@ -57,8 +58,12 @@ export async function startWorkMulti(
       acceptCommandRow(row);
       markStarting(row);
     }
-    // The dialog's own repository counts toward a start rule (8.11).
-    if ((r.value.started ?? []).length > 0) void offerRuleAfterStart(r.value.key);
+    // The dialog's own repository counts toward a start rule (8.11): only
+    // when it is a fresh choice. "Start anyway" sends the refused siblings,
+    // not the person's pick, and must not offer a rule for one (review w35-2).
+    if (!opts.retryOfSiblings && (r.value.started ?? []).some((x) => x.project_id === args.project_ids[0])) {
+      void offerRuleAfterStart(r.value.key);
+    }
   }
   return r;
 }
@@ -155,7 +160,7 @@ export function multiStartToast(
       label: 'Start anyway',
       run: () => {
         const again = { ...args, project_ids: retry, force_cross_org: true };
-        void startWorkMulti(again).then((res) => {
+        void startWorkMulti(again, { retryOfSiblings: true }).then((res) => {
           if (!res.ok) {
             pushError(res.error, 'Start anyway failed');
             return;

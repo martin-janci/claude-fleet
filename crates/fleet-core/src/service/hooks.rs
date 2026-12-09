@@ -1597,10 +1597,15 @@ fn apply_stop_failure_hook(
                 // A 401 is the login gone (a 403 may be a refused request
                 // on a working login): `login_health` raises its card, and
                 // auto-switch may move the session off it.
+                // The session rides on the note (review w14-1): a session
+                // still running on a token or key its login has replaced
+                // must not sign the new one out again.
                 if signed_out_failure(error) {
-                    crate::service::login_health::note_signed_out(
+                    crate::service::login_health::note_signed_out_from_pane(
                         &row.host_alias,
                         row.claude_profile.as_deref(),
+                        crate::store::now_unix(),
+                        Some(row.id),
                     );
                 }
             }

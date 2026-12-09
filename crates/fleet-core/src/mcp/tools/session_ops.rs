@@ -297,6 +297,11 @@ impl FleetTools {
         let (host_alias, tmux_name) = (row.host_alias.clone(), row.tmux_name.clone());
         {
             let s = lock(&self.store).map_err(to_mcp_err)?;
+            // Control registering its own session first (w97-3): the skill
+            // tells every session to `register_self`, and Control must read
+            // "carry on", not a permission failure it treats as final.
+            crate::service::operator::refuse_operator_as_controller(&s, &host_alias, &tmux_name)
+                .map_err(to_mcp_err)?;
             // The controller is ONE record for the whole fleet, so reaching
             // the row is not enough to write it (review w44-1).
             if !may_register_controller(&s, &caller, &row).map_err(to_mcp_err)? {
@@ -306,8 +311,6 @@ impl FleetTools {
                      hub's owner, registers it",
                 )));
             }
-            crate::service::operator::refuse_operator_as_controller(&s, &host_alias, &tmux_name)
-                .map_err(to_mcp_err)?;
             s.set_controller(&host_alias, &tmux_name)
                 .map_err(|e| to_mcp_err(IpcError::from(e)))?;
         }

@@ -397,6 +397,9 @@ mod tests {
     fn a_terminal_name_is_refused_as_a_session_name() {
         assert!(crate::validate::tmux_name("api--sh1").is_err());
         assert!(crate::validate::tmux_name("api--shell").is_ok());
+        // Review w37-6: a sign-in pane's prefix is not a session's.
+        assert!(crate::validate::tmux_name("fleet-login--work").is_err());
+        assert!(crate::validate::tmux_name("fleet-login").is_ok());
     }
 
     /// The pass that ghosts vanished rows and adopts unknown ones never sees

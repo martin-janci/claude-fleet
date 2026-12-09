@@ -36,6 +36,22 @@ export interface TunnelStatusRow {
 const isBool = (v: unknown): v is boolean => typeof v === 'boolean';
 
 /** Has the one-time welcome modal been shown. */
+/** A healthy `check_local_prereqs` answer in the backend's shape, for test
+ *  mocks (w70-2: they had drifted to a shape the backend never had). */
+export function prereqsFixture(over: Partial<LocalPrereqs> = {}): LocalPrereqs {
+  return {
+    claude_ok: true,
+    claude_version: '2.0.0',
+    tmux_ok: true,
+    tmux_version: '3.4',
+    projects_path: '~/projects',
+    projects_readable: true,
+    projects_count: 1,
+    local_host: true,
+    ...over,
+  };
+}
+
 export const onboardingWelcomed = writable<boolean>(
   readPref('onboarding-welcomed', false, isBool),
 );
@@ -48,6 +64,13 @@ export const onboardingDismissed = writable<boolean>(
 onboardingDismissed.subscribe((v) => writePref('onboarding-dismissed', v));
 
 // ---- Backend client ---------------------------------------------------------
+
+/** Hosts that make a fleet "not empty" for the first-run welcome: `local`
+ *  is upserted by the first reconcile tick on every non-Windows desktop,
+ *  before the webview reads the list, so it does not count (w59-1). */
+export function welcomeHostCount(hosts: { alias: string; hidden?: boolean | null }[]): number {
+  return hosts.filter((h) => !h.hidden && h.alias !== 'local').length;
+}
 
 export function checkLocalPrereqs(): Promise<Result<LocalPrereqs>> {
   return invokeCmd<LocalPrereqs>('check_local_prereqs');

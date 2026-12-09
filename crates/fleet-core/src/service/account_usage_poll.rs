@@ -251,7 +251,7 @@ async fn recheck_logins(
             login_health::drain_noted(&s, now);
             let obs = login_health::observations_from_usage(after);
             if let Err(e) = login_health::record(&s, &obs, now) {
-                tracing::debug!(error = %e.message, "[login-health] not recorded");
+                tracing::warn!(account = %account_uuid, error = %e.message, "[login-health] not recorded");
             }
             // The stored rows carry the signed-out lists the poll's own
             // `hosts` may predate.
@@ -283,7 +283,12 @@ async fn recheck_logins(
     if let Ok(s) = store.lock() {
         if let Err(e) = login_health::record_recheck(&s, &only.alias, profile.as_deref(), &obs, now)
         {
-            tracing::debug!(error = %e.message, "[login-health] recheck not recorded");
+            tracing::warn!(
+                account = %account_uuid,
+                host = %only.alias,
+                error = %e.message,
+                "[login-health] recheck not recorded"
+            );
         }
     }
 }

@@ -1,6 +1,6 @@
 //! Eligibility, execution and the apply → re-scan step.
 
-use super::sync::{sync, sync_with, Judge, Scope, SyncOutcome};
+use super::sync::{sync_with, Judge, Scope, SyncOutcome};
 use super::{detector_of, scan_all, Finding, FindingBody, Fix, FixPlan, Safety, ScanCx};
 use crate::ipc_error::{codes, lock, IpcError};
 use crate::service::playbooks::PressEnterOutcome;
@@ -645,7 +645,25 @@ async fn apply_with(
                 .into_iter()
                 .filter(|f| detector_of(&f.kind).is_some_and(|d| d.id == detector))
                 .collect();
-            sync(&s, &found, Scope::Detector(detector), now)?;
+            // Judged as a full pass is (w40-3): a row on a host nobody could
+            // reach stays as it is, and one whose detector is off or whose
+            // host or session is gone is retired, never `cleared` as fixed.
+            // Without the live agent list an agent host reads unreachable
+            // here, which only leaves its rows alone.
+            let cx = gather(&s, &[], now)?;
+            let cfg = Config::read(&s);
+            let retire =
+                |r: &AutofixRow| !cfg.detector_on(&r.kind) || subject_gone(&cx, &r.subject);
+            let judge = Judge {
+                unjudged_hosts: cx
+                    .health
+                    .iter()
+                    .filter(|h| !h.reachable)
+                    .map(|h| h.alias.as_str())
+                    .collect(),
+                retire: Some(&retire),
+            };
+            sync_with(&s, &found, Scope::Detector(detector), &judge, now)?;
         }
     }
     s.autofix_finding(id)?
@@ -971,10 +989,12 @@ mod tests {
     }
 
     /// A store with one session `work-1` on h1, stuck on `kind`, and its
-    /// finding opened by the real detector.
+    /// finding opened by the real detector. h1 answered its last probe: the
+    /// post-fix re-scan judges only reachable hosts' rows (w40-3).
     fn stuck_seed(kind: &str, plan: impl Fn(i64) -> FixPlan) -> (Mutex<Store>, i64, i64) {
         let s = Store::open_in_memory().unwrap();
         s.insert_host("h1", Some("h1")).unwrap();
+        s.update_host_probe("h1", true, None, None, 5).unwrap();
         let sid = s
             .upsert_session("work-1", "h1", None, None, 0, 0, "running", None)
             .unwrap();
@@ -1141,12 +1161,65 @@ mod tests {
         let mut fix = safe_fix(true);
         fix.plan = FixPlan::RewriteMcpEntry { host: "h1".into() };
         let (store, id) = seed(fix, "host_mcp_entry.header");
+        {
+            // The host exists and answered: a row whose host is gone, or
+            // was never reached, is not `cleared` by the re-scan (w40-3).
+            let s = store.lock().unwrap();
+            s.insert_host("h1", Some("h1")).unwrap();
+            s.update_host_probe("h1", true, None, None, 5).unwrap();
+        }
         let exec = FakeExec::default();
         let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &|_| Ok(vec![]))
             .await
             .unwrap();
         assert_eq!(exec.rewrites.load(Ordering::SeqCst), 1);
         assert_eq!(row.state, "cleared");
+    }
+
+    /// w40-3: the re-scan after a fix judges like a full pass. Another
+    /// host's row of the same detector stays live while that host is
+    /// unreachable (its detector reports nothing for it), and a row whose
+    /// host is gone is retired, never shown as fixed.
+    #[tokio::test]
+    async fn a_fix_leaves_an_unreachable_hosts_rows_alone_and_retires_a_gone_hosts() {
+        let (store, id, sid) = stuck_seed("reconnect", press_plan("reconnect"));
+        let (offline, gone) = {
+            let s = store.lock().unwrap();
+            s.insert_host("h2", Some("h2")).unwrap();
+            s.update_host_probe("h2", false, None, None, 5).unwrap();
+            let sid2 = s
+                .upsert_session("work-2", "h2", None, None, 0, 0, "running", None)
+                .unwrap();
+            s.set_session_stuck_for_test(sid2, Some("reconnect"), None);
+            let mut on_h2 = finding_with(safe_fix(false), "stuck.reconnect");
+            on_h2.subject = format!("session:{sid2}");
+            on_h2.host_alias = Some("h2".into());
+            let mut on_h3 = finding_with(safe_fix(false), "stuck.reconnect");
+            on_h3.subject = "session:999999".into();
+            on_h3.host_alias = Some("h3".into());
+            // Opened alongside h1's row, which `stuck_seed` already holds.
+            let h1_row = s.autofix_finding(id).unwrap().unwrap();
+            let mut on_h1 = finding_with(safe_fix(true), &h1_row.kind);
+            on_h1.subject = h1_row.subject.clone();
+            let opened = sync(&s, &[on_h1, on_h2, on_h3], Scope::All, 10)
+                .unwrap()
+                .opened;
+            assert_eq!(opened.len(), 2);
+            (opened[0], opened[1])
+        };
+        let exec = FakeExec::default();
+        let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &|s| {
+            s.set_session_stuck_for_test(sid, None, None);
+            Ok(scan_all(&gather(s, &[], 20)?))
+        })
+        .await
+        .unwrap();
+        assert_eq!(row.state, "cleared", "the fixed row on reachable h1");
+        let s = store.lock().unwrap();
+        let offline = s.autofix_finding(offline).unwrap().unwrap();
+        assert_eq!(offline.state, "open", "unreachable h2 was not judged");
+        let gone = s.autofix_finding(gone).unwrap().unwrap();
+        assert_eq!(gone.state, "retired", "h3 and its session are gone");
     }
 
     #[tokio::test]

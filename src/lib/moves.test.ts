@@ -885,6 +885,36 @@ describe('a waiting run', () => {
     expect(run.waitRefusal).toBeNull();
   });
 
+  // Review w91-1: a waiter's attempt that fails past `check` is not settled
+  // by that step; its `partial` wait end is, from the timeline's record.
+  it('a wait that ends partial settles partial with the target, not failed', async () => {
+    invoked.mockResolvedValueOnce(
+      ok({ kind: 'waiting', session_id: 7, to_host: 'beta', deadline_unix: 2_000_000_000 }),
+    );
+    startMove(row({ id: 7, tmux_name: 's', host_alias: 'alpha' }), 'beta', { keepSource: false });
+    await flush();
+    applyMoveProgress(ev('check', 'started', { session_id: 7, to_host: 'beta' }));
+    applyMoveProgress(ev('check', 'done', { session_id: 7, to_host: 'beta' }));
+    applyMoveProgress(ev('start', 'failed', { session_id: 7, to_host: 'beta' }));
+    expect(get(moves).get(7)!.status).toBe('running');
+    invoked.mockResolvedValueOnce(
+      ok([
+        waitingEvent({ id: 3, kind: 'session_move_wait_ended', detail: JSON.stringify({ reason: 'partial' }) }),
+        waitingEvent({
+          id: 2,
+          kind: 'session_move_partial',
+          detail: JSON.stringify({ to_session_id: 12, from_session_id: 7, from_host: 'alpha', to_host: 'beta', step: 'start', kept_source: false }),
+        }),
+      ]),
+    );
+    dispatchTimelineEvents([waitingEvent({ detail: JSON.stringify({ reason: 'partial' }) })]);
+    await flush();
+    const run = get(moves).get(7)!;
+    expect(run.status).toBe('partial');
+    expect(run.error?.code).toBe('E_MOVE_PARTIAL');
+    expect((run.error?.details as { target_session_id?: number }).target_session_id).toBe(12);
+  });
+
   // Fix wave I1(b): a `moved` end on a run still `waiting` (its move's
   // `move:progress` never reached this window — a dropped stream, a hub
   // restart) used to be ignored, leaving the run waiting for ever. It settles
@@ -1164,7 +1194,15 @@ describe('a waiting run', () => {
       applyMoveProgress(ev('check', 'done', { session_id: 7, to_host: 'beta' }));
       applyMoveProgress(ev('transcript', 'started', { session_id: 7, to_host: 'beta' }));
       applyMoveProgress(ev('transcript', 'failed', { session_id: 7, to_host: 'beta' }));
+      // The step shows failed, but the outcome is the wait's end: it may be
+      // `partial`, or `refused` with its reason (review w91-1).
+      expect(get(moves).get(7)!.status).toBe('running');
+      expect(get(moves).get(7)!.steps[1].state).toBe('failed');
+      dispatchTimelineEvents([
+        waitingEvent({ detail: JSON.stringify({ reason: 'refused', code: 'E_MOVE_CARRY', message: 'm' }) }),
+      ]);
       expect(get(moves).get(7)!.status).toBe('failed');
+      expect(get(moves).get(7)!.waitRefusal).toEqual({ code: 'E_MOVE_CARRY', message: 'm' });
     });
 
     it('a refused end arriving before the check:failed event settles it, and the late event changes nothing', async () => {

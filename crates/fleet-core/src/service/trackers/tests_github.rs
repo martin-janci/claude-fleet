@@ -1314,3 +1314,28 @@ async fn another_gh_account_is_refused_before_a_listing_or_a_comment() {
     );
     assert!(github(&f).list(&mine(), None, None).await.is_ok());
 }
+
+/// w39-1: a refused mutation says GitHub's reason, not "created".
+#[test]
+fn a_refused_mutation_carries_githubs_reason() {
+    let v = json!({"data": {"createIssue": null}, "errors": [
+        {"type": "UNPROCESSABLE", "path": ["createIssue"], "message": "Repository has issues disabled"}
+    ]});
+    assert_eq!(
+        mutation_refusal(&v),
+        Some(TrackerError::Invalid(
+            "GitHub refused: Repository has issues disabled".into()
+        ))
+    );
+    let v =
+        json!({"data": {"addComment": null}, "errors": [{"type": "FORBIDDEN", "message": "no"}]});
+    assert!(matches!(
+        mutation_refusal(&v),
+        Some(TrackerError::Forbidden(_))
+    ));
+    let ok = json!({"data": {"createIssue": {"issue": {"id": "I_1"}}}});
+    assert_eq!(mutation_refusal(&ok), None);
+    // `data: null` stays `gql`'s own case (a rate limit, a whole-call error).
+    let v = json!({"data": null, "errors": [{"type": "RATE_LIMITED", "message": "x"}]});
+    assert_eq!(mutation_refusal(&v), None);
+}

@@ -293,7 +293,7 @@ pub const TOOL_POLICIES: &[ToolPolicy] = &[
     },
     ToolPolicy {
         name: "discover_hosts",
-        access: Access::Client,
+        access: Access::Person,
         readonly: true,
         confirm: false,
         deadline: Deadline::Quick,
@@ -1549,7 +1549,9 @@ pub const TOOL_POLICIES: &[ToolPolicy] = &[
     // `import_assets` WRITES the controller's catalog repo working tree — and,
     // for a remote `host_alias`, makes the hub SSH into another host — so it
     // is `NOT_FOR_HOST_TOKENS` and its body checks `may_admin_catalog`,
-    // exactly like `catalog_admin`.
+    // exactly like `catalog_admin`. `scan_assets` (and `plan_sync`,
+    // `propose_layers`) is open here only as a row: its body requires the
+    // personal catalog's grant (`require_fleet_wide`, review w13-5).
     ToolPolicy {
         name: "list_assets",
         access: Access::Client,
@@ -1636,7 +1638,10 @@ pub const TOOL_POLICIES: &[ToolPolicy] = &[
     },
     // Asset catalog layers: `list_layers` reads layer definitions + host
     // assignments, `resolve_preview` and `propose_layers` compute without
-    // writing anything.
+    // writing anything. Their bodies gate further (review w13-5):
+    // `list_layers` and `resolve_preview` are for the master or a full
+    // unbound device (`require_every_catalog_reader`), `propose_layers` for
+    // the personal catalog's grant (`require_fleet_wide`).
     ToolPolicy {
         name: "list_layers",
         access: Access::Client,

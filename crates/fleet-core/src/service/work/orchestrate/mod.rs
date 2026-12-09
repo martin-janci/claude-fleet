@@ -553,6 +553,11 @@ fn grant_placement(
         named.as_deref(),
         crate::store::now_unix(),
     ) {
+        // With no project yet the pick read no forbids, and a login it
+        // returns is taken as one the caller named (never stepped off):
+        // only the grant's own login rides, and the start picks on the
+        // landing host with the resolved project (review w16-1).
+        Some(c) if project_id.is_none() => (Some(c.host_alias), named),
         Some(c) => (Some(c.host_alias), named.or(c.profile)),
         None => (hosts.first().cloned(), named),
     }
@@ -1044,9 +1049,32 @@ async fn apply_card(
                 .get("role")
                 .and_then(|x| x.as_str())
                 .unwrap_or("implement");
+            let it = need_item()?;
+            // Review w86-2: the loop applies a planner's implement run only
+            // where the tick would plan one itself, so it passes the same
+            // gates: dependencies, touches, the lane rule, the limit hold.
+            // A person applying the card decides for themselves.
+            if matches!(actor, Actor::Loop) && role == "implement" {
+                let planned = {
+                    let s = lock(&deps.store)?;
+                    let a = autonomy(&s, m, now_unix())?;
+                    steps_for(&s, m, &a)?.iter().any(|st| {
+                        st.item_id == Some(it) && matches!(st.kind.as_str(), "run" | "retry")
+                    })
+                };
+                if !planned {
+                    return Err(IpcError::new(
+                        codes::E_INVALID_STATE,
+                        format!(
+                            "item {it} is not ready to run now: it waits on its dependencies, \
+                             a lane, what other running work touches, or an account limit"
+                        ),
+                    ));
+                }
+            }
             let step = Step {
                 kind: card.kind.clone(),
-                item_id: Some(need_item()?),
+                item_id: Some(it),
                 role: Some(role.into()),
                 reason: "the planner".into(),
                 context: p.get("note").and_then(|x| x.as_str()).map(str::to_string),
@@ -1063,6 +1091,10 @@ async fn apply_card(
             let it = need_item()?;
             let (n, workers) = {
                 let s = lock(&deps.store)?;
+                // Review w86-1: held first, as `cancel_task_by_person` does
+                // (w23-2). A cancelled run counts as a failed attempt, so an
+                // item left unheld was retried on the next tick.
+                s.set_item_hold(it, true, &actor.name())?;
                 let mut n = 0;
                 let mut workers = Vec::new();
                 for t in s.tasks_for_item(it)? {
@@ -1105,7 +1137,7 @@ async fn apply_card(
                         "[mission] a cancelled run's worker was not stopped");
                 }
             }
-            Ok(format!("cancelled {n} runs"))
+            Ok(format!("cancelled {n} runs; the item is held"))
         }
         "hold" => {
             let s = lock(&deps.store)?;
@@ -1127,6 +1159,17 @@ async fn apply_card(
             ))
         }
         "complete" => {
+            // Review w86-5: a paused mission plans no steps, so the check
+            // below would refuse with a false reason.
+            if m.state != "active" {
+                return Err(IpcError::new(
+                    codes::E_INVALID_STATE,
+                    format!(
+                        "{} is {}: resume it, or complete it from its state menu",
+                        m.name, m.state
+                    ),
+                ));
+            }
             let ok = {
                 let s = lock(&deps.store)?;
                 let a = autonomy(&s, m, now_unix())?;
@@ -1161,25 +1204,30 @@ async fn apply_card(
 }
 
 /// A card being decided right now, released when the decision is written
-/// (or fails). Process-wide: one hub decides each card once.
+/// (or fails). Process-wide: one hub decides each card once. Keyed by the
+/// store as well as the id, so two stores in one process (tests, each with
+/// its own card 1) never refuse each other's decisions.
 #[derive(Debug)]
-struct CardClaim(i64);
+struct CardClaim((usize, i64));
 
-static CARDS_IN_FLIGHT: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<i64>>> =
+type CardKey = (usize, i64);
+
+static CARDS_IN_FLIGHT: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<CardKey>>> =
     std::sync::LazyLock::new(Default::default);
 
 impl CardClaim {
-    fn take(id: i64) -> Result<Self, IpcError> {
+    fn take(deps: &Deps, id: i64) -> Result<Self, IpcError> {
+        let key = (Arc::as_ptr(&deps.store) as usize, id);
         let mut held = CARDS_IN_FLIGHT
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !held.insert(id) {
+        if !held.insert(key) {
             return Err(IpcError::new(
                 codes::E_INVALID_STATE,
                 format!("card {id} is being decided already"),
             ));
         }
-        Ok(Self(id))
+        Ok(Self(key))
     }
 }
 
@@ -1231,7 +1279,7 @@ pub async fn decide_card(
     // (it may dispatch a run or propose a tree), so the desktop and the
     // phone pressing Apply together both passed the `open` check above and
     // both applied the card. The second now hears it is being decided.
-    let _claim = CardClaim::take(id)?;
+    let _claim = CardClaim::take(deps, id)?;
     let who = super::graph::actor(scope);
     let (state, note) = if ok {
         match apply_card(
@@ -1523,7 +1571,7 @@ async fn loop_apply_cards(
             // sat `open` meanwhile, where a person can dismiss or apply it.
             // Claimed as a person's decision is, and re-read: a card decided
             // in that window is theirs, never applied a second time.
-            let Ok(_claim) = CardClaim::take(c.id) else {
+            let Ok(_claim) = CardClaim::take(deps, c.id) else {
                 shown.push(c);
                 continue;
             };
@@ -2096,6 +2144,23 @@ pub fn grant(
                 m.name, m.mode
             ),
         ));
+    }
+    // Review w86-4: the budget brakes on the mission's whole spend, what
+    // was spent before this grant included; one at or under it would brake
+    // on the next tick, before the grant ran a step.
+    if let Some(b) = args.budget_cents {
+        let spent = s.mission_cost_micros(id)?;
+        if b.saturating_mul(10_000) <= spent {
+            return Err(IpcError::new(
+                codes::E_INVALID,
+                format!(
+                    "{} has spent ${:.2} already; the budget counts its whole spend: give more than ${:.2}",
+                    m.name,
+                    spent as f64 / 1e6,
+                    spent as f64 / 1e6
+                ),
+            ));
+        }
     }
     let who = super::graph::actor(scope);
     let lifted_from = (m.level < level).then_some(m.level);

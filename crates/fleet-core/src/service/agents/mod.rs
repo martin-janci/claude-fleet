@@ -355,8 +355,24 @@ pub async fn poll_with(store: &Mutex<Store>, reg: &Registry, now: i64) -> usize 
         let polled = match poller.poll(&rule, cursor.as_ref(), now).await {
             Ok(p) => p,
             Err(e) => {
-                tracing::warn!(rule_id = rule.id, agent = %rule.agent, error = %e, "[agents] poll failed");
-                debug::poll_failed(rule.id, now, &e.to_string());
+                // A failed poll waits its interval like a good one (w72-1):
+                // stamping the attempt keeps the cursor and stops a retry
+                // (and its gh/Jira calls) on every reconcile tick. A repeat
+                // of the same failure logs at debug.
+                let e = e.to_string();
+                if debug::poll_failed(rule.id, now, &e) {
+                    tracing::warn!(rule_id = rule.id, agent = %rule.agent, error = %e, "[agents] poll failed");
+                } else {
+                    tracing::debug!(rule_id = rule.id, agent = %rule.agent, error = %e, "[agents] poll failed again");
+                }
+                if let Ok(s) = store.lock() {
+                    if let Err(e) = s.touch_agent_poll(rule.id, now) {
+                        tracing::debug!(
+                            rule_id = rule.id,
+                            "[agents] could not stamp the failed poll: {e}"
+                        );
+                    }
+                }
                 continue;
             }
         };

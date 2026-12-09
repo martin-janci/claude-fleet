@@ -8,7 +8,7 @@
   // where the host can be woken: the caller passes `onwake` for such a host,
   // and nothing in the fleet can wake one yet (no wake-on-LAN or other wake
   // route is configured anywhere), so no caller does today.
-  import { sinceWords } from './states';
+  import { sinceWords, sshRefusal } from './states';
   import Loader from '../Loader.svelte';
 
   let {
@@ -52,6 +52,9 @@
   } = $props();
 
   const since = $derived(sinceWords(lastSeen, now));
+  /** SSH refused (a changed key, an unknown key, a rejected login): the host
+   *  is up and waiting will not help (review w33-2). */
+  const refusal = $derived(sshRefusal(alias, reason));
   /** The list names a few; the rest are counted. */
   const PAUSED_SHOWN = 4;
   const pausedShown = $derived(paused.slice(0, PAUSED_SHOWN));
@@ -63,10 +66,10 @@
     <!-- Redesign step 3.14: the kit's Signal lost, which drifts once and
          rests (loader-kit.css): an offline host is not something to wait on. -->
     <Loader name="signal-lost" size={20} delay={0} testid="host-offline-mark" />
-    <span><strong>{alias}</strong> is offline{#if since}<span class="muted"> · last answered {since} ago</span>{/if}</span>
+    <span>{#if refusal}{refusal.head}{:else}<strong>{alias}</strong> is offline{/if}{#if since}<span class="muted"> · last answered {since} ago</span>{/if}</span>
   </p>
   <p class="body">
-    {#if reason}{reason}. {/if}{#if sessions}Its {sessions === 1 ? 'session is' : `${sessions} sessions are`} probably still running in tmux and reattach when the host is back.{:else}Sessions there reattach when the host is back.{/if}
+    {#if refusal}{refusal.step}. {#if reason}<span class="muted">{reason}.</span>{/if}{:else}{#if reason}{reason}. {/if}{#if sessions}Its {sessions === 1 ? 'session is' : `${sessions} sessions are`} probably still running in tmux and reattach when the host is back.{:else}Sessions there reattach when the host is back.{/if}{/if}
   </p>
   {#if paused.length > 0}
     <ul class="paused" data-testid="host-offline-paused" aria-label="Paused sessions on {alias}">

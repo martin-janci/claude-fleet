@@ -111,6 +111,14 @@ impl FleetTools {
             // The client's check and its press, made one step here: the pane
             // is re-read now and the key goes out right after, with no round
             // trip to the client in between.
+            // The session's typing lane across the check and the press
+            // (review w24-4): two devices answering one dialog at once would
+            // both pass the check, and the second key went into Claude's
+            // input line. The second now re-reads a pane without the dialog.
+            let lane = match &p.expect {
+                Some(_) => Some(sessions::deferred::typing_lane(&self.store, row.id).await),
+                None => None,
+            };
             if let Some(expect) = &p.expect {
                 sessions::check_expected_dialog(&self.store, &self.ssh, row.id, expect, key)
                     .await
@@ -119,6 +127,7 @@ impl FleetTools {
             sessions::send_keys(&row.host_alias, &row.tmux_name, key, &self.store, &self.ssh)
                 .await
                 .map_err(to_mcp_err)?;
+            drop(lane);
             // Re-read just this pane so the answered dialog leaves the row
             // (and a following one comes up) now, not on the next tick: an
             // answer mid-turn fires no hook.

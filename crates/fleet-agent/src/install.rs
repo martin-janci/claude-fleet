@@ -197,7 +197,7 @@ pub fn render_unit(scope: &Scope, binary: &Path, config_path: &Path) -> Result<S
 
 /// A path as a unit line may hold it: absolute, and nothing systemd would
 /// split, expand or read as a new directive. Refused rather than escaped.
-fn unit_path(path: &Path, what: &str) -> Result<String, String> {
+pub(crate) fn unit_path(path: &Path, what: &str) -> Result<String, String> {
     let text = path
         .to_str()
         .ok_or_else(|| format!("{what} path is not UTF-8: {}", path.display()))?;
@@ -284,7 +284,11 @@ pub fn install(
         for (name, body) in [
             (
                 crate::update::UPDATE_SERVICE,
-                crate::update::render_update_service(&plan.scope, &plan.binary)?,
+                crate::update::render_update_service(
+                    &plan.scope,
+                    &plan.binary,
+                    &plan.layout.config_path,
+                )?,
             ),
             (
                 crate::update::UPDATE_TIMER,
@@ -465,7 +469,7 @@ pub fn uninstall(
     let _ = writeln!(
         out,
         "the agent is uninstalled; the sessions it started keep running. \
-         Remove the host on the hub too (fleet-hub host remove, or Hosts in the app)"
+         Remove the host on the hub too (Hosts in the app, or the remove_host tool)"
     );
     Ok(())
 }
@@ -477,6 +481,23 @@ pub struct ServiceState {
     pub sub: String,
     /// What the agent last reported over `sd_notify` — see `conn::Notifier`.
     pub status_text: String,
+    /// systemd's `LoadState`: `not-found` when no such unit is installed in
+    /// the scope asked (w76-7).
+    pub load: String,
+}
+
+impl ServiceState {
+    /// No such unit in this scope: what to say instead of "inactive (dead)".
+    pub fn not_installed(&self, scope_user: bool) -> Option<String> {
+        (self.load == "not-found").then(|| {
+            let (here, other) = if scope_user {
+                ("user", "fleet-agent status")
+            } else {
+                ("system", "fleet-agent status --user")
+            };
+            format!("{UNIT_NAME} is not installed as a {here} unit; try `{other}`")
+        })
+    }
 }
 
 impl ServiceState {
@@ -498,6 +519,7 @@ pub fn parse_show(text: &str) -> ServiceState {
             "ActiveState" => state.active = value.to_string(),
             "SubState" => state.sub = value.to_string(),
             "StatusText" => state.status_text = value.to_string(),
+            "LoadState" => state.load = value.to_string(),
             _ => {}
         }
     }
@@ -520,6 +542,8 @@ pub fn show_args(scope_user: bool) -> Vec<String> {
         "SubState",
         "-p",
         "StatusText",
+        "-p",
+        "LoadState",
     ] {
         v.push(a.to_string());
     }
@@ -995,5 +1019,14 @@ mod tests {
         let stopped = parse_show("ActiveState=inactive\nSubState=dead\nStatusText=\n");
         assert!(!stopped.connected());
         assert_eq!(stopped.status_text, "");
+        assert_eq!(stopped.not_installed(false), None);
+
+        // w76-7: a unit missing in this scope says so, and names the other.
+        let missing = parse_show("ActiveState=inactive\nSubState=dead\nLoadState=not-found\n");
+        assert!(missing
+            .not_installed(false)
+            .unwrap()
+            .contains("not installed as a system unit; try `fleet-agent status --user`"));
+        assert!(show_args(true).contains(&"LoadState".to_string()));
     }
 }

@@ -447,7 +447,20 @@ pub(crate) fn pick_transition(
             .iter()
             .find(|(_, to, _)| super::same_status_name(to, n))
     });
-    match by_name.or_else(|| offered.iter().find(|(_, _, c)| *c == category)) {
+    // Done with no name (the board's plain Done lane): a workflow can offer
+    // "Won't Do" or "Cancelled" ahead of "Done" in the same category, so a
+    // completed-sounding target comes first (w39-4).
+    let completed = (category == "done")
+        .then(|| {
+            offered
+                .iter()
+                .find(|(_, to, c)| *c == "done" && normalize_resolution(to) == "completed")
+        })
+        .flatten();
+    match by_name
+        .or(completed)
+        .or_else(|| offered.iter().find(|(_, _, c)| *c == category))
+    {
         Some((id, _, _)) => Ok(id.to_string()),
         None => {
             let mut reachable: Vec<&str> = offered

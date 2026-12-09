@@ -318,7 +318,7 @@ pub fn uninstall(
     let _ = writeln!(
         out,
         "the agent is uninstalled; the sessions it started keep running. \
-         Remove the host on the hub too (fleet-hub host remove, or Hosts in the app)"
+         Remove the host on the hub too (Hosts in the app, or the remove_host tool)"
     );
     Ok(())
 }

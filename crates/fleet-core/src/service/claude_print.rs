@@ -148,7 +148,8 @@ pub fn noclaude_check(tag: &str) -> String {
 /// PURE: the script's run: the host-side `timeout` (when the host has one),
 /// the `<tag>run` line, then `claude_cmd` (stdin closed when `stdin_null`)
 /// with its stdout capped at `output_cap` bytes. Nothing follows the pipe:
-/// a caller appends its own epilogue.
+/// a caller appends its own epilogue. `pipefail`, so the host `timeout`'s
+/// 124 reaches the caller rather than `head`'s 0 (review w36-1).
 pub fn run_capped(
     tag: &str,
     claude_cmd: &str,
@@ -158,7 +159,7 @@ pub fn run_capped(
 ) -> String {
     let stdin = if stdin_null { " </dev/null" } else { "" };
     format!(
-        "t=''; if command -v timeout >/dev/null 2>&1; then t='timeout {host_timeout_secs}'; fi; \
+        "set -o pipefail; t=''; if command -v timeout >/dev/null 2>&1; then t='timeout {host_timeout_secs}'; fi; \
          echo {tag}run; \
          $t {claude_cmd}{stdin} | head -c {output_cap}"
     )
@@ -566,6 +567,21 @@ mod tests {
             run_capped("T=", "claude", 5, 10, true).ends_with("$t claude </dev/null | head -c 10")
         );
         assert!(run_capped("T=", "claude", 5, 10, false).ends_with("$t claude | head -c 10"));
+    }
+
+    /// Review w36-1: the command's own failure (here the host `timeout`'s
+    /// 124) is the script's status, not `head`'s 0. Unix only: the script
+    /// runs on the remote host's bash, and Git Bash on a Windows runner
+    /// reports the pipeline differently.
+    #[cfg(unix)]
+    #[test]
+    fn the_runs_status_is_the_commands_not_heads() {
+        let script = run_capped("T=", "sh -c 'echo x; exit 124'", 5, 10, true);
+        let out = crate::proc::std_command("bash")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(124));
     }
 
     /// TASK-291: Claude Code's limit answers, in each form it has printed,

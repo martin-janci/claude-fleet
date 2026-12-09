@@ -4,7 +4,7 @@
   // rows of 1 / 0 from the hub, drawn here as squares — no QR library.
   import { onDestroy } from 'svelte';
   import { copyText } from '../clipboard';
-  import { qrRects, type Pairing } from '../devices';
+  import { modeLabel, qrRects, type Pairing } from '../devices';
   import Loader from '../Loader.svelte';
 
   let { pairing, onclose }: { pairing: Pairing; onclose: () => void } = $props();
@@ -50,7 +50,7 @@
       <!-- 11.12: a Halo round the code while it waits for the device. -->
       <span class="halo" data-testid="pairing-halo"
         ><Loader name="halo" size={24} delay={0} label={`Waiting for ${pairing.name}, ${clock(left)} left`} /></span>
-      Code <code data-testid="pairing-code">{pairing.code}</code> · {pairing.mode === 'readonly' ? 'read-only' : 'full'}{pairing.person
+      Code <code data-testid="pairing-code">{pairing.code}</code> · {modeLabel(pairing.mode)}{pairing.person
         ? ` · ${pairing.person}'s device`
         : ''}
     </p>

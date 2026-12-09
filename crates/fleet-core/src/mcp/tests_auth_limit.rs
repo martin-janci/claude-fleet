@@ -203,3 +203,39 @@ async fn a_repeated_bad_derived_bearer_is_still_401() {
         assert!(status.contains("401"), "{status}");
     }
 }
+
+/// w77-1: the bundled Caddy lets an `/mcp` body as large as the hub's own
+/// cap through, so a task attachment at its ceiling is not refused at the
+/// proxy with a bare 413; every other path keeps its tight cap.
+#[test]
+fn the_bundled_caddy_lets_an_mcp_body_at_the_hub_cap_through() {
+    let caddy = crate::repo_files::read("deploy/hub/Caddyfile");
+    let block = |matcher: &str| -> u64 {
+        let head = format!("request_body {matcher} {{");
+        let at = caddy
+            .find(&head)
+            .unwrap_or_else(|| panic!("no `{head}` in the Caddyfile"));
+        let line = caddy[at..]
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("max_size "))
+            .expect("a max_size line");
+        let line = line.trim();
+        let (n, mult) = if let Some(n) = line.strip_suffix("MiB") {
+            (n, 1024 * 1024)
+        } else if let Some(n) = line.strip_suffix("MB") {
+            (n, 1_000_000)
+        } else {
+            panic!("unreadable max_size {line}")
+        };
+        n.trim().parse::<u64>().unwrap() * mult
+    };
+    assert!(caddy.contains("@mcp path /mcp /mcp/*"), "{caddy}");
+    assert!(
+        block("@mcp") >= MCP_BODY_MAX as u64,
+        "/mcp cap under MCP_BODY_MAX"
+    );
+    assert!(
+        block("@not_mcp") <= 2_000_000,
+        "the other paths keep a tight cap"
+    );
+}

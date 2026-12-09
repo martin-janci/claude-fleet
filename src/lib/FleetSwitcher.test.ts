@@ -45,4 +45,14 @@ describe('FleetSwitcher', () => {
     expect(screen.getByTestId('fleet-filter-company').textContent).toContain('live');
     await expectAccessible(container);
   });
+
+  it("counts the primary's waits on its chip, whatever the filter shows (review w90-2)", async () => {
+    const { sessions } = await import('./sessions');
+    const { session } = await import('./hosts_fixture');
+    sessions.set([{ ...session('local', 'asking'), id: 3, claude_status: 'blocked' }]);
+    fleetFilter.set('company');
+    render(FleetSwitcher);
+    expect(screen.getByTestId(`fleet-needs-count-${PRIMARY}`).textContent).toContain('1');
+    sessions.set([]);
+  });
 });

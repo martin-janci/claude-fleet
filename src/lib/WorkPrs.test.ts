@@ -144,6 +144,16 @@ describe('WorkPrs', () => {
     expect(within(items[0]).getByTestId('work-pr-merged').textContent).toContain('merged');
     expect(within(items[0]).queryByTestId('work-pr-session')).toBeNull();
     expect(within(items[0]).getByTestId('work-pr-session-gone').textContent).toContain('gone-one');
+    expect(within(items[0]).queryByTestId('work-pr-checked')).toBeNull();
+  });
+
+  it('an open PR whose session is gone says when it was last checked (review w06-17)', async () => {
+    rows = [pr({ session_id: 99, session_name: 'gone-one' })];
+    render(WorkPrs);
+    await flush();
+    const item = screen.getAllByTestId('work-pr')[0];
+    expect(within(item).getByTestId('work-pr-checked').textContent).toContain('checked');
+    rows = [pr()];
   });
 
   it('says so when there is nothing, and shows the error from an older hub', async () => {

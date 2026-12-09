@@ -18,6 +18,7 @@ import { PRIMARY, fleetSelection, _resetFleetsForTest, _setFleetRowsForTest, _se
 import { fleetInfo } from './fleets_fixture';
 import { hosts, type HostRow } from './hosts';
 import { accountUsage, type AccountUsageSnapshot } from './account_usage_store';
+import { settingsOpen } from './app_views';
 
 let nextId = 1;
 function row(over: Partial<SessionRow> = {}): SessionRow {
@@ -132,6 +133,36 @@ describe('Attention', () => {
     await tick();
     expect(screen.getByTestId('stuck-announcer')).toHaveTextContent('');
     expect(get(toasts)).toHaveLength(0);
+  });
+
+  it('w42-4: the same stuck sentence twice is still a change the live region speaks', async () => {
+    notifyStuckToast.set(false);
+    const a = row({ tmux_name: 'dev-twice' });
+    sessions.set([a]);
+    render(Attention);
+    await tick();
+    sessions.set([{ ...a, stuck_kind: 'auth_menu' }]);
+    await tick();
+    const region = screen.getByTestId('stuck-announcer');
+    const first = region.textContent;
+    sessions.set([a]);
+    await tick();
+    sessions.set([{ ...a, stuck_kind: 'auth_menu' }]);
+    await tick();
+    expect(region.textContent).not.toBe(first);
+    expect(region).toHaveTextContent('dev-twice on local is stuck: auth menu');
+  });
+
+  it('w42-3: a session that comes to need you is said politely, with the window in front', async () => {
+    const a = row({ tmux_name: 'dev-polite', claude_status: 'working' });
+    sessions.set([a]);
+    render(Attention);
+    await tick();
+    sessions.set([{ ...a, claude_status: 'blocked' }]);
+    await tick();
+    const region = screen.getByTestId('attention-announcer');
+    expect(region).toHaveAttribute('aria-live', 'polite');
+    expect(region).toHaveTextContent('dev-polite needs you');
   });
 
   it('respects the toast toggle but still fills the live region', async () => {
@@ -441,6 +472,22 @@ describe('Attention: the notifications matrix (11.9)', () => {
       expect(get(fleetSelection)).toEqual({ fleet: 'company', id: a.id });
     });
 
+    it('w90-5: a fleet that goes away takes its notifications down', async () => {
+      _setFleetsForTest([base, extra('company')]);
+      const a = row({ tmux_name: 'far', claude_status: 'working' });
+      made.length = 0;
+      render(Attention);
+      _setFleetRowsForTest('company', rowsOf([a]));
+      await tick();
+      _setFleetRowsForTest('company', rowsOf([{ ...a, claude_status: 'blocked' }]));
+      await tick();
+      expect(made).toHaveLength(1);
+      expect(made[0].closed).toBe(false);
+      _resetFleetsForTest();
+      await tick();
+      expect(made[0].closed).toBe(true);
+    });
+
     it("w01-13: an event before a fleet's first list is no baseline", async () => {
       _setFleetsForTest([base, extra('company')]);
       const a = row({ tmux_name: 'early', claude_status: 'working' });
@@ -474,5 +521,48 @@ describe('Attention: the notifications matrix (11.9)', () => {
     failing.set([{ routine, run: { id: 11, started_at: now, finished_at: now + 2 } as FailingRoutine['run'], may_change: false }]);
     await tick();
     expect(shown).toEqual(['Routine nightly failed']);
+  });
+
+  it('w58-4: a routine notification is taken down once the run no longer fails', async () => {
+    fleetSettings.set({ ...get(fleetSettings), 'notify.desktop': 'routine_failed' });
+    made.length = 0;
+    render(Attention);
+    await tick();
+    const now = Math.floor(Date.now() / 1000);
+    const routine = { id: 3, name: 'nightly' } as FailingRoutine['routine'];
+    failing.set([{ routine, run: { id: 20, started_at: now, finished_at: now + 1 } as FailingRoutine['run'], may_change: true }]);
+    await tick();
+    expect(made).toHaveLength(1);
+    expect(made[0].closed).toBe(false);
+    failing.set([]);
+    await tick();
+    expect(made[0].closed).toBe(true);
+  });
+
+  it('w58-2: a stuck session posts no OS notification while the window has focus', async () => {
+    fleetSettings.set({ ...get(fleetSettings), 'notify.desktop': 'blocked' });
+    vi.mocked(document.hasFocus).mockReturnValue(true);
+    const a = row({ tmux_name: 'dev-focus' });
+    sessions.set([a]);
+    render(Attention);
+    await tick();
+    sessions.set([{ ...a, stuck_kind: 'press_enter' }]);
+    await tick();
+    expect(shown).toEqual([]);
+  });
+
+  it('w58-3: opening a session from a notification closes Settings', async () => {
+    const a = row({ tmux_name: 'dev-set', claude_status: 'working' });
+    sessions.set([a]);
+    clearSelection();
+    made.length = 0;
+    settingsOpen.set(true);
+    render(Attention);
+    await tick();
+    sessions.set([{ ...a, claude_status: 'blocked' }]);
+    await tick();
+    made[0].onclick?.(new Event('click'));
+    expect(get(settingsOpen)).toBe(false);
+    expect(get(selectedSession)?.id).toBe(a.id);
   });
 });

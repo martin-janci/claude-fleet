@@ -1030,6 +1030,7 @@
               testid="mission-move-confirm-row"
               confirmTestid="mission-move-confirm"
               keepTestid="mission-move-keep"
+              opener={() => moreEl?.querySelector<HTMLElement>('[data-testid="mission-more"]')}
               onconfirm={() => void confirmFinal()}
               onkeep={() => (confirmMove = null)}
             />
@@ -1047,6 +1048,7 @@
               testid="mission-ci-override-row"
               confirmTestid="mission-ci-override"
               keepTestid="mission-ci-keep"
+              opener={() => moreEl?.querySelector<HTMLElement>('[data-testid="mission-more"]')}
               onconfirm={() => void move('completed', true)}
               onkeep={() => (ciRed = false)}
             />

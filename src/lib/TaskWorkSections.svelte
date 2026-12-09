@@ -5,7 +5,7 @@
   // result, and agent steps per session — "per the agent", never a status.
   // `part` splits them around the page's Sessions list: the work above it,
   // the steps below. All text renders as text.
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { createWorkTask, decideWorkProposal, isHotPriority, mergeWorkProposal, openDue, priorityLabel } from './work';
   import { duplicateProposal, openTask, readErrorText, type TaskDetail } from './work_view';
   import ProposedBy from './ProposedBy.svelte';
@@ -35,6 +35,7 @@
   let showRejected = $state(false);
   let err = $state<string | null>(null);
   let addInput = $state<HTMLInputElement | null>(null);
+  let addSubtaskBtn = $state<HTMLButtonElement>();
   $effect(() => {
     if (adding) addInput?.focus();
   });
@@ -79,7 +80,7 @@
       <h3>
         Subtasks <span class="n" data-testid="task-subtask-progress">{subtaskProgress(detail.subtasks) ?? 0}</span>
         {#if canAddSubtask}
-          <button class="btn btn--quiet" type="button" data-testid="task-add-subtask" onclick={() => (adding = true)}>+ Add subtask</button>
+          <button class="btn btn--quiet" type="button" data-testid="task-add-subtask" bind:this={addSubtaskBtn} onclick={() => (adding = true)}>+ Add subtask</button>
         {/if}
       </h3>
       {#if adding}
@@ -91,7 +92,12 @@
           bind:value={newTitle}
           onkeydown={(e) => {
             if (e.key === 'Enter') void addSubtask();
-            if (e.key === 'Escape') adding = false;
+            if (e.key === 'Escape') {
+              // Back to the button, and taken, so App's Esc does not run (review w41-8).
+              e.preventDefault();
+              adding = false;
+              void tick().then(() => addSubtaskBtn?.focus());
+            }
           }}
         />
       {/if}

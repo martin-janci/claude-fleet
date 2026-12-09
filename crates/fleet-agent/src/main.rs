@@ -250,6 +250,14 @@ fn self_update_plan() -> Option<fleet_agent::self_update::SelfUpdate> {
     // Under systemd `RuntimeDirectory=` names where the poke lands already;
     // elsewhere it lands in the updater's own directory. `run` watches
     // whichever it is.
+    if !fleet_agent::self_update::may_replace(&plan.link, dir_writable) {
+        tracing::warn!(
+            link = %plan.link.display(),
+            "[agent] self-update is off: this user cannot replace the binary (it is root's). \
+             Install with --auto-update (a root timer) or as --user to keep it updated"
+        );
+        return None;
+    }
     let mut plan = plan;
     // Before anything can re-point `current` (review w03-1).
     plan.started_as = fleet_agent::self_update::started_as();
@@ -381,6 +389,22 @@ fn is_root() -> bool {
     false
 }
 
+/// `access(dir, W_OK)` for this process's real ids (review w13-2).
+#[cfg(unix)]
+fn dir_writable(dir: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c` is a valid NUL-terminated path for the duration of the call.
+    unsafe { libc::access(c.as_ptr(), libc::W_OK) == 0 }
+}
+
+#[cfg(not(unix))]
+fn dir_writable(_: &std::path::Path) -> bool {
+    true
+}
+
 /// The real probe behind [`install::SystemdStatus`]: is systemd this host's
 /// running init, and does `systemctl` resolve on `$PATH`? Both are read
 /// here, in `main`'s I/O, and handed to the library as data so
@@ -405,7 +429,23 @@ fn status(user: bool) -> ExitCode {
         Ok(out) => out,
         Err(e) => return fail(&format!("could not run systemctl: {e}")),
     };
+    // systemctl that failed outright (no user bus over ssh/sudo) says why
+    // on stderr (w76-7).
+    if !out.status.success() && out.stdout.iter().all(u8::is_ascii_whitespace) {
+        let why = String::from_utf8_lossy(&out.stderr);
+        println!(
+            "{} ({}): systemctl failed: {}",
+            install::UNIT_NAME,
+            if user { "user" } else { "system" },
+            why.trim()
+        );
+        return ExitCode::from(3);
+    }
     let state = install::parse_show(&String::from_utf8_lossy(&out.stdout));
+    if let Some(hint) = state.not_installed(user) {
+        println!("{hint}");
+        return ExitCode::from(3);
+    }
     let scope = if user { "user" } else { "system" };
     println!(
         "{} ({scope}): {} ({})",
