@@ -30,8 +30,10 @@ the work can be resumed later — continued, or started fresh with a handover
 brief. A **tracker** (Jira Cloud, GitHub Issues through `gh`, Asana, Linear
 or Jira Data Center, configured on the hub) only enriches
 this: titles and status on the chips, tickets in ⌘K, and starting a session
-from a ticket in one step. Trackers are polled, read-only, and never gate
-anything.
+from a ticket in one step. Trackers are polled and never gate anything.
+They are read-only unless a tracker admin turns on write-back (off by
+default; [work guide](work-graph.md) → Write-back), which moves and
+creates tickets.
 
 Detection keeps this current without anyone typing it: a key or ticket URL
 in a branch, a prompt or a pull request becomes a link only when it is
@@ -83,8 +85,9 @@ running, and the next prompt or attach brings it back. **Snooze 7 d** and
 **Never for this work** are per link. No setting overrides the protections:
 a session that is working, blocked, stuck or waiting on a dialog, one linked
 to an in-progress ticket, the controller and the operator, a session
-prompted or attached to within the hour, and a background agent with open
-tasks are never suggested.
+prompted or attached to within the hour, a session with a prompt still
+queued (or Send later), a session on a hidden host, and a background agent
+with open tasks are never suggested.
 
 ## Environment
 
@@ -124,7 +127,8 @@ the tick sweep deletes files older than 10 minutes; no value is ever in an
 argv or the tmux environment. A form's `secret` field with an `env_target`
 stores its answer as the session's secret variable (`docs/forms.md`).
 Values rest unencrypted in `state.db`, like the other fleet secrets. On a
-paired desktop the page is read-only; edit through Control or MCP.
+paired desktop, a device bound to a person edits its own rows; the shared
+scopes need a fleet admin's trusted device.
 
 ## Asset catalog
 

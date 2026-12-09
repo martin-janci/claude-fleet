@@ -691,18 +691,20 @@ out, set `provision.install_ag=false` right after upgrading.
 |---|---|---|
 | `~/.claude/skills/claude-fleet-control/` | fleet (carries `.fleet-managed`) | `provision_hosts` (overwrites) |
 | `~/.claude/skills/fleet-friendly-name/` | fleet (carries `.fleet-managed`) | `provision_hosts` (overwrites) |
+| `~/.claude/skills/fleet-prompt-suggestion/` (a Claude Code plugin) | fleet (carries `.fleet-managed`) | `provision_hosts` (overwrites) |
 | `~/.claude/CLAUDE.md` between the sentinels | fleet | the rest is the user's |
-| `~/.claude/settings.json` → the 9 `FLEET_HOOK_EVENTS` entries | fleet | sibling hooks are kept |
+| `~/.claude/settings.json` → the 12 `FLEET_HOOK_EVENTS` entries, two of them `PreToolUse` guards (`Bash`, and the MCP guard) that can block a tool call | fleet | sibling hooks are kept |
 | `~/.claude/fleet-hook.headers` | fleet (secret, 0600) | `provision_hook` |
 | `~/.claude-fleet/voice/` (`bin/arecord`, `voice.env`, `voice.headers` secret 0600) | fleet | `provision_voice` |
 | `~/.claude.json` → `mcpServers.claude-fleet` | fleet (secret) | sibling keys are kept |
 | `~/.tmux.conf` `set -g set-clipboard on` line | fleet (append-only) | `provision_tmux_clipboard` |
+| `~/.local/share/ag`, `~/.local/bin/ag` and a `cl` shim | fleet | the `ag` launcher, while `provision.install_ag` is on |
 | every other skill, hook, plugin, `~/.claude/projects` | the user / dotfiles | never touched |
 
 If `~/.claude/skills` is inside a git work tree (a dotfiles checkout) that
-tracks files in either fleet dir, provisioning **refuses** that host
-(`E_INVALID`, `details.git_toplevel`) rather than overwrite committed files:
-untrack the two fleet dirs there (`git rm -r --cached`, then `.gitignore`
+tracks files in any of the three fleet skill dirs, provisioning **refuses**
+that host (`E_INVALID`, `details.git_toplevel`) rather than overwrite
+committed files: untrack the three fleet dirs there (`git rm -r --cached`, then `.gitignore`
 them), or set `provision.force_git_tree = true` to write anyway. A checkout
 that leaves them untracked or ignored is provisioned as usual.
 
@@ -2557,7 +2559,9 @@ stay suggestions. Every action is written to the session's timeline
 protections apply to auto-tidy exactly as to a person's confirm: working,
 blocked, stuck or dialog-waiting sessions, sessions linked to in-progress
 work, the controller and the operator, anything prompted or attached to in
-the last hour, and background agents with open tasks are never touched. The
+the last hour, a session with a prompt still queued (or Send later),
+sessions on a hidden host, and background agents with open tasks are never
+touched. The
 idle killer (`gc.enabled`, `gc.*_idle_secs`) is separate and unchanged.
 
 **Idle, no work linked** (`idle_unlinked`, work graph M11.3). A work
@@ -2576,7 +2580,8 @@ per-host token keeps only its own host's and org's sessions.
 **Per organisation.** An org can override `work.auto_tidy` for its own
 sessions: `fleet-hub org set 1 --auto-tidy on|off|inherit` (or `work_admin
 { update_org, org_id, auto_tidy }`); `inherit` (the default) follows the
-fleet-wide setting. The allowed reasons and thresholds stay fleet-wide. A
+fleet-wide setting. The allowed reasons stay fleet-wide;
+`work.tidy_idle_unlinked_days` can be set per org. A
 per-host token sees and applies only its own host's candidates of its org.
 
 ## Language census (Jev evaluation)
