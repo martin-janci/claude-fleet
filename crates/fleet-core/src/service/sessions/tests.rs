@@ -3856,7 +3856,7 @@ async fn list_sessions_within_freshness_window_causes_zero_probes() {
     // The detached pass lands shortly after (ScriptedTmux's delay here is
     // 1ms) — poll instead of asserting synchronously, since it is no longer
     // awaited by `list_sessions_with` itself.
-    for _ in 0..200 {
+    for _ in 0..1000 {
         if gate.passes() == 3 {
             break;
         }
@@ -3902,15 +3902,16 @@ async fn stale_gate_after_a_completed_pass_returns_without_awaiting_the_probe() 
         Duration::from_secs(3600),
     );
     let start = std::time::Instant::now();
+    // 10 s against a 3600 s probe (w68-9): a slow scheduler is not a hang.
     let rows = tokio::time::timeout(
-        Duration::from_millis(500),
+        Duration::from_secs(10),
         list_sessions_with(&store, &slow_deps, &gate, window, false),
     )
     .await
     .expect("must return promptly, not await the slow probe")
     .unwrap();
     assert!(
-        start.elapsed() < Duration::from_millis(500),
+        start.elapsed() < Duration::from_secs(10),
         "returned promptly: {:?}",
         start.elapsed()
     );

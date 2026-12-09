@@ -2005,7 +2005,13 @@ mod tests {
         // its buffer was cleared; the second is live with its own buffer.
         assert!(died(pid1), "first attachment must be killed on re-open");
         assert!(alive(pid2));
-        assert!(sh1.buffer.lock().unwrap().bytes.is_empty());
+        // The stale text is gone. Not "empty": the old writer thread may
+        // still note its own write error into the detached buffer (w68-1).
+        {
+            let b = sh1.buffer.lock().unwrap();
+            let text = String::from_utf8_lossy(&b.bytes);
+            assert!(!text.contains("stale"), "{text:?}");
+        }
         assert!(state.lock().unwrap().is_open(ID));
 
         close_pty(&state, ID);

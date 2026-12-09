@@ -609,6 +609,11 @@ mod tests {
         // No settings stored: identical to the old `projects_base()`,
         // `$HOME/projects/github.com` or the env var verbatim.
         let s = Store::open_in_memory().unwrap();
+        // HOME is read twice below; the catalog tests swap it under this
+        // lock (w68-4).
+        let _lock = crate::service::catalog::CATALOG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         assert_eq!(layout(&s), Layout::Github);
         assert_eq!(project_base_for(&s, "mefistos"), "~/projects/github.com");
         // The env var is process-global; tests never set it (set_var races

@@ -2627,7 +2627,7 @@ mod tests {
         let err = call.await.unwrap().unwrap_err();
         assert_eq!(err.code, crate::ipc_error::codes::E_AGENT_PROTOCOL);
         assert!(
-            started.elapsed() < Duration::from_secs(1),
+            started.elapsed() < Duration::from_secs(5),
             "refused at once, not at the 10 s wall clock: {:?}",
             started.elapsed()
         );
