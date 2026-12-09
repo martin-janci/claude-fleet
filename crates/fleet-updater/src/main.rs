@@ -123,7 +123,6 @@ fn usage() -> ExitCode {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    listen_for_stop();
     let mut standalone = env("FLEET_UPDATER_STANDALONE").is_some_and(|v| v == "1" || v == "true");
     let mut cmd = None;
     let mut pair_code = None;
@@ -151,6 +150,13 @@ async fn main() -> ExitCode {
         }
     }
     let cmd = cmd.unwrap_or_else(|| "run".into());
+    // Only `run` finishes a pass on stop. Installed for every command, the
+    // listener left `pair`, `status`, `clear` and `once` deaf to Ctrl-C and
+    // SIGTERM (w97-5); before anything else here, so `run`'s first pass
+    // already has it (w22-2).
+    if cmd == "run" {
+        listen_for_stop();
+    }
     let result = match pair_code {
         Some(code) => pair(&code).await,
         None => real_main(&cmd, standalone).await,

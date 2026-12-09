@@ -272,6 +272,9 @@ pub fn resolve_path(home: &Path, path: &str) -> PathBuf {
     }
 }
 
+/// Numbers each upload's temp file, so concurrent uploads never share one.
+static UPLOAD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Write `bytes` to `path` with exactly `mode`, creating parent directories.
 ///
 /// The mode is applied to the open file BEFORE a byte is written, so an
@@ -298,8 +301,6 @@ pub fn write_upload(path: &Path, mode: u32, bytes: &[u8]) -> std::io::Result<()>
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let tmp = target.with_file_name(format!(".{name}.fleet-up-{}", std::process::id()));
-    let _ = std::fs::remove_file(&tmp);
     let mut open = std::fs::OpenOptions::new();
     open.write(true).create_new(true);
     #[cfg(unix)]
@@ -307,8 +308,20 @@ pub fn write_upload(path: &Path, mode: u32, bytes: &[u8]) -> std::io::Result<()>
         use std::os::unix::fs::OpenOptionsExt;
         open.mode(mode);
     }
+    // A name of its own per call (w97-2): uploads run concurrently, and two
+    // to one path must never share (or unlink) each other's temp file. One
+    // left behind by a killed agent with a reused pid is stepped over, not
+    // removed.
+    let (tmp, mut file) = loop {
+        let n = UPLOAD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = target.with_file_name(format!(".{name}.fleet-up-{}-{n}", std::process::id()));
+        match open.open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
     let written = (|| {
-        let mut file = open.open(&tmp)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -806,6 +819,24 @@ mod tests {
         }
         assert_eq!(std::fs::read(&path).unwrap(), b"old body");
         assert_eq!(std::fs::read_dir(&sub).unwrap().count(), 1);
+    }
+
+    /// w97-2: concurrent uploads to one path each write a temp file of
+    /// their own, so every one lands whole and none is left behind.
+    #[test]
+    fn concurrent_uploads_to_one_path_never_share_a_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let bodies: Vec<Vec<u8>> = (0..8u8).map(|i| vec![b'a' + i; 64 * 1024]).collect();
+        std::thread::scope(|s| {
+            for body in &bodies {
+                let path = &path;
+                s.spawn(move || write_upload(path, 0o600, body).unwrap());
+            }
+        });
+        let landed = std::fs::read(&path).unwrap();
+        assert!(bodies.contains(&landed), "one upload's bytes, whole");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

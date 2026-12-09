@@ -132,8 +132,9 @@ pub struct InstallArgs {
     /// Allow a plain http:// or ws:// hub (loopback tests only).
     #[arg(long)]
     pub insecure: bool,
-    /// A PEM bundle to trust instead of the system roots.
-    #[arg(long)]
+    /// A PEM bundle to trust instead of the system roots; `""` for the
+    /// system roots, dropping the bundle a previous install configured.
+    #[arg(long, value_parser = ca_file_parser())]
     pub ca_file: Option<PathBuf>,
     /// Where to write the config, instead of the scope's standard place.
     #[arg(long)]
@@ -253,6 +254,13 @@ fn check_proxy(proxy: Option<&str>) -> Result<(), String> {
     }
 }
 
+/// `--ca-file` as given, `""` included (clap's own `PathBuf` parser refuses
+/// an empty value, and `""` is how a reinstall drops the bundle, w97-1).
+fn ca_file_parser() -> impl clap::builder::TypedValueParser<Value = PathBuf> {
+    use clap::builder::TypedValueParser as _;
+    clap::builder::OsStringValueParser::new().map(PathBuf::from)
+}
+
 /// The config `install` writes, from its flags — the same on both
 /// supervisors. Refuses before anything is written.
 fn install_config(args: &InstallArgs, stdin: &mut dyn std::io::Read) -> Result<Config, String> {
@@ -260,7 +268,11 @@ fn install_config(args: &InstallArgs, stdin: &mut dyn std::io::Read) -> Result<C
     // The service runs in the user's home, not the directory `install` ran
     // in, so a relative bundle would resolve somewhere else and fail every
     // start: a service that restarts forever.
-    if let Some(ca) = args.ca_file.as_deref().filter(|p| !p.is_absolute()) {
+    if let Some(ca) = args
+        .ca_file
+        .as_deref()
+        .filter(|p| !p.as_os_str().is_empty() && !p.is_absolute())
+    {
         return Err(format!(
             "--ca-file {} is relative; pass an absolute path (the service does \
              not run in this directory)",
@@ -274,7 +286,8 @@ fn install_config(args: &InstallArgs, stdin: &mut dyn std::io::Read) -> Result<C
         hub: args.hub.clone(),
         token,
         insecure: args.insecure,
-        ca_file: args.ca_file.clone(),
+        // `--ca-file ""` means the system roots.
+        ca_file: args.ca_file.clone().filter(|p| !p.as_os_str().is_empty()),
         report_errors: config::default_report_errors(),
         hook_port: args.hook_port.unwrap_or_else(config::default_hook_port),
         proxy: args.proxy.clone(),
@@ -283,8 +296,11 @@ fn install_config(args: &InstallArgs, stdin: &mut dyn std::io::Read) -> Result<C
 
 /// A re-install keeps what the config at `path` held beyond the flags
 /// (w76-2): `report_errors`, and the proxy, CA bundle and hook port when
-/// their flag was not given (`--proxy ""` still clears the proxy). A config
-/// that is missing or unreadable keeps nothing.
+/// their flag was not given (`--proxy ""` still clears the proxy). The CA
+/// bundle is kept only for the same hub (w97-1): it replaces the system
+/// roots, so an old private CA would refuse a re-pointed hub on every start;
+/// `--ca-file ""` drops it. A config that is missing or unreadable keeps
+/// nothing.
 fn keep_existing(config: &mut Config, args: &InstallArgs, path: &Path) {
     let Ok(old) = config::load(path) else {
         return;
@@ -293,7 +309,7 @@ fn keep_existing(config: &mut Config, args: &InstallArgs, path: &Path) {
     if args.proxy.is_none() {
         config.proxy = old.proxy;
     }
-    if args.ca_file.is_none() {
+    if args.ca_file.is_none() && old.hub == args.hub {
         config.ca_file = old.ca_file;
     }
     if args.hook_port.is_none() {
@@ -650,6 +666,48 @@ mod tests {
         )
         .unwrap();
         assert_eq!(plan.config.proxy.as_deref(), Some(""));
+    }
+
+    /// w97-1: the CA bundle is kept for the same hub only, and `--ca-file
+    /// ""` drops it.
+    #[test]
+    fn a_reinstall_keeps_the_ca_file_only_for_the_same_hub() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let cfg = path.to_str().unwrap();
+        let plan_for = |extra: &[&str]| {
+            let mut argv = vec!["install", "--token", "t", "--config", cfg];
+            argv.extend_from_slice(extra);
+            install_plan(
+                &install_args(&argv),
+                &env(true, Some("alice")),
+                uid_1000,
+                &mut std::io::empty(),
+            )
+            .unwrap()
+        };
+        let first = plan_for(&[
+            "--hub",
+            "https://hub.example",
+            "--ca-file",
+            "/etc/fleet/ca.pem",
+        ]);
+        config::write(&path, &first.config, None).unwrap();
+        let ca = Some(PathBuf::from("/etc/fleet/ca.pem"));
+        assert_eq!(
+            plan_for(&["--hub", "https://hub.example"]).config.ca_file,
+            ca
+        );
+        assert_eq!(
+            plan_for(&["--hub", "https://other.example"]).config.ca_file,
+            None
+        );
+        assert_eq!(
+            plan_for(&["--hub", "https://hub.example", "--ca-file", ""])
+                .config
+                .ca_file,
+            None
+        );
     }
 
     /// The guard fires before anything else: no Plan is built, so nothing
