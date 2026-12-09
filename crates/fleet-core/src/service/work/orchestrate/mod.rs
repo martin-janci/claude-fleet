@@ -1204,25 +1204,30 @@ async fn apply_card(
 }
 
 /// A card being decided right now, released when the decision is written
-/// (or fails). Process-wide: one hub decides each card once.
+/// (or fails). Process-wide: one hub decides each card once. Keyed by the
+/// store as well as the id, so two stores in one process (tests, each with
+/// its own card 1) never refuse each other's decisions.
 #[derive(Debug)]
-struct CardClaim(i64);
+struct CardClaim((usize, i64));
 
-static CARDS_IN_FLIGHT: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<i64>>> =
+type CardKey = (usize, i64);
+
+static CARDS_IN_FLIGHT: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<CardKey>>> =
     std::sync::LazyLock::new(Default::default);
 
 impl CardClaim {
-    fn take(id: i64) -> Result<Self, IpcError> {
+    fn take(deps: &Deps, id: i64) -> Result<Self, IpcError> {
+        let key = (Arc::as_ptr(&deps.store) as usize, id);
         let mut held = CARDS_IN_FLIGHT
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !held.insert(id) {
+        if !held.insert(key) {
             return Err(IpcError::new(
                 codes::E_INVALID_STATE,
                 format!("card {id} is being decided already"),
             ));
         }
-        Ok(Self(id))
+        Ok(Self(key))
     }
 }
 
@@ -1274,7 +1279,7 @@ pub async fn decide_card(
     // (it may dispatch a run or propose a tree), so the desktop and the
     // phone pressing Apply together both passed the `open` check above and
     // both applied the card. The second now hears it is being decided.
-    let _claim = CardClaim::take(id)?;
+    let _claim = CardClaim::take(deps, id)?;
     let who = super::graph::actor(scope);
     let (state, note) = if ok {
         match apply_card(
@@ -1566,7 +1571,7 @@ async fn loop_apply_cards(
             // sat `open` meanwhile, where a person can dismiss or apply it.
             // Claimed as a person's decision is, and re-read: a card decided
             // in that window is theirs, never applied a second time.
-            let Ok(_claim) = CardClaim::take(c.id) else {
+            let Ok(_claim) = CardClaim::take(deps, c.id) else {
                 shown.push(c);
                 continue;
             };

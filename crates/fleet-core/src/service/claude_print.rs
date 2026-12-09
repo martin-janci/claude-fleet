@@ -570,7 +570,10 @@ mod tests {
     }
 
     /// Review w36-1: the command's own failure (here the host `timeout`'s
-    /// 124) is the script's status, not `head`'s 0.
+    /// 124) is the script's status, not `head`'s 0. Unix only: the script
+    /// runs on the remote host's bash, and Git Bash on a Windows runner
+    /// reports the pipeline differently.
+    #[cfg(unix)]
     #[test]
     fn the_runs_status_is_the_commands_not_heads() {
         let script = run_capped("T=", "sh -c 'echo x; exit 124'", 5, 10, true);

@@ -1690,9 +1690,11 @@ else
 
   # --- operator confirm (M9.7): waits for the owner on a hub (9.2) ----------
   echo "-- operator"
-  opc=$(wcall "$TOKW" pair_client '{"name":"ux-agent","mode":"full"}')
-  OPCODE=$(jt "$opc" .code)
-  OPTOK=$(curl -s -m 10 -X POST "http://127.0.0.1:$PW/pair" -H "Host: $PUB" -H 'Content-Type: application/json' -d "{\"code\":\"$OPCODE\"}" | jq -r .token 2>/dev/null)
+  # Control's token name is reserved (review w19-1): no pairing may take
+  # it, only the operator's own provisioning. Written beside the running
+  # hub the way that provisioning writes it.
+  OPTOK="op-e2e-$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+  wdb "INSERT INTO client_tokens (name, token_sha256, mode, created_at) VALUES ('ux-agent', '$(printf %s "$OPTOK" | sha256sum | cut -d' ' -f1)', 'full', strftime('%s','now'));"
   n_before=$(wtmux ls 2>/dev/null | wc -l | tr -d ' ')
   op=$(wcall "$OPTOK" work_link "{\"action\":\"start\",\"key\":\"E2E-2\",\"project_id\":${PWEB:-0},\"host_alias\":\"local\"}")
   check "the operator's start waits for the owner's approval on a hub" 'echo "$op" | grep -q E_CONFIRM_REQUIRED' "${op:0:400}"

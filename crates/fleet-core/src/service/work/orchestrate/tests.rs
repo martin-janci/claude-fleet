@@ -616,7 +616,7 @@ async fn the_loop_never_applies_a_card_a_person_decided_meanwhile() {
     };
     decide_card(&dismiss, &fx.deps, &fx.me).await.unwrap();
     // A person is mid-decision on the third.
-    let _theirs = CardClaim::take(cards[2].id).unwrap();
+    let _theirs = CardClaim::take(&fx.deps, cards[2].id).unwrap();
     let m = mission_now(&fx);
     let shown = loop_apply_cards(&fx.deps, &m, cards, AUTO_LEVEL, true)
         .await
@@ -1462,11 +1462,22 @@ fn two_planner_runs_in_one_second_keep_both_answers_and_run_one_at_a_time() {
 /// with the first.
 #[test]
 fn a_card_is_claimed_while_it_is_decided() {
-    let first = CardClaim::take(987_654).expect("free");
-    let second = CardClaim::take(987_654).expect_err("held");
+    let fx = fixture();
+    let first = CardClaim::take(&fx.deps, 987_654).expect("free");
+    let second = CardClaim::take(&fx.deps, 987_654).expect_err("held");
     assert_eq!(second.code, codes::E_INVALID_STATE);
+    // Another store's card with the same id is its own: tests (and any
+    // second store in one process) never refuse each other's decisions.
+    let other = fixture();
+    assert!(
+        CardClaim::take(&other.deps, 987_654).is_ok(),
+        "another store"
+    );
     drop(first);
-    assert!(CardClaim::take(987_654).is_ok(), "released with the first");
+    assert!(
+        CardClaim::take(&fx.deps, 987_654).is_ok(),
+        "released with the first"
+    );
 }
 
 /// Control review F5: a run no longer takes the grant's first host; it goes
