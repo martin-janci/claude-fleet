@@ -18,6 +18,7 @@
     switchCheck,
     switchTarget,
     usedText,
+    unwait,
     waitingOut,
     waitOut,
     type HostLogin,
@@ -167,6 +168,7 @@
     <button class="btn btn--quiet" data-testid="limit-switch-cancel" disabled={busy} onclick={cancel}>Cancel</button>
   {:else if waiting != null}
     <span class="waiting" data-testid="limit-waiting">Waiting until {resetText(waiting)}</span>
+    <button class="btn btn--quiet" data-testid="limit-unwait" onclick={() => unwait(sess.id)}>Switch instead</button>
   {:else if auto && autoTarget === null}
     <span class="auto" data-testid="limit-auto-none">No other login on {sess.host_alias} has room</span>
     {#if resetsAt != null}

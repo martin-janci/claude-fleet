@@ -50,6 +50,29 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 /// them is an SSH host, not a distribution to look for again.
 static TAKEN: RwLock<Vec<String>> = RwLock::new(Vec::new());
 
+/// Whether the last detection that answered found any distribution
+/// (w78-7). `true` until one answers, so nothing is skipped on a guess;
+/// kept apart from [`DISTROS`], which leaves out aliases `~/.ssh/config`
+/// takes.
+static ANY_DISTRO: AtomicBool = AtomicBool::new(true);
+
+/// `wsl.exe --list --running`'s last answer and when (w78-7): every
+/// terminal attach asks, and a cold WSL service takes seconds to say.
+static RUNNING: std::sync::Mutex<Option<(Instant, Listing)>> = std::sync::Mutex::new(None);
+
+/// How long [`RUNNING`]'s answer stands, `NoAnswer` included.
+const RUNNING_TTL: Duration = Duration::from_secs(10);
+
+/// PURE: whether a distribution exists after `listing`, given what was
+/// known before (`prev`) and whether the table was empty.
+fn any_distro_after(prev: bool, listing: &Listing, table_was_empty: bool) -> bool {
+    match listing {
+        Listing::Found(found) => !found.is_empty(),
+        Listing::NonZero if table_was_empty => false,
+        Listing::NonZero | Listing::NoAnswer => prev,
+    }
+}
+
 /// When the last detection ended, and whether `wsl.exe` answered.
 static LAST_DETECTION: std::sync::Mutex<Option<(Instant, bool)>> = std::sync::Mutex::new(None);
 
@@ -205,6 +228,14 @@ pub fn refresh(taken: &[String], timeout: Duration) {
     let listing = detect(timeout);
     let answer = listing.clone();
     let prev = hosts();
+    ANY_DISTRO.store(
+        any_distro_after(
+            ANY_DISTRO.load(Ordering::Acquire),
+            &listing,
+            prev.is_empty(),
+        ),
+        Ordering::Release,
+    );
     let (table, answered) = apply_detection(&prev, listing, taken);
     *LAST_DETECTION
         .lock()
@@ -530,10 +561,14 @@ pub fn must_ask(cached: Option<(Instant, Option<&str>)>, alias: &str, now: Insta
 /// or Windows' own sshd. Only RUNNING distributions are asked, so a stopped
 /// one is never booted, and only on Windows once detection is in use.
 pub fn distro_hosting(alias: &str, session_name: &str) -> Option<String> {
-    if !ENABLED.load(Ordering::Acquire) || alias == "local" || alias.starts_with(ALIAS_PREFIX) {
+    if !ENABLED.load(Ordering::Acquire)
+        || !ANY_DISTRO.load(Ordering::Acquire)
+        || alias == "local"
+        || alias.starts_with(ALIAS_PREFIX)
+    {
         return None;
     }
-    let Listing::Found(running) = list_running(Duration::from_secs(3)) else {
+    let Listing::Found(running) = running_cached() else {
         return None;
     };
     for distro in running {
@@ -576,6 +611,26 @@ pub fn distro_hosting(alias: &str, session_name: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// [`list_running`], answered from [`RUNNING`] within [`RUNNING_TTL`].
+fn running_cached() -> Listing {
+    let now = Instant::now();
+    {
+        let cached = RUNNING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((at, l)) = cached.as_ref() {
+            if now.saturating_duration_since(*at) < RUNNING_TTL {
+                return l.clone();
+            }
+        }
+    }
+    let l = list_running(Duration::from_secs(3));
+    *RUNNING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((Instant::now(), l.clone()));
+    l
 }
 
 /// `wsl.exe --list --running --quiet` with a deadline.
@@ -711,22 +766,42 @@ mod tests {
         );
     }
 
+    /// w78-7: a machine whose WSL answered "no distribution" skips the
+    /// per-attach probe; a failed or missing answer keeps what was known.
+    #[test]
+    fn a_wsl_without_distributions_is_remembered() {
+        assert!(!any_distro_after(true, &Listing::Found(vec![]), false));
+        assert!(any_distro_after(
+            false,
+            &Listing::Found(vec!["U".into()]),
+            true
+        ));
+        assert!(!any_distro_after(true, &Listing::NonZero, true));
+        assert!(any_distro_after(true, &Listing::NonZero, false));
+        assert!(any_distro_after(true, &Listing::NoAnswer, true));
+        assert!(!any_distro_after(false, &Listing::NoAnswer, false));
+    }
+
     #[test]
     fn only_a_wsl_alias_waits_on_a_running_detection() {
         let _table = TEST_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         PENDING.store(true, Ordering::Release);
         let started = Instant::now();
         settled_for_blocking("mefistos");
-        assert!(started.elapsed() < Duration::from_millis(100));
+        // "At once" against a SETTLE_WAIT (20 s) hang, not a scheduler's
+        // 100 ms (w68-6).
+        assert!(started.elapsed() < Duration::from_secs(1));
         let waiter = std::thread::spawn(|| {
             let started = Instant::now();
             settled_for_blocking("wsl-ubuntu");
             started.elapsed()
         });
         std::thread::sleep(Duration::from_millis(150));
+        // Still waiting: the waiting itself, not a duration the thread
+        // measured from whenever it got scheduled.
+        assert!(!waiter.is_finished(), "a WSL alias waits on the detection");
         PENDING.store(false, Ordering::Release);
         let waited = waiter.join().unwrap();
-        assert!(waited >= Duration::from_millis(100), "{waited:?}");
         assert!(waited < SETTLE_WAIT, "{waited:?}");
     }
 
@@ -779,14 +854,14 @@ mod tests {
 
         let started = Instant::now();
         settled_for_blocking("wsl-a");
-        assert!(started.elapsed() < Duration::from_millis(100));
+        assert!(started.elapsed() < Duration::from_secs(1));
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
             .unwrap();
         let started = Instant::now();
         rt.block_on(settled_for("wsl-a"));
-        assert!(started.elapsed() < Duration::from_millis(100));
+        assert!(started.elapsed() < Duration::from_secs(1));
 
         let waiter = std::thread::spawn(|| {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -798,10 +873,11 @@ mod tests {
             started.elapsed()
         });
         std::thread::sleep(Duration::from_millis(150));
+        let still_waiting = !waiter.is_finished();
         PENDING.store(false, Ordering::Release);
         let waited = waiter.join().unwrap();
         set_for_tests(Vec::new());
-        assert!(waited >= Duration::from_millis(100), "{waited:?}");
+        assert!(still_waiting, "an alias the table lacks waits (w68-6)");
         assert!(waited < SETTLE_WAIT, "{waited:?}");
     }
 

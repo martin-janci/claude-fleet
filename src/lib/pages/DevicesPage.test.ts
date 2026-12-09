@@ -310,3 +310,12 @@ describe('qrRects', () => {
     ]);
   });
 });
+
+describe('modeLabel (w59-6)', () => {
+  it('words all three modes as the Pair wizard does', async () => {
+    const { modeLabel } = await import('../devices');
+    expect(modeLabel('full')).toBe('full');
+    expect(modeLabel('answer')).toBe('answer only');
+    expect(modeLabel('readonly')).toBe('watch only');
+  });
+});

@@ -377,12 +377,13 @@ describe('WorkBoard with filters that match nothing (review r13)', () => {
     (invoke as ReturnType<typeof vi.fn>).mockImplementation(async (cmd: string) =>
       cmd === 'work_tree' ? { ...page(), tasks: [], total: 0 } : null,
     );
-    workViewFilters.set({ query: 'nothing-like-this' });
+    workViewFilters.set({ query: 'nothing-like-this', sort: 'priority' });
     render(WorkBoard);
     await flush();
     expect(screen.getByTestId('work-board-no-match').textContent).toContain('nothing-like-this');
     await fireEvent.click(screen.getByTestId('work-board-clear'));
-    expect(get(workViewFilters)).toEqual({});
+    // Sort arranges, it does not narrow: Clear keeps it (review w47-4).
+    expect(get(workViewFilters)).toEqual({ sort: 'priority' });
   });
 
   it('an empty board with no filters keeps its columns quiet', async () => {

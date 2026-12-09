@@ -17,7 +17,8 @@
 //! and how many were done at the day's end, read from `work_status_log`
 //! (migration 170). History starts the day that migration ran: a task with
 //! no history row (older, or a bare tracker key) counts for the whole window
-//! in the stage it has now.
+//! in the stage it has now; one older than its first row (a change since
+//! the log began) counts, not done, from its creation (`Store::status_logs`).
 
 use super::buckets;
 use super::view::{self, GroupRef, WorkTask, WorkTreeFilters};
@@ -181,11 +182,18 @@ fn pct(part: u32, whole: u32) -> u32 {
 pub fn stats_of(tasks: &[WorkTask], group_by: &str, now: i64) -> WorkStats {
     let mut groups: BTreeMap<(Option<i64>, String), StatsGroup> = BTreeMap::new();
     let mut stages = StageCounts::default();
-    let (mut needs_you, mut cost_micros) = (0u32, 0i64);
+    let mut needs_you = 0u32;
+    // Each session's spend once, however many of these tasks it worked on
+    // (review w74-2): per group, then over all.
+    let cost_micros = view::distinct_spend(tasks);
+    let mut group_tasks: BTreeMap<(Option<i64>, String), Vec<&WorkTask>> = BTreeMap::new();
     for t in tasks {
         stages.add(&t.stage);
         needs_you += u32::from(t.needs_you);
-        cost_micros += t.cost_micros;
+        group_tasks
+            .entry((t.org_id, t.group.id.clone()))
+            .or_default()
+            .push(t);
         let g = groups
             .entry((t.org_id, t.group.id.clone()))
             .or_insert_with(|| StatsGroup {
@@ -201,12 +209,13 @@ pub fn stats_of(tasks: &[WorkTask], group_by: &str, now: i64) -> WorkStats {
         g.total += 1;
         g.stages.add(&t.stage);
         g.needs_you += u32::from(t.needs_you);
-        g.cost_micros += t.cost_micros;
     }
     let mut groups: Vec<StatsGroup> = groups
-        .into_values()
-        .map(|mut g| {
+        .into_iter()
+        .map(|(k, mut g)| {
             g.pct_done = pct(g.stages.done, g.total);
+            g.cost_micros =
+                view::distinct_spend(group_tasks.get(&k).into_iter().flatten().copied());
             g
         })
         .collect();

@@ -261,3 +261,19 @@ fn stats_with_since_carry_a_burnup_from_the_real_log_and_refuse_a_long_one() {
     assert_eq!(burnup_days(now, now), Some(1));
     assert_eq!(burnup_days(now + 2 * 86_400, now), None);
 }
+
+/// Review w74-2: a session that worked on two tasks counts in each task's
+/// cost, but once in the group's and the total's. A lane lead's shares are
+/// per task and add up.
+#[test]
+fn a_session_on_two_tasks_counts_once_in_the_totals() {
+    let mut a = task(Some(1), "done");
+    let mut b = task(Some(2), "backlog");
+    a.spend_parts = [((7, None), 40), ((9, Some(1)), 5)].into_iter().collect();
+    b.spend_parts = [((7, None), 40), ((9, Some(2)), 3)].into_iter().collect();
+    a.cost_micros = 45;
+    b.cost_micros = 43;
+    let st = stats_of(&[a, b], "group", 0);
+    assert_eq!(st.cost_micros, 48);
+    assert_eq!(st.groups.iter().map(|g| g.cost_micros).sum::<i64>(), 48);
+}

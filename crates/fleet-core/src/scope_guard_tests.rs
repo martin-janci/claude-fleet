@@ -356,6 +356,17 @@ const SCOPE_GUARDS: &[Guard] = &[
         why: "only a caller that may CREATE an org is offered one; the person \
               half runs below, on every row the suggestion counts",
     },
+    // ---- service/hosts.rs -----------------------------------------------
+    Guard {
+        file: "crates/fleet-core/src/service/hosts.rs",
+        func: "accounts_in_scope",
+        nth: 0,
+        code: "if matches!(scope, crate::service::orgs::OrgScope::All) {",
+        verdict: Verdict::OrgBoundary,
+        why: "which Claude accounts an org-bound caller is told about (w88-3): \
+              the logins of the hosts in its scope; accounts, like hosts, have \
+              no person owner",
+    },
     // ---- service/health.rs ----------------------------------------------
     Guard {
         file: "crates/fleet-core/src/service/health.rs",
@@ -759,12 +770,13 @@ const SCOPE_GUARDS: &[Guard] = &[
     // ---- service/work/title_draft.rs ------------------------------------
     Guard {
         file: "crates/fleet-core/src/service/work/title_draft.rs",
-        func: "pick_host",
+        func: "pick_host_for",
         nth: 0,
         code: "OrgScope::All => true,",
         verdict: Verdict::OrgBoundary,
-        why: "which hosts a title draft may run on, by org; the notes are the \
-              caller's own and no session or item is read",
+        why: "which hosts a title draft may run on, by org (and, since w18-3, \
+              by the task's project's org); the notes are the caller's own and \
+              no session or item is read",
     },
     // ---- service/work/view.rs -------------------------------------------
     Guard {
@@ -857,6 +869,16 @@ const SCOPE_GUARDS: &[Guard] = &[
               is recorded once, at `status` #0",
     },
     // ---- mcp/events_route.rs --------------------------------------------
+    Guard {
+        file: "crates/fleet-core/src/mcp/events_route.rs",
+        func: "org_sees_account_frame",
+        nth: 0,
+        code: "if matches!(scope.org, crate::service::orgs::OrgScope::All) {",
+        verdict: Verdict::OrgBoundary,
+        why: "which companies' Claude logins an `account:*` / \
+              `account_usage:*` frame reaches (w88-3); an account is a host's \
+              login and a host is an org's, with no person owner",
+    },
     Guard {
         file: "crates/fleet-core/src/mcp/events_route.rs",
         func: "fence_host_bound",

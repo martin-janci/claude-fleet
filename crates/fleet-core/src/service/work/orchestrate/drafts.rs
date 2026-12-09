@@ -546,15 +546,37 @@ pub async fn brief(args: &WorkLinkArgs, deps: &Deps, scope: &ViewScope) -> Resul
     }
     settings::require_writing_help(&*lock(&deps.store)?, settings::WORK_DRAFT_MORNING_BRIEF)?;
     let today = crate::service::work::today::today(&deps.store, args.since, scope)?;
+    // The host is one of the caller's OWN sessions' (review w18-4), as the
+    // dashboard summary's: a session shared with them runs on another
+    // person's machine and login. The digest itself is still all of Today.
+    let mut mine = today.clone();
     let target = {
         let s = lock(&deps.store)?;
-        brief_target(&today, args.org_id, |host, org| {
+        for g in &mut mine.groups {
+            g.sessions.retain(|x| {
+                scope.person.is_none()
+                    || s.get_session_by_id(x.id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|row| scope.owns(&row))
+            });
+        }
+        brief_target(&mine, args.org_id, |host, org| {
             host_sees_org(&s, host, org).unwrap_or(false)
         })
     };
     let (org_id, host) = match target {
         Some(t) => t,
-        None if brief_target(&today, args.org_id, |_, _| true).is_some() => {
+        None if brief_target(&mine, args.org_id, |_, _| true).is_none()
+            && brief_target(&today, args.org_id, |_, _| true).is_some() =>
+        {
+            return Err(IpcError::new(
+                codes::E_INVALID_STATE,
+                "no session of yours is running today, so there is no host of yours to \
+                 draft the brief on",
+            ))
+        }
+        None if brief_target(&mine, args.org_id, |_, _| true).is_some() => {
             return Err(IpcError::new(
                 codes::E_FORBIDDEN,
                 "today's sessions all run on hosts of another organisation, so the \

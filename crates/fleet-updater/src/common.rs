@@ -207,18 +207,31 @@ pub fn restore_db(data: &Path, backup: &Path, failed_version: &str) -> Result<()
         (m.uid(), m.gid())
     });
     let tmp = data.join("state.db.restore");
-    let copied = std::fs::copy(backup, &tmp)
-        .map_err(|e| format!("{}: {e}", backup.display()))
-        .and_then(|_| {
-            if let Some((uid, gid)) = owner {
-                // Only root may give a file away; an updater running as the
-                // hub's own user already owns it.
-                let _ = std::os::unix::fs::chown(&tmp, Some(uid), Some(gid));
-            }
-            std::fs::File::open(&tmp)
-                .and_then(|f| f.sync_all())
-                .map_err(|e| format!("{}: {e}", tmp.display()))
-        });
+    // `data` belongs to the hub's user and this may run as root (review
+    // w13-1): nothing here follows a link the hub's user could have planted.
+    // A leftover `tmp` (file or link) is removed, never opened, and the copy
+    // is created fresh (`create_new` = O_EXCL, which refuses a link) and
+    // given away through its open descriptor.
+    let _ = std::fs::remove_file(&tmp);
+    let copied = open_backup(backup, owner.map(|(uid, _)| uid)).and_then(|mut src| {
+        let mut dst = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)
+                .map_err(|e| format!("{}: {e}", tmp.display()))?
+        };
+        std::io::copy(&mut src, &mut dst).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        if let Some((uid, gid)) = owner {
+            // Only root may give a file away; an updater running as the
+            // hub's own user already owns it.
+            let _ = std::os::unix::fs::fchown(&dst, Some(uid), Some(gid));
+        }
+        dst.sync_all()
+            .map_err(|e| format!("{}: {e}", tmp.display()))
+    });
     if let Err(e) = copied {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
@@ -228,7 +241,9 @@ pub fn restore_db(data: &Path, backup: &Path, failed_version: &str) -> Result<()
     // the files already moved aside go back, and the full-size copy does not
     // stay on a volume that may have just run out of room.
     let mut moved: Vec<&str> = Vec::new();
-    let swapped = std::fs::create_dir_all(&aside)
+    // `create_dir`, not `_all`: a name already there (a link the hub's user
+    // planted) is refused rather than followed.
+    let swapped = std::fs::create_dir(&aside)
         .map_err(|e| format!("{}: {e}", aside.display()))
         .and_then(|()| {
             for name in ["state.db", "state.db-wal", "state.db-shm"] {
@@ -252,11 +267,47 @@ pub fn restore_db(data: &Path, backup: &Path, failed_version: &str) -> Result<()
     Ok(())
 }
 
-/// Keep the newest `keep` `pre-*.db` backups (and always `just_made`). The
-/// hub's own `pre-migrate-*.db` copies sit in the same folder and have their
-/// own retention (`hub_storage`): they are neither counted nor removed here
-/// (review w03-3).
+/// Open `backup` for a restore: a regular file, not a link, owned by the
+/// database's owner or root (review w13-1). The descriptor's device and inode
+/// must be the ones checked, so a swap between the check and the open is
+/// refused too.
+fn open_backup(backup: &Path, db_uid: Option<u32>) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::MetadataExt;
+    let err = |e: &dyn std::fmt::Display| format!("{}: {e}", backup.display());
+    let seen = std::fs::symlink_metadata(backup).map_err(|e| err(&e))?;
+    if !seen.file_type().is_file() {
+        return Err(err(&"not a regular file; refusing to restore from it"));
+    }
+    if let Some(uid) = db_uid {
+        if seen.uid() != uid && seen.uid() != 0 {
+            return Err(err(&format!(
+                "owned by uid {}, not the database's owner ({uid}); refusing to restore from it",
+                seen.uid()
+            )));
+        }
+    }
+    let f = std::fs::File::open(backup).map_err(|e| err(&e))?;
+    let opened = f.metadata().map_err(|e| err(&e))?;
+    if opened.dev() != seen.dev() || opened.ino() != seen.ino() {
+        return Err(err(
+            &"changed while it was opened; refusing to restore from it",
+        ));
+    }
+    Ok(f)
+}
+
+/// Keep the newest `keep` `pre-<version>*.db` backups (and always
+/// `just_made`). Only the updater's own names count: `pre-` and a version,
+/// which starts with a digit. The hub's own `pre-migrate-*.db` copies and a
+/// person's `pre-upgrade-*.db` sit in the same folder and are neither
+/// counted nor removed here (reviews w03-3, w28-3).
 pub fn prune_backups(dir: &Path, keep: usize, just_made: &Path) {
+    // This may run as root in a folder the hub's user owns (review w13-1):
+    // a `dir` that is a link is not followed, and only regular files in it
+    // are counted or removed.
+    if std::fs::symlink_metadata(dir).map_or(true, |m| !m.file_type().is_dir()) {
+        return;
+    }
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
@@ -265,10 +316,16 @@ pub fn prune_backups(dir: &Path, keep: usize, just_made: &Path) {
         .map(|e| e.path())
         .filter(|p| {
             p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                n.starts_with("pre-") && !n.starts_with("pre-migrate-") && n.ends_with(".db")
+                n.strip_prefix("pre-")
+                    .is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()))
+                    && n.ends_with(".db")
             })
         })
-        .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p)))
+        .filter_map(|p| {
+            let m = std::fs::symlink_metadata(&p).ok()?;
+            m.file_type().is_file().then_some(())?;
+            Some((m.modified().ok()?, p))
+        })
         .collect();
     files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
     for (_, p) in files.into_iter().skip(keep.max(1)) {

@@ -272,6 +272,14 @@ fn a_stale_merged_signal_never_stamps_newly_named_work() {
         "a merged signal already accounted for must not deliver work named after it"
     );
     assert_eq!(row.status_set_by, None);
+
+    // Review w84-1: opening Tidy-up reads the same stored signal, and must
+    // not stamp B either.
+    let tidy = s.tidy_sessions().unwrap();
+    assert!(tidy.iter().any(|t| t.row.id == sid && t.pr_merged));
+    let row = s.get_work_item(b.id).unwrap().unwrap();
+    assert_eq!(row.status_category, "todo", "a tidy read stamps nothing");
+    assert_eq!(row.status_set_by, None);
 }
 
 /// What the caller's second call is for (`service::sessions::reconcile`,
@@ -352,4 +360,30 @@ fn keep_open_is_for_local_work_only() {
     assert_eq!(e.code, codes::E_INVALID);
     assert!(e.message.contains("ABC-1"), "{}", e.message);
     assert!(s.keep_item_open(9_999).unwrap().is_none());
+}
+
+/// Review w74-3: an item created before the status log began (its first
+/// row is a change, not its creation) reads as there and not done from its
+/// `created_at`, so a burn-up does not count its first move as new scope.
+/// An item whose history starts at its creation gets nothing added.
+#[test]
+fn an_item_older_than_its_log_starts_its_history_at_creation() {
+    let s = store();
+    let old = s.create_local_work_item(None, "old").unwrap().id;
+    let new = s.create_local_work_item(None, "new").unwrap().id;
+    // As before migration 170: no creation row, created long ago, and the
+    // first logged row a later move.
+    s.conn_ref()
+        .execute_batch(&format!(
+            "DELETE FROM work_status_log WHERE item_id = {old};
+             UPDATE work_items SET created_at = 100 WHERE id = {old};
+             INSERT INTO work_status_log(item_id, at, category) VALUES ({old}, 500, 'in_progress');"
+        ))
+        .unwrap();
+    let logs = s.status_logs(&[old, new]).unwrap();
+    assert_eq!(
+        logs[&old],
+        vec![(100, "todo".to_string()), (500, "in_progress".to_string())]
+    );
+    assert_eq!(logs[&new].len(), 1, "its creation row only");
 }

@@ -48,7 +48,7 @@ describe("TerminalView: another fleet's session", () => {
     render(TerminalView, { props: { session } });
     await vi.waitFor(() => expect(calls('pty_open')).toHaveLength(1));
     const open = calls('pty_open')[0][1].args;
-    expect(open).toMatchObject({ session_name: 'pos-3', host_alias: 'mac' });
+    expect(open).toMatchObject({ session_name: 'pos-3', host_alias: 'mac', away: true });
     expect(open.id).toMatch(/^fleet-company-3\.\d+$/);
     expect(open.id).toMatch(/^[A-Za-z0-9_.:-]{1,64}$/);
     await tick();

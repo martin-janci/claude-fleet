@@ -186,7 +186,8 @@ pub(super) struct RecentSends {
     entries: std::collections::HashMap<(String, String), (std::time::Instant, SendOutcome)>,
 }
 
-/// How long a completed result is replayed to a repeat of its id.
+/// How long a completed result is replayed to a repeat of its id, counted
+/// from its last repeat.
 pub(super) const RECENT_SENDS_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 /// How long a reservation may be held before the sweep takes it back. A send
 /// is bounded by its SSH timeout plus the ack wait, well under this; anything
@@ -200,8 +201,13 @@ impl RecentSends {
     pub(super) fn reserve(&mut self, caller: &str, id: &str) -> Reservation {
         self.sweep();
         let key = (caller.to_string(), id.to_string());
-        match self.entries.get(&key) {
-            Some((_, SendOutcome::Done(v))) => return Reservation::Done(v.clone()),
+        match self.entries.get_mut(&key) {
+            // A repeat keeps its result alive (review w92-1): a client
+            // retrying past the TTL would type the prompt a second time.
+            Some((at, SendOutcome::Done(v))) => {
+                *at = std::time::Instant::now();
+                return Reservation::Done(v.clone());
+            }
             Some((_, SendOutcome::Pending)) => return Reservation::Pending,
             None => {}
         }
@@ -445,6 +451,10 @@ impl ServerHandler for FleetTools {
         // the likeliest sign that its list is stale.
         self.notice_list_changed(&caller, &context).await;
         if let Err(e) = enforce_mode(&caller, &tool).and_then(|()| enforce_admin(&caller, &tool)) {
+            // A refused call is a call and an error on `/metrics` too, as it
+            // is on the audit timeline: a client hammering the hub with a
+            // stale tool list is what the counters are for (review w74-5).
+            self.guards.metrics.record_call(&label, true);
             return tool_error_result(e);
         }
         context.extensions.insert(caller.clone());
@@ -474,10 +484,16 @@ impl ServerHandler for FleetTools {
         // own protocol errors (unknown tool, bad arguments) stay JSON-RPC.
         // `approval` is how a gated call was let through (F1/F2), for its
         // receipt.
-        let (answer, approval) = guard::tracking_approval(guard::with_call_args(
-            call_args,
-            bounded(&tool, tool_deadline(&tool), self.tool_router.call(tcc)),
-        ))
+        // Every line the call logs (`audit`'s included) names who made it
+        // (w72-3): for a call that names no session it is the only trace.
+        let span = tracing::info_span!("mcp", caller = %guard::scrub_line(&label));
+        let (answer, approval) = tracing::Instrument::instrument(
+            guard::tracking_approval(guard::with_call_args(
+                call_args,
+                bounded(&tool, tool_deadline(&tool), self.tool_router.call(tcc)),
+            )),
+            span,
+        )
         .await;
         // One counter write per call, on the same dimension the rate limiter
         // and the stream cap key on — so a number on `/metrics` lines up with

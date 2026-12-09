@@ -108,7 +108,7 @@
     running: 'var(--status-working)',
     done: 'var(--status-done)',
     failed: 'var(--status-failed)',
-    cancelled: 'var(--status-waiting)',
+    cancelled: 'var(--status-idle)',
   };
 
   let pendingCancel: TaskRow | null = $state(null);

@@ -876,7 +876,8 @@ impl Store {
     /// retry waits for the limit to lift, which can take days), not itself
     /// a retry (`trigger_ref` `retry:<id>`), of a routine that is on and
     /// asks for it. A retry that is skipped or fails is newer than the run
-    /// it retried, so a run is retried at most once. A failure a second run
+    /// it retried, so a run is retried at most once. Another skip ran
+    /// nothing and does not end the wait (review w85-6). A failure a second run
     /// cannot fix is not retried (w06-2): the time cap or budget it hit, a
     /// signed-out login, an account the project forbids. Oldest first.
     pub fn routine_runs_to_retry(
@@ -889,11 +890,13 @@ impl Store {
              WHERE rr.state = 'failed' \
                AND (COALESCE(rr.finished_at, rr.started_at) >= ?1 \
                     OR (rr.error_code = ?3 AND COALESCE(rr.finished_at, rr.started_at) >= ?2)) \
-               AND COALESCE(rr.error_code, '') NOT IN (?4, ?5, ?6, ?7) \
+               AND COALESCE(rr.error_code, '') NOT IN (?4, ?5, ?6, ?7, ?8) \
                AND r.enabled = 1 AND r.retry_once = 1 \
                AND (rr.trigger_ref IS NULL OR rr.trigger_ref NOT LIKE 'retry:%') \
                AND NOT EXISTS (SELECT 1 FROM routine_runs n \
-                               WHERE n.routine_id = rr.routine_id AND n.id > rr.id) \
+                               WHERE n.routine_id = rr.routine_id AND n.id > rr.id \
+                                 AND (n.state <> 'skipped' \
+                                      OR n.trigger_ref = 'retry:' || rr.id)) \
              ORDER BY rr.id"
         ))?;
         let rows = stmt.query_map(
@@ -905,6 +908,8 @@ impl Store {
                 crate::service::routines::fix::E_RUN_BUDGET,
                 crate::service::routines::fix::E_TURN_AUTH,
                 crate::ipc_error::codes::E_ACCOUNT_FORBIDDEN,
+                // Its question is still open in its session (review w85-1).
+                crate::service::routines::fix::E_RUN_WAITING,
             ],
             run,
         )?;

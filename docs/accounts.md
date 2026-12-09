@@ -358,7 +358,8 @@ limit cut the session's last turn off (its newest turn end is a
 login), a switch that went through queues
 "Continue where you left off." as a deferred prompt. It goes in no sooner
 than 30 seconds after the switch, once the resumed session is idle, and is
-held if the new login is over `accounts.pause_at` too. A session that had
+held while the new login is at its limit too (a window at 100%; the pause
+line alone does not hold it). A session that had
 finished its turn is only resumed.
 
 With it on, a paused row says where the session will go ("Moves to work

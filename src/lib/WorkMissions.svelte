@@ -28,6 +28,7 @@
   import {
     filterMissions,
     getMission,
+    isMissionFilters,
     loopFooter,
     missionFilterChoices,
     missionFilterCount,
@@ -89,7 +90,15 @@
   });
 
   // The Filters (G7.7): needs you, mine, organisation, repository and mode.
-  let filters = $state<MissionFilters>({});
+  // Kept across tab switches and restarts, as the task filters are (review w47-7).
+  let filters = $state<MissionFilters>(readPref<MissionFilters>('work.missions.filters', {}, isMissionFilters));
+  $effect(() => writePref('work.missions.filters', $state.snapshot(filters)));
+  // An organisation that is gone filters nothing in: let it go once the
+  // organisations are known.
+  $effect(() => {
+    const id = filters.orgId;
+    if (id != null && id !== 0 && $orgs.length > 0 && !$orgs.some((o) => o.id === id)) filters = { ...filters, orgId: null };
+  });
   let filtersOpen = $state(false);
   const filterCount = $derived(missionFilterCount(filters));
   const filterChoices = $derived(missionFilterChoices(missions));

@@ -37,7 +37,7 @@ fleet-update = { path = "../fleet-update" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 async-trait = "0.1.92"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util", "fs", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util", "fs", "signal", "sync"] }
 # The same feature set as fleet-hub's and fleet-agent's: an https:// hub URL
 # and `--standalone`'s GitHub fetches. Roots from the image's CA bundle.
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }

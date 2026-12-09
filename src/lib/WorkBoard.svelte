@@ -50,7 +50,7 @@
     sidebarView,
     workTree,
     workViewFilters,
-    activeWorkViewId,
+    clearWorkFilters,
     withoutPersonArchived,
     type WorkTask,
   } from './work_view';
@@ -522,7 +522,14 @@
           data-testid="work-board-pick-move"
           disabled={movingAll || moveBlocked !== null}
           value=""
-          onchange={(e) => void movePicked((e.currentTarget as HTMLSelectElement).value)}
+          onchange={(e) => {
+            // Back to "column…" at once, so the same column can be chosen
+            // again to retry what was refused (review w47-6).
+            const el = e.currentTarget as HTMLSelectElement;
+            const to = el.value;
+            el.value = '';
+            void movePicked(to);
+          }}
         >
           <option value="" disabled>column…</option>
           {#each statusLanes as l (l.id)}<option value={l.id}>{l.label}</option>{/each}
@@ -558,10 +565,7 @@
           class="btn btn--quiet"
           type="button"
           data-testid="work-board-clear"
-          onclick={() => {
-            activeWorkViewId.set(null);
-            workViewFilters.set({});
-          }}>Clear filters</button
+          onclick={clearWorkFilters}>Clear filters</button
         >
       </p>
     {/if}
@@ -606,7 +610,13 @@
               bind:value={addTitle}
               onkeydown={(e) => {
                 if (e.key === 'Enter') void addIn(lane);
-                if (e.key === 'Escape') addingIn = null;
+                if (e.key === 'Escape') {
+                  // Back to the lane's +, and taken (review w41-8).
+                  e.preventDefault();
+                  const id = addingIn;
+                  addingIn = null;
+                  void tick().then(() => document.querySelector<HTMLElement>(`[data-testid="work-board-add-${id}"]`)?.focus());
+                }
               }}
             />
             {#if addError}<p class="card-err" role="alert" data-testid="work-board-add-error">{addError}</p>{/if}

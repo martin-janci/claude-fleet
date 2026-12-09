@@ -317,3 +317,54 @@ async fn a_bound_device_is_refused_the_host_tools_on_another_orgs_host() {
         .unwrap_err(),
     );
 }
+
+/// Review w88-3: a device bound to org A reads only the Claude accounts A's
+/// hosts are logged in to, and another org's host is no host to its
+/// headroom check. The master reads every account.
+#[tokio::test]
+async fn a_bound_device_reads_only_its_orgs_accounts() {
+    let s = Store::open_in_memory().unwrap();
+    let a = s.add_org("Company A", None, false).unwrap().id;
+    let b = s.add_org("Company B", None, false).unwrap().id;
+    for (h, org, uuid) in [("h-a", a, "ua"), ("h-b", b, "ub")] {
+        s.upsert_host(h).unwrap();
+        s.set_host_org(h, Some(org)).unwrap();
+        s.upsert_account(&crate::store::AccountRow {
+            uuid: uuid.into(),
+            ..Default::default()
+        })
+        .unwrap();
+        s.set_host_account(h, Some(uuid)).unwrap();
+    }
+    let t = tools(s);
+    let uuids = |v: Value, key: &str| -> Vec<String> {
+        let mut out: Vec<String> = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r[key].as_str().unwrap().to_string())
+            .collect();
+        out.sort();
+        out
+    };
+    let bound = client(9, "work", Some(a), false);
+    for (c, want) in [
+        (Caller::master(), vec!["ua", "ub"]),
+        (bound.clone(), vec!["ua"]),
+    ] {
+        let listed = json(&t.list_accounts(Extension(c.clone())).await.unwrap());
+        assert_eq!(uuids(listed, "uuid"), want, "{c:?}");
+        let usage = json(&t.account_usage(Extension(c.clone())).await.unwrap());
+        assert_eq!(uuids(usage, "account_uuid"), want, "{c:?}");
+    }
+    let headroom = |c: Caller, host: &str| {
+        let t = t.clone();
+        let p: crate::service::account_limits::CheckAccountHeadroomArgs =
+            serde_json::from_value(serde_json::json!({ "host_alias": host })).unwrap();
+        async move { t.check_account_headroom(Extension(c), Parameters(p)).await }
+    };
+    let e = headroom(bound.clone(), "h-b").await.unwrap_err();
+    assert!(e.message.starts_with("E_NOTFOUND"), "{}", e.message);
+    headroom(bound, "h-a").await.unwrap();
+    headroom(Caller::master(), "h-b").await.unwrap();
+}

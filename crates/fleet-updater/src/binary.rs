@@ -577,6 +577,13 @@ impl<H: Host> BinaryUpdater<H> {
         let bin = dir.join(&self.cfg.bin);
         std::fs::rename(&found, &bin).map_err(|e| format!("{}: {e}", bin.display()))?;
         set_executable(&bin)?;
+        // On disk before `current` can point at it (review w13-4): a power
+        // loss after the switch must not leave an empty binary that neither
+        // runs nor rolls back (the updater is the same binary).
+        std::fs::File::open(&bin)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| format!("{}: {e}", bin.display()))?;
+        sync_dir(&dir);
         let _ = std::fs::remove_dir_all(&staging);
         self.report(UpdatePhase::Ready, installed, Value::Null, None)
             .await;
@@ -823,6 +830,17 @@ impl<H: Host> BinaryUpdater<H> {
                 self.state.restored = false;
                 self.state.candidate_schema = None;
                 self.set_phase(UpdatePhase::Idle);
+                // The failed build's folder goes once `current` is back on
+                // the previous one: it is in `bad`, never run again, and
+                // `prune_versions` runs only after a success (review w66-4).
+                if let Some(c) = cand.as_ref().filter(|c| c.version != prev.version) {
+                    let dir = self.version_dir(&c.version);
+                    if let Err(e) = std::fs::remove_dir_all(&dir) {
+                        if e.kind() != std::io::ErrorKind::NotFound {
+                            self.log(&format!("removing {}: {e}", dir.display()));
+                        }
+                    }
+                }
                 Outcome::RolledBack {
                     to: prev.version,
                     data_restored: restored,
@@ -1151,7 +1169,18 @@ pub fn point(path: &Path, target: &Path) -> Result<(), String> {
     let tmp = dir.join(format!(".{name}.new"));
     let _ = std::fs::remove_file(&tmp);
     std::os::unix::fs::symlink(target, &tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))?;
+    // The new link survives a power loss (review w13-4).
+    sync_dir(dir);
+    Ok(())
+}
+
+/// fsync a directory, so a rename or a new entry in it is on disk.
+/// Best-effort: a filesystem that cannot sync a directory still works.
+fn sync_dir(dir: &Path) {
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
 }
 
 /// `<bin>` in `dir` or one directory below it (a tarball holds

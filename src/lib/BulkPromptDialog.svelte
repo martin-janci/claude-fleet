@@ -9,7 +9,7 @@
 </script>
 
 <script lang="ts">
-  import { errorText } from './error_copy';
+  import { errorText, mayHaveGoneThrough } from './error_copy';
   // Bulk "send prompt" for the sidebar's multi-select (FE-4), in the one
   // dialog pattern (step 5.10). Each target gets the same text as a new turn
   // through `queue_prompt`: an idle session gets it at once, a busy one
@@ -32,6 +32,9 @@
   let sending = $state(false);
   let done = $state(false);
   let errors = $state<Record<number, string>>({});
+  /** Rows whose send may have gone in (its answer never came): never in the
+   *  blanket Retry, only their own Send again (review w35-3). */
+  let unsure = $state<Record<number, true>>({});
   let outcome = $state<Record<number, 'sent' | 'queued'>>({});
   /** The text has gone out at least once: from then on it is fixed, so a
    *  retry cannot send other words to some of the sessions. */
@@ -60,7 +63,7 @@
   const n = $derived(sendable.length);
   /** After a partial failure, only the sessions it failed for get it again:
    *  the others already have it (a second copy would be a second turn). */
-  const retryable = $derived(sentOnce ? sendable.filter((t) => errors[t.id] !== undefined) : []);
+  const retryable = $derived(sentOnce ? sendable.filter((t) => errors[t.id] !== undefined && !unsure[t.id]) : []);
   const retrying = $derived(sentOnce && !done && retryable.length > 0);
 
   async function send() {
@@ -81,6 +84,7 @@
     } else {
       to = sendable;
       errors = {};
+      unsure = {};
       outcome = {};
     }
     sending = true;
@@ -89,13 +93,45 @@
       to.map(async (t) => {
         const r = await queuePrompt(t.id, prompt);
         if (r.ok) outcome[t.id] = r.value.delivered ? 'sent' : 'queued';
-        else errors[t.id] = errorText(r.error);
+        else {
+          errors[t.id] = errorText(r.error);
+          if (mayHaveGoneThrough(r.error)) unsure[t.id] = true;
+        }
       }),
     );
     sending = false;
+    settle();
+  }
+
+  function settle() {
     const queued = Object.values(outcome).some((o) => o === 'queued');
     if (Object.keys(errors).length === 0 && !queued) setTimeout(() => onClose(), 600);
-    else done = Object.keys(errors).length === 0;
+    // Done once nothing is left for the blanket Retry; a row that may have
+    // gone in keeps its own Send again.
+    else done = Object.keys(errors).every((id) => unsure[Number(id)]);
+  }
+
+  /** One row whose send may have gone in, sent again on purpose after the
+   *  person checked it. */
+  async function sendAgain(t: SessionRow) {
+    if (sending) return;
+    // Re-asked for this one row: a grant may have narrowed since.
+    if (bulkTargets([t], 'queue_prompt', $sessionBlocked).length === 0) return;
+    sending = true;
+    const r = await queuePrompt(t.id, prompt);
+    sending = false;
+    const left = { ...errors };
+    delete left[t.id];
+    const u = { ...unsure };
+    delete u[t.id];
+    if (r.ok) outcome[t.id] = r.value.delivered ? 'sent' : 'queued';
+    else {
+      left[t.id] = errorText(r.error);
+      if (mayHaveGoneThrough(r.error)) u[t.id] = true;
+    }
+    errors = left;
+    unsure = u;
+    settle();
   }
 </script>
 
@@ -131,6 +167,15 @@
           <span class="ok" data-testid="bulk-sent-{t.id}">✓ sent</span>
         {:else if outcome[t.id] === 'queued'}
           <span class="muted" data-testid="bulk-queued-{t.id}">queued · goes in when idle</span>
+        {:else if errors[t.id] && unsure[t.id]}
+          <span class="muted" data-testid="bulk-unsure-{t.id}" title={errors[t.id]}>may have gone in · check it</span>
+          <button
+            type="button"
+            class="btn btn--chip"
+            disabled={sending}
+            data-testid="bulk-send-again-{t.id}"
+            onclick={() => void sendAgain(t)}>Send again</button
+          >
         {:else if errors[t.id]}
           <span class="err" data-testid="bulk-err-{t.id}">✗ {errors[t.id]}</span>
         {/if}

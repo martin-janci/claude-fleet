@@ -230,7 +230,10 @@ boardScope.subscribe((v) => writePref('work.board.scope', v));
  *  section dropped) narrowed to one sprint's section, or the no-sprint one,
  *  of a group by sprint. */
 export function boardFilters(view: WorkTreeFilters, scope: BoardScope): WorkTreeFilters {
-  const { status: _s, ...rest } = view;
+  // The columns are the status: neither the status filter nor its Status
+  // chips (`stages`) nor a tracker column (`status_name`) narrows the board,
+  // or a card moved to another column drops off it (review w47-2).
+  const { status: _s, stages: _st, status_name: _sn, ...rest } = view;
   if (scope === 'all') return { ...rest, archived: true };
   const { group: _g, group_by: _b, ...narrow } = rest;
   return { ...narrow, archived: true, group_by: 'sprint', group: scope === 'none' ? 'none' : `sprint:${scope}` };

@@ -139,14 +139,14 @@ pub async fn local_copy(
         source_of(&s, super::track(&s), keys, sha256, now).ok_or_else(not_found)?
     };
     let path = dir()?.join(sha256);
-    if path.is_file() {
+    if kept_whole(&path, size) {
         return Ok(path);
     }
     let _one = FETCHING
         .get_or_init(|| tokio::sync::Mutex::new(()))
         .lock()
         .await;
-    if path.is_file() {
+    if kept_whole(&path, size) {
         return Ok(path);
     }
     let bytes = fetch
@@ -164,12 +164,43 @@ pub async fn local_copy(
         ));
     }
     let part = path.with_extension("part");
-    tokio::fs::write(&part, &bytes)
-        .await
-        .and_then(|()| std::fs::rename(&part, &path))
-        .map_err(|e| IpcError::new(codes::E_INTERNAL, format!("cannot keep the artifact: {e}")))?;
+    // Synced before the rename, and the folder after it (review w13-3): a
+    // power loss must not leave a short file under the sha that every later
+    // request then serves.
+    let dest = path.clone();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        use std::io::Write as _;
+        let mut f = std::fs::File::create(&part)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&part, &dest)?;
+        if let Some(d) = dest.parent() {
+            if let Ok(d) = std::fs::File::open(d) {
+                let _ = d.sync_all();
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(std::io::Error::other)
+    .and_then(|r| r)
+    .map_err(|e| IpcError::new(codes::E_INTERNAL, format!("cannot keep the artifact: {e}")))?;
     tracing::info!(sha256, size, "[update] mirrored a release artifact");
     Ok(path)
+}
+
+/// A kept artifact is served only when it is the signed size (review w13-3):
+/// a file a power loss left short is dropped and fetched again.
+fn kept_whole(path: &std::path::Path, size: u64) -> bool {
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_file() && m.len() == size => true,
+        Ok(m) if m.is_file() => {
+            tracing::warn!(path = %path.display(), have = m.len(), size, "[update] a mirrored artifact is not its signed size; fetching it again");
+            let _ = std::fs::remove_file(path);
+            false
+        }
+        _ => false,
+    }
 }
 
 /// Drop every mirrored file no cached manifest lists any more. Returns how

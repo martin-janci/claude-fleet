@@ -22,7 +22,8 @@
   import Meter from './kit/Meter.svelte';
   import OrbitMark from './kit/OrbitMark.svelte';
   import { sessions } from './sessions';
-  import { handoffs, followHandoffs } from './handoffs';
+  import { handoffs, followHandoffs, handoffsLoad, refreshHandoffs } from './handoffs';
+  import ListGate from './states/ListGate.svelte';
   import { listMissions, type Mission } from './missions';
   import { onWorkChangedDebounced } from './work';
   import { operatorRow } from './operator';
@@ -168,9 +169,12 @@
       <span class="text"><span class="ttl">Main chat</span><span class="ln">{mainLine}</span></span>
     </button>
     {#if threads.length === 0}
-      <p class="empty" data-testid="control-threads-empty">
-        No threads yet. Whatever Control hands to a session or a mission shows up here, grouped by what needs you.
-      </p>
+      <!-- Review w44-7: "no threads yet" only once the receipts were read. -->
+      <ListGate load={$handoffsLoad} what="threads" onretry={() => void refreshHandoffs()} testid="control-threads">
+        <p class="empty" data-testid="control-threads-empty">
+          No threads yet. Whatever Control hands to a session or a mission shows up here, grouped by what needs you.
+        </p>
+      </ListGate>
     {:else if groups.length === 0}
       <p class="empty">Nothing here for this filter.</p>
     {/if}

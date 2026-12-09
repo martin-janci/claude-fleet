@@ -841,6 +841,35 @@ async fn run_on(
     Ok(out)
 }
 
+/// The app's file name as the source host's pack step printed it (review
+/// w09-2). It becomes a path on the DEVICE's host, so it must be one plain
+/// component: the source host controls its own shell and could print
+/// `../../other.apk` to install (and probe for) any file there.
+fn checked_app_name(source_host: &str, name: &str) -> Result<String, IpcError> {
+    let name = name.trim();
+    crate::validate::path_component("app name", name)
+        .and_then(|()| {
+            if name.starts_with('.') {
+                Err(IpcError::new(
+                    codes::E_VALIDATE,
+                    "app name must not start with '.'",
+                ))
+            } else {
+                Ok(())
+            }
+        })
+        .map_err(|e| {
+            IpcError::new(
+                codes::E_PARSE,
+                format!(
+                    "{source_host}: pack printed an unusable app name: {}",
+                    e.message
+                ),
+            )
+        })?;
+    Ok(name.to_string())
+}
+
 /// The longest `run` may take, and its default.
 pub const MAX_RUN_SECS: u64 = 600;
 pub const DEFAULT_RUN_SECS: u64 = 60;
@@ -1163,7 +1192,7 @@ pub async fn install(
                         format!("{}: pack printed no size", from.host),
                     )
                 })?;
-            let name = lines.next().unwrap_or("").to_string();
+            let name = checked_app_name(from.host, lines.next().unwrap_or(""))?;
             if size > MAX_INSTALL_BYTES {
                 return Err(IpcError::new(
                     codes::E_LIMIT,

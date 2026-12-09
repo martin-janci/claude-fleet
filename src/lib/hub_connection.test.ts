@@ -260,6 +260,26 @@ describe('when the link was lost (step 3.14)', () => {
     }
   });
 
+  it('Check for updates says what it found, a failure included (review w99-8)', async () => {
+    const { toasts } = await import('./toasts');
+    toasts.set([]);
+    hubConnection.set(hubTooNew);
+    render(HubConnectionBanner, { props: { hubUrl: null } });
+    inv().mockImplementation(async (cmd: string) => {
+      if (cmd === 'update_check') throw { code: 'E_NETWORK', message: 'offline' };
+      return null;
+    });
+    await fireEvent.click(screen.getByTestId('hub-update-app'));
+    await vi.waitFor(() => expect(get(toasts).some((t) => t.message.includes('Update check failed'))).toBe(true));
+    inv().mockImplementation(async (cmd: string) =>
+      cmd === 'update_check'
+        ? { status: 'up_to_date', installed: '1.2.3', install: 'none', version: null, download_url: null }
+        : null,
+    );
+    await fireEvent.click(screen.getByTestId('hub-update-app'));
+    await vi.waitFor(() => expect(get(toasts).some((t) => t.message === 'No newer version of this app yet')).toBe(true));
+  });
+
   it('a skew shows no loader', () => {
     hubConnection.set(hubTooNew);
     render(HubConnectionBanner, { props: { hubUrl: null } });

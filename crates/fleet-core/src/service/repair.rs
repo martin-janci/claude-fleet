@@ -365,6 +365,7 @@ if [ -n "$br" ]; then
   echo "branch_remote=$(yn git -C "$root" show-ref --verify --quiet "refs/remotes/origin/$br")"
 fi
 def="$(git -C "$root" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##')"
+if [ -z "$def" ]; then for c in main master; do if git -C "$root" show-ref --verify --quiet "refs/remotes/origin/$c"; then def="$c"; break; fi; done; fi
 [ -z "$def" ] && def="$(git -C "$root" rev-parse --abbrev-ref HEAD 2>/dev/null)"
 echo "default_branch=$def"
 if ! command -v tmux >/dev/null 2>&1; then

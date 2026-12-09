@@ -672,12 +672,23 @@ impl Store {
 
 /// Whether one directory is the other or contains it (string-wise, on
 /// absolute paths with `/` or `\` separators).
+/// Case-blind where the desktop's file system is (Windows, macOS), w78-4:
+/// `C:\work\app` and `c:\WORK\app\x` are one folder there.
 pub(crate) fn paths_overlap(a: &str, b: &str) -> bool {
-    fn norm(p: &str) -> String {
+    paths_overlap_with(a, b, crate::service::local_sync::local::CASE_INSENSITIVE)
+}
+
+fn paths_overlap_with(a: &str, b: &str, case_insensitive: bool) -> bool {
+    let norm = |p: &str| -> String {
         let p = p.replace('\\', "/");
         let p = p.trim_end_matches('/');
+        let p = if case_insensitive {
+            p.to_lowercase()
+        } else {
+            p.to_string()
+        };
         format!("{p}/")
-    }
+    };
     let (a, b) = (norm(a), norm(b));
     a.starts_with(&b) || b.starts_with(&a)
 }
@@ -685,6 +696,13 @@ pub(crate) fn paths_overlap(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlap_is_case_blind_where_the_file_system_is() {
+        assert!(paths_overlap_with(r"C:\work\app", r"c:\WORK\app\x", true));
+        assert!(!paths_overlap_with("/work/App", "/work/app/x", false));
+        assert!(!paths_overlap_with("/work/app", "/work/apple", true));
+    }
 
     fn new<'a>(key: &'a str, local: &'a str, ex: &'a [String]) -> NewLocalWorkspace<'a> {
         NewLocalWorkspace {

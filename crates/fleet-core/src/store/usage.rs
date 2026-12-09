@@ -3,6 +3,32 @@
 use super::*;
 
 impl Store {
+    /// Move `from`'s per-account spend rows onto `to`, adding into any day
+    /// `to` already has (review w17-6): a rotated API key is a new account
+    /// (its hash), and the day's spend must follow the profile so its daily
+    /// limit does not start again from $0.
+    pub fn merge_usage_daily_account(&self, from: &str, to: &str) -> Result<(), rusqlite::Error> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO usage_daily_account (day, account_uuid, model, backfill, input_tokens, \
+               output_tokens, cache_write_tokens, cache_read_tokens, cost_micros) \
+             SELECT day, ?2, model, backfill, input_tokens, output_tokens, cache_write_tokens, \
+               cache_read_tokens, cost_micros FROM usage_daily_account WHERE account_uuid = ?1 \
+             ON CONFLICT (day, account_uuid, model, backfill) DO UPDATE SET \
+               input_tokens = input_tokens + excluded.input_tokens, \
+               output_tokens = output_tokens + excluded.output_tokens, \
+               cache_write_tokens = cache_write_tokens + excluded.cache_write_tokens, \
+               cache_read_tokens = cache_read_tokens + excluded.cache_read_tokens, \
+               cost_micros = cost_micros + excluded.cost_micros",
+            rusqlite::params![from, to],
+        )?;
+        tx.execute(
+            "DELETE FROM usage_daily_account WHERE account_uuid = ?1",
+            [from],
+        )?;
+        tx.commit()
+    }
+
     /// Usage cursors of the live sessions on `host_alias` that have a Claude
     /// session id (migration 025), least recently updated first: a host's
     /// per-pass byte budget goes to the stalest sessions, and a session that
@@ -83,6 +109,38 @@ impl Store {
              usage_last_msg_id = ?3, usage_last_msg_usage = ?4, usage_backfill_until = ?6 \
              WHERE id = ?5",
             rusqlite::params![file, offset, last_id, last_usage, target_id, until],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// [`Self::inherit_usage_cursor`] for a `keep_source` move (review
+    /// w17-1): the source stays live and reads `[its offset, end)` of its own
+    /// file, the copied part's unread tail included, so the target starts
+    /// at the end of its copy, with no backfill and no last message, and
+    /// that tail is counted once.
+    pub fn start_usage_cursor_after_copy(
+        &self,
+        target_id: i64,
+        source_id: i64,
+        copied_bytes: i64,
+    ) -> Result<bool, rusqlite::Error> {
+        let claude_id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT claude_session_id FROM sessions WHERE id = ?1",
+                rusqlite::params![source_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(claude_id) = claude_id else {
+            return Ok(false);
+        };
+        let n = self.conn.execute(
+            "UPDATE sessions SET usage_source = ?1, usage_offset_bytes = ?2, \
+             usage_last_msg_id = NULL, usage_last_msg_usage = NULL, usage_backfill_until = 0 \
+             WHERE id = ?3",
+            rusqlite::params![format!("{claude_id}.jsonl"), copied_bytes.max(0), target_id],
         )?;
         Ok(n == 1)
     }
@@ -856,6 +914,14 @@ mod tests {
         // Capped at the copied prefix.
         assert!(s.inherit_usage_cursor(dst, src, 500).unwrap());
         assert_eq!(s.list_usage_cursors("b").unwrap()[0].offset_bytes, 500);
+        // Review w17-1: a kept source reads its own tail [900, 1000), so the
+        // target starts after the copy, with nothing carried.
+        assert!(s.start_usage_cursor_after_copy(dst, src, 1_000).unwrap());
+        let c = &s.list_usage_cursors("b").unwrap()[0];
+        assert_eq!(c.offset_bytes, 1_000);
+        assert_eq!(c.source.as_deref(), Some("uuid-m.jsonl"));
+        assert_eq!(c.last_msg_id, None);
+        assert!(!s.start_usage_cursor_after_copy(dst, 9_999, 1).unwrap());
         // The source was reading another file: start at the copied size.
         s.conn
             .execute(

@@ -747,6 +747,9 @@ pub fn backup(
     let data_dir = resolve_data_dir(opts, env);
     let db = existing_db(&data_dir)?;
     let dest = match to {
+        // A directory names where the backup goes, not the file (w76-8):
+        // the default name, with `--prefix`, inside it.
+        Some(p) if p.is_dir() => default_backup_path(&p, prefix, fleet_core::store::now_unix()),
         Some(p) => p,
         None => {
             let dir = data_dir.join("backups");
@@ -1959,6 +1962,41 @@ mod tests {
         let err = backup(&opts, &HashMap::new(), None, "../evil", false).unwrap_err();
         assert!(err.contains("--prefix"), "{err}");
         assert!(!dir.path().join("backups").exists());
+    }
+
+    /// w76-8: `--to DIR` writes the default name, with `--prefix`, inside it.
+    #[test]
+    fn backup_to_a_directory_takes_the_default_name_inside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(
+            fleet_core::store::Store::open_with_bus(
+                &dir.path().join("state.db"),
+                std::sync::Arc::new(fleet_core::events::NoopEventBus),
+            )
+            .unwrap(),
+        );
+        let out = tempfile::tempdir().unwrap();
+        let opts = HubOptions {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        backup(
+            &opts,
+            &HashMap::new(),
+            Some(out.path().to_path_buf()),
+            "nightly",
+            false,
+        )
+        .unwrap();
+        let names: Vec<String> = std::fs::read_dir(out.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 1, "{names:?}");
+        assert!(
+            names[0].starts_with("nightly-") && names[0].ends_with(".db"),
+            "{names:?}"
+        );
     }
 
     fn resolved(local_host: bool) -> Resolved {

@@ -109,7 +109,10 @@ pub fn login_for(
     let allowed = logins
         .into_iter()
         .filter(|l| {
+            // A login whose daily limit is spent would only be refused
+            // with E_ACCOUNT_LIMIT next (review w16-5).
             !forbidden.contains(&l.login.account_uuid)
+                && !account_limits::daily_spent(s, &l.login.account_uuid, now)
                 && !host.as_ref().is_some_and(|h| {
                     crate::service::login_health::is_signed_out(h, l.login.profile.as_deref())
                 })

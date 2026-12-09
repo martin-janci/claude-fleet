@@ -378,6 +378,17 @@ fn may_still_supply(store: &Mutex<Store>, caller: &Caller, session_id: i64) -> b
         if s.client_token_binding(c.id).ok().flatten() != Some(opened_as) {
             return false;
         }
+        // The upgrade refuses a readonly or answer device ("dictation types
+        // a prompt"); a device lowered to one since keeps no socket it
+        // already holds (review w08-1).
+        let full_now = s
+            .client_token_row(c.id)
+            .ok()
+            .flatten()
+            .is_some_and(|r| r.mode == "full");
+        if !full_now {
+            return false;
+        }
     }
     let Ok(scope) = caller.view_scope(&s) else {
         return false;

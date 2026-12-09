@@ -283,6 +283,19 @@ export const inboxCount = derived(
   },
 );
 
+/** The primary's own sessions that need you, whatever the fleet filter
+ *  shows: the fleet switcher's primary chip counts them as the extra fleets'
+ *  chips count theirs, so waits the filter hides are still seen (review
+ *  w90-2). The session term of `inboxCount` without its `showPrimary` gate. */
+export const primaryNeedsCount = derived(
+  [sessions, effectiveHostFilter, showBgAgents, effectiveScope, scopeOf, attentionIdleMinutes, attentionFacts, waitsOnMeOf],
+  ([$sessions, $host, $bg, $scope, $of, $idle, $facts, $mine]) => {
+    const scope = $scope === 'all' ? null : { id: $scope, of: $of };
+    const visible = $sessions.filter((s) => sessionVisible(s, $host, $bg, null, scope) && $mine(s));
+    return countNeedsYou(visible, { idleSecs: $idle * 60, now: Math.floor(Date.now() / 1000), facts: $facts });
+  },
+);
+
 /** The number the rail and the dock show: the Inbox count, or none when
  *  Settings › Appearance › Badge counts is Off (G4.6). */
 export const inboxBadge = derived([inboxCount, badgeCounts], ([$n, $pref]) => badgeNumber($n, $pref));

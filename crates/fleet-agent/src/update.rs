@@ -89,7 +89,14 @@ pub fn stable_binary(
 }
 
 /// The oneshot unit the timer starts.
-pub fn render_update_service(scope: &Scope, binary: &Path) -> Result<String, String> {
+/// `config_path` is the agent's config (`install --config`): the pass reads
+/// the hub and token from it, as the agent unit does (w76-1).
+pub fn render_update_service(
+    scope: &Scope,
+    binary: &Path,
+    config_path: &Path,
+) -> Result<String, String> {
+    let config = crate::install::unit_path(config_path, "the config")?;
     let bin = binary
         .to_str()
         .filter(|b| {
@@ -109,7 +116,7 @@ pub fn render_update_service(scope: &Scope, binary: &Path) -> Result<String, Str
          Type=oneshot\n\
          # The hub's update_now trigger, consumed: the path unit fires again only on a new one.\n\
          ExecStartPre=-/bin/rm -f %t/fleet-agent/update-now\n\
-         ExecStart={bin} update{user_flag}\n"
+         ExecStart={bin} update{user_flag} --config {config}\n"
     ))
 }
 
@@ -273,21 +280,35 @@ mod tests {
 
     #[test]
     fn the_timer_starts_one_pass_in_the_units_scope() {
-        let s = render_update_service(&Scope::User, Path::new("/home/u/.local/bin/fleet-agent"))
-            .unwrap();
+        let s = render_update_service(
+            &Scope::User,
+            Path::new("/home/u/.local/bin/fleet-agent"),
+            Path::new("/home/u/.config/fleet-agent/config.json"),
+        )
+        .unwrap();
         assert!(s.contains("Type=oneshot\n"));
-        assert!(s.contains("ExecStart=/home/u/.local/bin/fleet-agent update --user\n"));
+        assert!(s.contains(
+            "ExecStart=/home/u/.local/bin/fleet-agent update --user \
+             --config /home/u/.config/fleet-agent/config.json\n"
+        ));
+        // w76-1: an `install --config` elsewhere is the config the pass reads.
         let s = render_update_service(
             &Scope::System { run_as: "u".into() },
             Path::new("/usr/local/bin/fleet-agent"),
+            Path::new("/srv/agent/config.json"),
         )
         .unwrap();
-        assert!(s.contains("ExecStart=/usr/local/bin/fleet-agent update\n"));
+        assert!(s.contains(
+            "ExecStart=/usr/local/bin/fleet-agent update --config /srv/agent/config.json\n"
+        ));
         assert!(
             !s.contains("User="),
             "the system pass runs as root: it writes /opt and restarts the unit"
         );
-        assert!(render_update_service(&Scope::User, Path::new("/tmp/a b")).is_err());
+        assert!(
+            render_update_service(&Scope::User, Path::new("/tmp/a b"), Path::new("/c")).is_err()
+        );
+        assert!(render_update_service(&Scope::User, Path::new("/b"), Path::new("/c d")).is_err());
         assert!(render_update_timer().contains("OnUnitActiveSec=6h"));
         assert!(s.contains("ExecStartPre=-/bin/rm -f %t/fleet-agent/update-now\n"));
         let p = render_update_path();

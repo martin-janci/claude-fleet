@@ -205,7 +205,7 @@
       "tags": [],
       "unit": "usd",
       "value": "0",
-      "zero": "none"
+      "zero": "no limit"
     },
     {
       "ai": "suggest",
@@ -339,7 +339,7 @@
         "level": "none"
       },
       "default": "true",
-      "help": "A mission run asks its Claude worker to explore the code and to review its own changes through subagents, which keeps its own context for the work. Subagents never edit in parallel: they share the checkout.",
+      "help": "A mission run asks its Claude worker to explore the code and to review its own changes through subagents, which keeps its own context for the work. Subagents never edit in parallel: they share the checkout. Also for runs you start yourself, with the mission loop off.",
       "key": "orchestrator.run_subagents",
       "kind": {
         "type": "bool"
@@ -360,7 +360,7 @@
         "level": "none"
       },
       "default": "false",
-      "help": "A mission run's session compiles Rust through sccache when its host has it, so a fresh checkout's build reuses what earlier runs compiled. A host without sccache runs as before.",
+      "help": "A mission run's session compiles Rust through sccache when its host has it, so a fresh checkout's build reuses what earlier runs compiled. A host without sccache runs as before. Also for runs you start yourself, with the mission loop off.",
       "key": "orchestrator.build_cache",
       "kind": {
         "type": "bool"
@@ -542,7 +542,7 @@
         "level": "none"
       },
       "default": "24",
-      "help": "Control stops following a session it started or briefed once it is done, killed or its pull request merged, or after this long without a turn. Briefing it again follows it again.",
+      "help": "Control stops following a session it started or briefed once it is done, killed or its pull request merged, or after this long without a turn. Briefing it again follows it again. Past it, at Within your brief a prompt Control sends there asks you first.",
       "key": "control.follow_quiet_hours",
       "kind": {
         "max": 720,
@@ -1047,7 +1047,7 @@
         "level": "none"
       },
       "default": "{}",
-      "help": "Per-host folder that holds your repositories. A host with no entry uses this machine's default projects folder, then the layout default.",
+      "help": "Per-host folder that holds your repositories. The local host with no entry uses $CLAUDE_FLEET_PROJECTS_BASE when set; every other host the layout default.",
       "key": "projects.base_path",
       "kind": {
         "type": "path_map"
@@ -1662,11 +1662,11 @@
         "level": "none"
       },
       "default": "86400",
-      "help": "How old a host's recorded Claude version may be before the \"older than the fleet\" badge stops trusting it and shows nothing.",
+      "help": "How old a host's recorded Claude version may be before the \"older than the fleet\" badge stops trusting it and shows nothing. The hub re-reads versions every 6 hours, so at least 7 hours.",
       "key": "health.version_max_age_secs",
       "kind": {
         "max": 315360000,
-        "min": 0,
+        "min": 25200,
         "type": "secs"
       },
       "label": "Trust a host's Claude version for",
@@ -1777,7 +1777,7 @@
       "key": "health.hooks_silent_secs",
       "kind": {
         "max": 315360000,
-        "min": 0,
+        "min": 300,
         "type": "secs"
       },
       "label": "Hooks silent after",
@@ -2662,7 +2662,7 @@
         "level": "none"
       },
       "default": "21600",
-      "help": "How often the hub re-reads the release channel, and clients check again.",
+      "help": "How often the hub re-reads the release channel, and clients check again. Desktops check at most hourly and at least daily.",
       "key": "update.check_interval_secs",
       "kind": {
         "max": 315360000,
@@ -3797,7 +3797,7 @@
       "tags": [],
       "unit": "tokens",
       "value": "2000000",
-      "zero": "none"
+      "zero": "no calls"
     },
     {
       "ai": "suggest",
@@ -3919,7 +3919,7 @@
       ],
       "unit": "count",
       "value": "200",
-      "zero": "none"
+      "zero": "no calls"
     },
     {
       "ai": "suggest",
@@ -4288,7 +4288,7 @@
       "tags": [],
       "unit": "usd",
       "value": "0",
-      "zero": "none"
+      "zero": "no limit"
     },
     {
       "ai": "suggest",
@@ -4311,7 +4311,7 @@
       "tags": [],
       "unit": "usd",
       "value": "0",
-      "zero": "none"
+      "zero": "no limit"
     },
     {
       "ai": "suggest",
@@ -4810,11 +4810,7 @@
             },
             {
               "key": "gc.sweep_interval_secs",
-              "type": "field",
-              "when": {
-                "key": "gc.enabled",
-                "truthy": true
-              }
+              "type": "field"
             },
             {
               "key": "gc.external_lost_ttl_secs",
@@ -5060,19 +5056,11 @@
             },
             {
               "key": "accounts.pause_at",
-              "type": "field",
-              "when": {
-                "key": "usage.enabled",
-                "truthy": true
-              }
+              "type": "field"
             },
             {
               "key": "accounts.auto_switch",
-              "type": "field",
-              "when": {
-                "key": "usage.enabled",
-                "truthy": true
-              }
+              "type": "field"
             },
             {
               "key": "accounts.auto_switch_early",
@@ -5433,19 +5421,11 @@
                 },
                 {
                   "key": "orchestrator.run_subagents",
-                  "type": "field",
-                  "when": {
-                    "key": "orchestrator.enabled",
-                    "truthy": true
-                  }
+                  "type": "field"
                 },
                 {
                   "key": "orchestrator.build_cache",
-                  "type": "field",
-                  "when": {
-                    "key": "orchestrator.enabled",
-                    "truthy": true
-                  }
+                  "type": "field"
                 },
                 {
                   "key": "orchestrator.planner_reads",
@@ -5833,11 +5813,7 @@
             },
             {
               "key": "control.follow_quiet_hours",
-              "type": "field",
-              "when": {
-                "key": "control.react_to_events",
-                "truthy": true
-              }
+              "type": "field"
             },
             {
               "key": "control.journal",
@@ -8783,10 +8759,10 @@
             "text": "trusted",
             "when": "true"
           },
-          "confirm": "Its prompts will reach agents unmarked, and it will be able to change the company's orgs, devices and settings.",
+          "confirm": "Trust is the person's: every full device of theirs will be able to change fleet settings, orgs and devices, add hosts and accounts, and approve held calls, and their prompts will reach agents unmarked.",
           "default": false,
           "edit": "trusted",
-          "help": "Its prompts and messages reach agents unmarked, and it may change the company's orgs, devices and settings. Trust a device you type on, never an agent's.",
+          "help": "Trust is its person's: every full device of theirs may change fleet settings, orgs and devices, add hosts and install fleet-agent, add accounts and tracker credentials, and approve held calls, and their prompts reach agents unmarked. Trust a device you type on, never an agent's.",
           "id": "trusted",
           "label": "Trusted",
           "on_off": false,

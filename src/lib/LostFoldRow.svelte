@@ -76,12 +76,12 @@
     const ok = results.filter((x) => x.ok).length;
     const failed = results.filter((x) => !x.ok);
     if (failed.length === 0) {
-      push({ kind: 'success', message: `Restored ${ok} of ${results.length} sessions on ${host}.` });
+      push({ kind: 'success', message: `Restored ${ok} of ${results.length} session${results.length === 1 ? '' : 's'} on ${host}.` });
     } else {
       push({
         kind: 'warning',
         sticky: true,
-        message: `Restored ${ok} of ${results.length} sessions on ${host}. Failed: ${failed
+        message: `Restored ${ok} of ${results.length} session${results.length === 1 ? '' : 's'} on ${host}. Failed: ${failed
           .map((x) => `${x.tmux_name}: ${x.error ?? 'unknown error'}`)
           .join('; ')}`,
       });

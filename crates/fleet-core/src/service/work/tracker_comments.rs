@@ -119,7 +119,7 @@ pub async fn tracker_comments(
     let (cred, hidden) = {
         let s = lock(store)?;
         let hidden = match outbox_key(&item) {
-            Some(k) => s.posted_comment_ids(t.id, &k)?,
+            Some(k) => s.posted_comment_ids(t.id, &k, item.id)?,
             None => Default::default(),
         };
         (s.resolve_tracker_credential(t.id)?, hidden)
@@ -220,7 +220,7 @@ async fn read_extras(
         let item = s.get_work_item(plan.item_id?).ok()??;
         let t = s.get_tracker(item.tracker_id?).ok()??;
         let hidden = match outbox_key(&item) {
-            Some(k) => s.posted_comment_ids(t.id, &k).ok()?,
+            Some(k) => s.posted_comment_ids(t.id, &k, item.id).ok()?,
             None => Default::default(),
         };
         let cred = s.resolve_tracker_credential(t.id).ok()?;

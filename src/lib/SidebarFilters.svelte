@@ -360,7 +360,7 @@
           {/if}
           <nav class="hosts" aria-label="host filter">
             <FilterChipGroup
-              label={primaryNamed ? `Machine · ${primaryLabel}` : 'Machine'}
+              label={primaryNamed ? `Host · ${primaryLabel}` : 'Host'}
               swatch={primaryNamed ? primaryColor : undefined}
               value={$anchor && $anchor.fleet !== PRIMARY && $anchor.host !== null ? '' : $effectiveHostFilter}
               options={[
@@ -378,7 +378,7 @@
             />
             {#each extraFilterGroups.filter((g) => g.hosts.length > 0) as g (g.fleet.id)}
               <FilterChipGroup
-                label="Machine · {g.fleet.label}"
+                label="Host · {g.fleet.label}"
                 swatch={g.fleet.color}
                 value={$anchor?.fleet === g.fleet.id && $anchor.host !== null ? $anchor.host : ''}
                 options={g.hosts.map((h) => ({
@@ -611,7 +611,7 @@
       placeholder="Search sessions, projects…"
       searchTestid="sidebar-search"
       count={panelCount}
-      filtersTitle="Filter by machine, time, work and more"
+      filtersTitle="Filter by host, time, work and more"
       filtersTestid="filters-open"
       panelId="sidebar-filter-panel"
       panelLabel="Filters"

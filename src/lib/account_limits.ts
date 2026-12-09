@@ -8,7 +8,8 @@ import { modelFamily } from './attention';
 import { hosts } from './hosts';
 import { orgs, projectOrgId, sessionOrgOn } from './orgs';
 import { projects } from './projects';
-import { invokeCmd, type Result } from './result';
+import { invokeCmd, type IpcError, type Result } from './result';
+import { errorText } from './error_copy';
 import { formatResetShort, leftOfUsed } from './account_usage';
 
 /** Mirrors `account_limits::HostLogin`. */
@@ -131,6 +132,16 @@ export const waitingOut = writable<ReadonlyMap<number, number>>(new Map());
 
 export function waitOut(sessionId: number, resetsAt: number): void {
   waitingOut.update((m) => new Map(m).set(sessionId, resetsAt));
+}
+
+/** Take a "Wait until …" back (review w49-4): the row offers its switches again. */
+export function unwait(sessionId: number): void {
+  waitingOut.update((m) => {
+    if (!m.has(sessionId)) return m;
+    const next = new Map(m);
+    next.delete(sessionId);
+    return next;
+  });
 }
 
 /** The accounts a start of `project` on `hostAlias` may not use, as the
@@ -287,23 +298,40 @@ export function headroomForAccount(
 /** Bulk move (step 4.4): resume each session under the login with the most
  *  headroom on its host. Sessions already under the line stay put; the
  *  answer counts what moved, what had nowhere to go, and what failed. */
-export async function moveToHeadroom(
-  rows: readonly {
-    host_alias: string;
-    tmux_name: string;
-    claude_profile?: string | null;
-    account_uuid?: string | null;
-    project_id?: number | null;
-    org_id?: number | null;
-    launch_model?: string | null;
-  }[],
+export interface MoveRow {
+  host_alias: string;
+  tmux_name: string;
+  claude_profile?: string | null;
+  account_uuid?: string | null;
+  project_id?: number | null;
+  org_id?: number | null;
+  launch_model?: string | null;
+}
+
+/** What a bulk move did: the counts, and each row that failed with why
+ *  (review w35-5), so the caller can name it and keep it selected. */
+export interface MoveOutcome<R> {
+  moved: number;
+  stayed: number;
+  nowhere: number;
+  failed: number;
+  failures: { row: R; why: string }[];
+}
+
+function failOn<R>(out: MoveOutcome<R>, row: R, e: Pick<IpcError, 'code' | 'message' | 'details'>): void {
+  out.failed += 1;
+  out.failures.push({ row, why: errorText(e) });
+}
+
+export async function moveToHeadroom<R extends MoveRow>(
+  rows: readonly R[],
   restart: (host: string, name: string, profile: string) => Promise<Result<unknown>>,
-): Promise<{ moved: number; stayed: number; nowhere: number; failed: number }> {
-  const out = { moved: 0, stayed: 0, nowhere: 0, failed: 0 };
+): Promise<MoveOutcome<R>> {
+  const out: MoveOutcome<R> = { moved: 0, stayed: 0, nowhere: 0, failed: 0, failures: [] };
   for (const s of rows) {
     const r0 = await checkAccountHeadroom(s.host_alias, s.claude_profile ?? null, s.project_id, s.launch_model);
     if (!r0.ok) {
-      out.failed += 1;
+      failOn(out, s, r0.error);
       continue;
     }
     const h = headroomForAccount(r0.value, s.account_uuid, forbiddenOf(s));
@@ -318,7 +346,7 @@ export async function moveToHeadroom(
     }
     const r = await restart(s.host_alias, s.tmux_name, to.profile ?? '');
     if (r.ok) out.moved += 1;
-    else out.failed += 1;
+    else failOn(out, s, r.error);
   }
   return out;
 }
@@ -329,17 +357,17 @@ export async function moveToHeadroom(
  *  ({@link moveToHeadroom}). A session already on that account stays; one
  *  whose host has no login on it has nowhere to go. A picked account moves
  *  a session whether or not it is past the line: the person chose it. */
-export async function moveToAccount(
-  rows: Parameters<typeof moveToHeadroom>[0],
+export async function moveToAccount<R extends MoveRow>(
+  rows: readonly R[],
   accountUuid: string | null,
   restart: (host: string, name: string, profile: string) => Promise<Result<unknown>>,
-): Promise<{ moved: number; stayed: number; nowhere: number; failed: number }> {
+): Promise<MoveOutcome<R>> {
   if (accountUuid === null) return moveToHeadroom(rows, restart);
-  const out = { moved: 0, stayed: 0, nowhere: 0, failed: 0 };
+  const out: MoveOutcome<R> = { moved: 0, stayed: 0, nowhere: 0, failed: 0, failures: [] };
   for (const s of rows) {
     const r0 = await checkAccountHeadroom(s.host_alias, s.claude_profile ?? null, s.project_id, s.launch_model);
     if (!r0.ok) {
-      out.failed += 1;
+      failOn(out, s, r0.error);
       continue;
     }
     const h = headroomForAccount(r0.value, s.account_uuid);
@@ -356,7 +384,7 @@ export async function moveToAccount(
     }
     const r = await restart(s.host_alias, s.tmux_name, to.profile ?? '');
     if (r.ok) out.moved += 1;
-    else out.failed += 1;
+    else failOn(out, s, r.error);
   }
   return out;
 }

@@ -152,58 +152,73 @@ pub async fn spawn_review(
     // row id (multi-user M1, T5) — see there for why the source and not the
     // caller. No path states an owner by NAME any more.
     record_tmux_created(store, &source.host_alias, &review_name);
-    // 3. Register via per-host reconcile.
-    reconcile_one_host(store, ssh, &source.host_alias).await?;
+    // Steps 3-4 undo the pane when they fail, as `new_session` does (review
+    // w31-1): a review pane left running with no row, or an untagged row,
+    // is a second Claude in the owner's checkout nobody asked for.
+    let finished: Result<i64, IpcError> = async {
+        // 3. Register via per-host reconcile.
+        reconcile_one_host(store, ssh, &source.host_alias).await?;
 
-    // 4. Tag as review + capture id.
-    let review_id = {
-        let s = lock(store)?;
-        let row = s
-            .list_sessions_for_host(&source.host_alias)?
-            .into_iter()
-            .find(|r| r.tmux_name == review_name)
-            .ok_or_else(|| {
-                IpcError::new(codes::E_INTERNAL, "review session vanished after spawn")
-            })?;
-        s.set_session_kind(row.id, "review", Some(source.id))?;
-        // Not soft, as in `new_session`: a Codex pane on a row that says
-        // Claude would be resumed, read and answered as Claude's.
-        if agent.id() != crate::store::AGENT_CLAUDE {
-            s.set_new_session_agent(row.id, agent.id())?;
+        // 4. Tag as review + capture id.
+        let review_id = {
+            let s = lock(store)?;
+            let row = s
+                .list_sessions_for_host(&source.host_alias)?
+                .into_iter()
+                .find(|r| r.tmux_name == review_name)
+                .ok_or_else(|| {
+                    IpcError::new(codes::E_INTERNAL, "review session vanished after spawn")
+                })?;
+            s.set_session_kind(row.id, "review", Some(source.id))?;
+            // Not soft, as in `new_session`: a Codex pane on a row that says
+            // Claude would be resumed, read and answered as Claude's.
+            if agent.id() != crate::store::AGENT_CLAUDE {
+                s.set_new_session_agent(row.id, agent.id())?;
+            }
+            // The login the pane runs under, so a later restart or recreate
+            // keeps it instead of falling back to the host's own.
+            if launch.profile.is_some() {
+                store_start_launch(&s, row.id, &review_name, &launch)?;
+            }
+            // Ownership (multi-user M1, T5 / spec §4.3 invariant 6): a review
+            // inherits the SOURCE row's owner and visibility, never the caller's.
+            // A review runs Claude in the owner's worktree, on the owner's host,
+            // over the owner's work — if it belonged to whoever asked for it, a
+            // watcher would end up owning a session inside the owner's checkout,
+            // with a terminal and outside anything the owner could revoke. (The
+            // source row is the authority, so no `Caller` is needed; spawning a
+            // review of a session you do not own is refused at the gate, one
+            // layer up, because `spawn_review` is an `own` operation.)
+            //
+            // Hard failure, for `finalize_new_session`'s reason: a review of a
+            // private session that lands `unclaimed` is a row the owner cannot
+            // read and somebody else could claim. An unowned source leaves the
+            // review unclaimed too, which is the right answer, not an error.
+            s.claim_if_unclaimed(row.id, source.owner_person_id)?;
+            s.set_session_origin(
+                row.id,
+                &args
+                    .origin
+                    .clone()
+                    .unwrap_or_else(|| crate::store::SessionOrigin::person(source.owner_person_id)),
+            )?;
+            if let Some(id) = claude_id.as_deref() {
+                let _ = s.set_claude_session_id(row.id, id);
+            }
+            let _ = s.set_started_at(row.id, now_unix());
+            row.id
+        };
+        Ok(review_id)
+    }
+    .await;
+    if let Err(e) = &finished {
+        // `E_FORBIDDEN`: somebody claimed the row first; not ours to kill.
+        if e.code != codes::E_FORBIDDEN {
+            super::lifecycle::roll_back_start(store, &*tmux, &source.host_alias, &review_name)
+                .await;
         }
-        // The login the pane runs under, so a later restart or recreate
-        // keeps it instead of falling back to the host's own.
-        if launch.profile.is_some() {
-            store_start_launch(&s, row.id, &review_name, &launch)?;
-        }
-        // Ownership (multi-user M1, T5 / spec §4.3 invariant 6): a review
-        // inherits the SOURCE row's owner and visibility, never the caller's.
-        // A review runs Claude in the owner's worktree, on the owner's host,
-        // over the owner's work — if it belonged to whoever asked for it, a
-        // watcher would end up owning a session inside the owner's checkout,
-        // with a terminal and outside anything the owner could revoke. (The
-        // source row is the authority, so no `Caller` is needed; spawning a
-        // review of a session you do not own is refused at the gate, one
-        // layer up, because `spawn_review` is an `own` operation.)
-        //
-        // Hard failure, for `finalize_new_session`'s reason: a review of a
-        // private session that lands `unclaimed` is a row the owner cannot
-        // read and somebody else could claim. An unowned source leaves the
-        // review unclaimed too, which is the right answer, not an error.
-        s.claim_if_unclaimed(row.id, source.owner_person_id)?;
-        s.set_session_origin(
-            row.id,
-            &args
-                .origin
-                .clone()
-                .unwrap_or_else(|| crate::store::SessionOrigin::person(source.owner_person_id)),
-        )?;
-        if let Some(id) = claude_id.as_deref() {
-            let _ = s.set_claude_session_id(row.id, id);
-        }
-        let _ = s.set_started_at(row.id, now_unix());
-        row.id
-    };
+    }
+    let review_id = finished?;
 
     // 5. Seed the prompt once cl's REPL reads input (`seed`: never into a
     //    dialog, and resubmitted when its Enter is lost). Soft-fail: the

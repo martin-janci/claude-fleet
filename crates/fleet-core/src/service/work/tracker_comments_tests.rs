@@ -374,6 +374,11 @@ async fn a_comment_fleet_posted_is_shown_once_until_it_is_deleted_in_fleet() {
         let post = row.tracker_post.unwrap();
         assert_eq!(post.state, "done");
         assert!(post.url.unwrap().ends_with("focusedCommentId=20"));
+        // w39-3: a ticket moved since (a new key) still hides fleet's copy.
+        assert!(s
+            .posted_comment_ids(w.tracker, "OPS-40", w.item)
+            .unwrap()
+            .contains("20"));
     }
     let got = tracker_comments(&w.store, &OrgScope::All, "ABC-1", &w.net())
         .await
@@ -421,6 +426,36 @@ fn deleting_a_comment_cancels_its_pending_post() {
         .unwrap();
     assert_eq!(gone.tracker_post.unwrap().state, "pending");
     assert!(outbox(&w).is_empty(), "the pending post is cancelled");
+}
+
+/// w39-2: a post the drain is sending is not cancelled under it: its answer
+/// still settles the row with the tracker's id.
+#[test]
+fn deleting_a_comment_mid_send_keeps_its_post_to_settle() {
+    let w = jira(true);
+    let c = crate::service::work::local::comment(
+        &comment_args(w.item, Some(true)),
+        &w.store,
+        &OrgScope::All,
+        "desktop",
+        None,
+    )
+    .unwrap();
+    let id = outbox(&w)[0].id;
+    {
+        let s = w.store.lock().unwrap();
+        assert!(s.mark_tracker_write_sending(id).unwrap());
+        s.delete_comment(c.id, None, "desktop").unwrap();
+        assert!(s
+            .fail_pending_writes(w.tracker, "comment", "Post comments was turned off")
+            .unwrap()
+            .is_empty());
+        s.finish_tracker_write_as(id, Some("20"), None).unwrap();
+    }
+    let rows = outbox(&w);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, "done");
+    assert_eq!(rows[0].remote_id.as_deref(), Some("20"));
 }
 
 fn plan_for(w: &W) -> crate::service::trackers::tickets::StartPlan {

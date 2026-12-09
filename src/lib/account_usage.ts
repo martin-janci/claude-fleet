@@ -399,7 +399,8 @@ export function parseHostNotes(detail: string | null): HostNote[] {
   if (!detail) return [];
   const out: HostNote[] = [];
   for (const part of detail.split('; ')) {
-    const m = /^([^\s:;]+): (.+)$/.exec(part.trim());
+    // A profile's notes are labelled `mac (work)` (review w49-2).
+    const m = /^([^\s:;]+(?: \([^()\s:;]+\))?): (.+)$/.exec(part.trim());
     if (!m) continue;
     const [, host, text] = m;
     let problem: HostProblem;
@@ -435,6 +436,16 @@ export function httpHint(detail: string | null): string {
   if (code) return `HTTP ${code}`;
   if ((detail ?? '').startsWith('no HTTP response')) return 'no response';
   return '';
+}
+
+/** What to run for an expired login on `label` (`mac`, or `mac (work)` for
+ *  profile work): a profile signs in under its own config dir, since a
+ *  bare `claude /login` there signs in the host's own login (review w49-2). */
+export function loginAgainHint(label: string): string {
+  const profile = /^\S+ \(([^()\s]+)\)$/.exec(label)?.[1];
+  return profile
+    ? `Run CLAUDE_CONFIG_DIR=~/.claude-profiles/${profile} claude /login there, or press Sign in again under Hosts and profiles.`
+    : 'Run claude /login there.';
 }
 
 function hostFor(status: UsageStatus, notes: HostNote[], snapshot: AccountUsageSnapshot): string {
@@ -526,7 +537,7 @@ export function statusMessage(
         kind: 'login_expired',
         tone: 'alarm',
         glyph: 'key',
-        text: `Claude login expired on ${host} — usage can't be checked from it. Run claude /login there.`,
+        text: `Claude login expired on ${host} — usage can't be checked from it. ${loginAgainHint(host)}`,
       });
       break;
     case 'token_rejected':
@@ -595,7 +606,7 @@ export function statusMessage(
         let text: string | null;
         switch (n.problem) {
           case 'login_expired':
-            text = `Claude login expired on ${n.host}${tail} Run claude /login there.`;
+            text = `Claude login expired on ${n.host}${tail} ${loginAgainHint(n.host)}`;
             break;
           case 'token_rejected':
             text = `Anthropic rejected the Claude token on ${n.host}${tail}`;

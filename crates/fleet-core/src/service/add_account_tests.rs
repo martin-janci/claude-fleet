@@ -316,6 +316,17 @@ async fn rotating_a_key_keeps_the_profiles_daily_limit() {
     run(&a, &store, ssh.as_ref(), &tmux(&ssh), &anthropic_ok(), NOW)
         .await
         .unwrap();
+    // $19 spent today on the old key (review w17-6).
+    store
+        .lock()
+        .unwrap()
+        .conn_for_test()
+        .execute(
+            "INSERT INTO usage_daily_account (day, account_uuid, model, backfill, cost_micros) \
+             VALUES (?1, ?2, 'opus', 0, 19000000)",
+            rusqlite::params![NOW - NOW % 86_400, api_key_account_uuid(KEY)],
+        )
+        .unwrap();
     a.api_key = Some(KEY2.into());
     a.nickname = None;
     a.daily_limit_usd = None;
@@ -340,6 +351,18 @@ async fn rotating_a_key_keeps_the_profiles_daily_limit() {
         // No login lists the old key's account: it and its limit are gone.
         assert!(accounts.iter().all(|x| x.uuid != old));
         assert_eq!(daily_limit_usd(&s, &old), None);
+        // Its spend today moved to the new key's account (review w17-6).
+        let spent = |u: &str| -> i64 {
+            s.conn_for_test()
+                .query_row(
+                    "SELECT COALESCE(SUM(cost_micros), 0) FROM usage_daily_account \
+                     WHERE account_uuid = ?1",
+                    [u],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!((spent(&old), spent(&new)), (0, 19_000_000));
     }
     // An explicit limit on the rotation wins (0 = none).
     a.api_key = Some(KEY.into());

@@ -26,6 +26,7 @@
   } from './work_view';
   import WorkConflictNotice from './WorkConflictNotice.svelte';
   import { savedWithUndo } from './forms/form_frame';
+  import { pushError } from './toasts';
 
   let {
     task,
@@ -70,6 +71,14 @@
   // the hub refuses its NAME as free text (`group_value`).
   const PLACEABLE = new Set(['manual', 'rule', 'tracker', 'repo', 'key']);
   const DERIVED = new Set(['tracker', 'repo', 'key']);
+  /** What to send for a group: its id when it is a derived group's
+   *  (`repo:`, `tracker:`, `key:`), whatever its source, since a manual
+   *  placement into a derived group has a derived id and its label as free
+   *  text is refused (review w04-2). Else (a `label:` group) its label. */
+  const ID_SHAPE = /^(repo|tracker|key):/;
+  function sendFor(group: { id: string; label: string }): string {
+    return ID_SHAPE.test(group.id) ? group.id : group.label;
+  }
   type Option = { label: string; count: number; send: string };
   const groups = $derived.by(() => {
     const m = new Map<string, Option>();
@@ -82,7 +91,7 @@
         o.count += g.count ?? 0;
         if (derived) o.send = g.group.id;
       } else {
-        m.set(g.group.label, { label: g.group.label, count: g.count ?? 0, send: derived ? g.group.id : g.group.label });
+        m.set(g.group.label, { label: g.group.label, count: g.count ?? 0, send: sendFor(g.group) });
       }
     }
     return [...m.values()].sort((a, b) => a.label.localeCompare(b.label));
@@ -157,13 +166,17 @@
   // or back to where it would go by itself), over exactly the placement
   // this made.
   function offerUndo(now: WorkTask, group: string) {
-    const wasLabel = before.group?.source === 'manual' ? before.group.label : '';
+    const wasLabel = before.group?.source === 'manual' ? sendFor(before.group) : '';
     const wasNote = untrack(() => currentNote);
     const what = group === '' ? `${taskLabel(now)} is back where it goes by itself.` : `${taskLabel(now)} placed in ${group}.`;
     savedWithUndo(what, async () => {
       const r = await placeWork(now.task_id, wasLabel, now.placement_version ?? 0, wasNote);
       if (r.ok) ondone?.(r.value, wasLabel === '' ? null : wasNote);
-      else onreload?.();
+      else {
+        // Say so: the toast's Undo looked as if it worked (review w04-2).
+        pushError(r.error, 'Undo failed');
+        onreload?.();
+      }
     });
   }
 

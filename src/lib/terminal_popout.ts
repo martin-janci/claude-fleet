@@ -94,6 +94,17 @@ export async function popBackIn(target: PopoutTarget): Promise<Result<void>> {
   }
 }
 
+async function bringForward(): Promise<void> {
+  try {
+    const w = getCurrentWindow();
+    await w.unminimize().catch(() => {});
+    await w.show().catch(() => {});
+    await w.setFocus().catch(() => {});
+  } catch {
+    /* no window to bring forward (outside Tauri) */
+  }
+}
+
 /** The main window's half of Pop back in: `show` picks the session and its
  *  tab, then the window comes forward. Returns the unlisten. */
 export async function listenForPopBackIn(show: (req: PopBackIn) => void): Promise<UnlistenFn> {
@@ -103,13 +114,9 @@ export async function listenForPopBackIn(show: (req: PopBackIn) => void): Promis
     const shell = p.shell == null ? null : Number(p.shell);
     if (shell !== null && !(Number.isInteger(shell) && shell >= 1 && shell <= MAX_SHELL_TERMINALS)) return;
     show({ sessionId: p.sessionId, shell });
-    try {
-      void getCurrentWindow()
-        .setFocus()
-        .catch(() => {});
-    } catch {
-      /* no window to bring forward (outside Tauri) */
-    }
+    // Up from the dock or taskbar first: focus alone does nothing for a
+    // minimized window, and the terminal would just disappear (review w50-2).
+    void bringForward();
   });
 }
 

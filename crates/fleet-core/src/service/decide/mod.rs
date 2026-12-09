@@ -1368,10 +1368,12 @@ pub fn health(s: &Store, now: i64) -> Option<DecideHealth> {
         RunScope::Live,
     )
     .ok()?;
+    // The gate's own predicate (review w75-3): live and benchmark together,
+    // and a 0 budget is spent from the start (no calls), not "no limit".
     let (used, _) = s
-        .decision_usage_since(PROVIDER_JEV, day_start(now), RunScope::Live)
+        .decision_usage_since(PROVIDER_JEV, day_start(now), RunScope::All)
         .ok()?;
-    let budget_spent = cfg.daily_token_budget > 0 && used >= cfg.daily_token_budget;
+    let budget_spent = used >= cfg.daily_token_budget;
     let mut h = health_of(enabled, modes, &stats, breaker.open, budget_spent);
     h.week = s.decision_stats(now - WEEK_SECS).ok().map(|w| week_of(&w));
     Some(h)

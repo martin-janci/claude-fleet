@@ -530,3 +530,43 @@ async fn a_job_that_already_queued_an_action_is_done_not_rerun() {
         other => panic!("{other:?}"),
     }
 }
+
+struct FailingPoller(Arc<AtomicUsize>);
+
+#[async_trait::async_trait]
+impl AgentPoller for FailingPoller {
+    async fn poll(
+        &self,
+        _rule: &AgentRuleRow,
+        _cursor: Option<&AgentCursorRow>,
+        _now: i64,
+    ) -> Result<Polled, String> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Err("gh: HTTP 403".into())
+    }
+}
+
+/// w72-1: a failing poll waits its interval like a good one, instead of
+/// running again on every reconcile tick.
+#[tokio::test]
+async fn a_failed_poll_waits_its_interval() {
+    let (st, _) = store_with_rule(None);
+    let polls = Arc::new(AtomicUsize::new(0));
+    let reg = Registry {
+        agents: vec![AgentImpl {
+            name: "review",
+            poller: Some(Box::new(FailingPoller(Arc::clone(&polls)))),
+            runner: None,
+            executor: None,
+        }],
+    };
+    poll_with(&st, &reg, NOW).await;
+    poll_with(&st, &reg, NOW + 20).await;
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        1,
+        "not again inside the interval"
+    );
+    poll_with(&st, &reg, NOW + 300).await;
+    assert_eq!(polls.load(Ordering::SeqCst), 2, "again once it is due");
+}

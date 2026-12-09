@@ -168,6 +168,9 @@ describe('search and the page tree', () => {
 describe('formatting', () => {
   it('formats by column type', () => {
     expect(formatCell('usd_micros', 12_340_000)).toBe('$12.34');
+    // One money rule (w57-3): grouped whole dollars from $100, <$0.01 under a cent.
+    expect(formatCell('usd_micros', 12_345_670_000)).toBe('$12,346');
+    expect(formatCell('usd_micros', 3_000)).toBe('<$0.01');
     expect(formatCell('tokens', 1_500_000)).toBe('1.5M');
     expect(formatCell('tokens', 42_000)).toBe('42.0k');
     // Review w30-2: the unit is chosen on the rounded value, and there is one above M.

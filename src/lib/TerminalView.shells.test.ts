@@ -1,6 +1,6 @@
 // Shell terminals (redesign step 5.3): the strip in the new layout, one pty
 // id per terminal, Split, Close, and the ⌥⌘T / ⌘` chords.
-import { render, screen, fireEvent } from '@testing-library/svelte';
+import { render, screen, fireEvent, waitFor } from '@testing-library/svelte';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { tick } from 'svelte';
 
@@ -437,11 +437,12 @@ describe('a shell closed elsewhere (review w12-1)', () => {
     expect(opens()).toHaveLength(1);
     expect(calls('pty_open')).toHaveLength(1);
     open = [];
-    await new Promise((r) => setTimeout(r, 900));
+    // Up to ~850 ms of drain poll plus reconnect delay: wait for the outcome,
+    // not a fixed 900 ms (review w68-7).
+    await waitFor(() => expect(screen.getByTestId('terminal-open-error').textContent).toContain('This terminal was closed'), { timeout: 3000 });
     await settle();
     expect(opens()).toHaveLength(1);
     expect(calls('pty_open')).toHaveLength(1);
-    expect(screen.getByTestId('terminal-open-error').textContent).toContain('This terminal was closed');
   });
 
   it('the main pane drops the tab and goes back to the agent', async () => {
@@ -454,10 +455,9 @@ describe('a shell closed elsewhere (review w12-1)', () => {
     await settle();
     const before = opens().length;
     open = [];
-    await new Promise((r) => setTimeout(r, 900));
+    await waitFor(() => expect(screen.queryByTestId('terminal-tab-1')).toBeNull(), { timeout: 3000 });
     await settle();
     expect(opens()).toHaveLength(before);
-    expect(screen.queryByTestId('terminal-tab-1')).toBeNull();
     expect(calls('pty_open').map((c) => args(c)).at(-1)).toMatchObject({ id: 'agent' });
   });
 });

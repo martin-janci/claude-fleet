@@ -1023,7 +1023,7 @@ pub const SPECS: &[Spec] = &[
         "What every routine's runs together may spend in one UTC day. Once they have spent it no routine starts a run, Run now included, until the next day. A run already going finishes.",
     )
     .unit(Unit::Usd)
-    .zero("none"),
+    .zero("no limit"),
     Spec::new(
         ROUTINES_BACKOFF_ON_NO_CHANGE,
         "false",
@@ -1074,7 +1074,7 @@ pub const SPECS: &[Spec] = &[
         "true",
         Kind::Bool,
         "Workers use subagents",
-        "A mission run asks its Claude worker to explore the code and to review its own changes through subagents, which keeps its own context for the work. Subagents never edit in parallel: they share the checkout.",
+        "A mission run asks its Claude worker to explore the code and to review its own changes through subagents, which keeps its own context for the work. Subagents never edit in parallel: they share the checkout. Also for runs you start yourself, with the mission loop off.",
     )
     .tags(&[Tag::Experimental]),
     Spec::new(
@@ -1082,7 +1082,7 @@ pub const SPECS: &[Spec] = &[
         "false",
         Kind::Bool,
         "Workers share a build cache",
-        "A mission run's session compiles Rust through sccache when its host has it, so a fresh checkout's build reuses what earlier runs compiled. A host without sccache runs as before.",
+        "A mission run's session compiles Rust through sccache when its host has it, so a fresh checkout's build reuses what earlier runs compiled. A host without sccache runs as before. Also for runs you start yourself, with the mission loop off.",
     )
     .tags(&[Tag::Experimental]),
     Spec::new(
@@ -1151,7 +1151,7 @@ pub const SPECS: &[Spec] = &[
         "24",
         Kind::Int { min: 1, max: 720 },
         "Stop following after",
-        "Control stops following a session it started or briefed once it is done, killed or its pull request merged, or after this long without a turn. Briefing it again follows it again.",
+        "Control stops following a session it started or briefed once it is done, killed or its pull request merged, or after this long without a turn. Briefing it again follows it again. Past it, at Within your brief a prompt Control sends there asks you first.",
     )
     .unit(Unit::Hours)
     .tags(&[Tag::Advanced]),
@@ -1349,7 +1349,7 @@ pub const SPECS: &[Spec] = &[
         "{}",
         Kind::PathMap,
         "Projects roots",
-        "Per-host folder that holds your repositories. A host with no entry uses this machine's default projects folder, then the layout default.",
+        "Per-host folder that holds your repositories. The local host with no entry uses $CLAUDE_FLEET_PROJECTS_BASE when set; every other host the layout default.",
     ),
     Spec::new(
         PROJECTS_LAYOUT,
@@ -1606,9 +1606,9 @@ pub const SPECS: &[Spec] = &[
     Spec::new(
         HEALTH_VERSION_MAX_AGE_SECS,
         "86400",
-        Kind::Secs,
+        Kind::SecsMin(crate::service::sessions::VERSIONS_REFRESH_SECS as u64 + 3600),
         "Trust a host's Claude version for",
-        "How old a host's recorded Claude version may be before the \"older than the fleet\" badge stops trusting it and shows nothing.",
+        "How old a host's recorded Claude version may be before the \"older than the fleet\" badge stops trusting it and shows nothing. The hub re-reads versions every 6 hours, so at least 7 hours.",
     )
     .unit(Unit::Hours)
     .tags(&[Tag::Advanced]),
@@ -1649,7 +1649,7 @@ pub const SPECS: &[Spec] = &[
     Spec::new(
         HEALTH_HOOKS_SILENT_SECS,
         "3600",
-        Kind::Secs,
+        Kind::SecsMin(300),
         "Hooks silent after",
         "How long a reachable host with a working session (or a turn in that time) may send no hook before it reads as hooks silent. Idle and failed sessions call no hooks, so they do not count.",
     )
@@ -1981,7 +1981,7 @@ pub const SPECS: &[Spec] = &[
         "21600",
         Kind::SecsMin(UPDATE_CHECK_INTERVAL_MIN_SECS),
         "Update check interval",
-        "How often the hub re-reads the release channel, and clients check again.",
+        "How often the hub re-reads the release channel, and clients check again. Desktops check at most hourly and at least daily.",
     )
     .unit(Unit::Hours),
     Spec::new(
@@ -2281,7 +2281,7 @@ pub const SPECS: &[Spec] = &[
         "Input tokens the decision model may be sent per UTC day. At $0.042 per million, the default is under $0.09 a day.",
     )
     .unit(Unit::Tokens)
-    .zero("none"),
+    .zero("no calls"),
     Spec::new(
         DECIDE_JEV_MODEL,
         "jev-1.13.0",
@@ -2327,7 +2327,7 @@ pub const SPECS: &[Spec] = &[
     )
     .unit(Unit::Count)
     .tags(&[Tag::Experimental, Tag::Advanced])
-    .zero("none"),
+    .zero("no calls"),
     Spec::new(
         DECIDE_RETENTION_DAYS,
         "90",
@@ -2477,7 +2477,7 @@ pub const SPECS: &[Spec] = &[
         "Estimated spend an org's sessions may reach in one UTC day before fleet warns. Each org can set its own. Fleet only warns; it never stops a session.",
     )
     .unit(Unit::Usd)
-    .zero("none")
+    .zero("no limit")
     .per_org(),
     Spec::new(
         BUDGET_ORG_MONTHLY_USD,
@@ -2490,7 +2490,7 @@ pub const SPECS: &[Spec] = &[
         "Estimated spend an org's sessions may reach in one calendar month (UTC) before fleet warns. Each org can set its own. Fleet only warns; it never stops a session.",
     )
     .unit(Unit::Usd)
-    .zero("none")
+    .zero("no limit")
     .per_org(),
     Spec::new(
         NOTIFY_DESKTOP,

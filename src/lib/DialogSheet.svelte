@@ -140,7 +140,9 @@
 </Modal>
 
 <style>
-  footer [data-shortcut]::after { content: ' ' attr(data-shortcut); opacity: 0.7; font-size: 0.9em; }
+  footer [data-shortcut]::after { content: ' ' attr(data-shortcut); content: ' ' attr(data-shortcut) / ''; opacity: 0.7; font-size: 0.9em; }
+  /* Full strength on the filled primary (review w42-2). */
+  footer .btn--primary[data-shortcut]::after { opacity: 1; }
   footer :global(.btn-loader) {
     margin-right: 0.35em;
     vertical-align: -1px;

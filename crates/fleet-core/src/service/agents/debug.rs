@@ -26,16 +26,20 @@ pub struct PollError {
 static POLL_ERRORS: Mutex<Option<HashMap<i64, PollError>>> = Mutex::new(None);
 
 /// Record that rule `rule_id`'s poll failed at `at`.
-pub fn poll_failed(rule_id: i64, at: i64, message: &str) {
-    if let Ok(mut m) = POLL_ERRORS.lock() {
-        m.get_or_insert_with(HashMap::new).insert(
-            rule_id,
-            PollError {
-                at,
-                message: message.to_string(),
-            },
-        );
-    }
+/// Returns whether this failure is news: the rule's last poll did not fail
+/// with the same message.
+pub fn poll_failed(rule_id: i64, at: i64, message: &str) -> bool {
+    let Ok(mut m) = POLL_ERRORS.lock() else {
+        return true;
+    };
+    let prev = m.get_or_insert_with(HashMap::new).insert(
+        rule_id,
+        PollError {
+            at,
+            message: message.to_string(),
+        },
+    );
+    prev.is_none_or(|p| p.message != message)
 }
 
 /// Rule `rule_id` polled: its last failure is history.

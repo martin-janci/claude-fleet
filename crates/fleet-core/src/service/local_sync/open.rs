@@ -105,8 +105,55 @@ pub fn open(app: OpenApp, path: &str) -> Result<(), IpcError> {
         ));
     }
     let os = Os::current();
-    let (program, args) = command_for(app, path, os)?;
+    let (mut program, args) = command_for(app, path, os)?;
+    if app == OpenApp::Terminal && os == Os::Linux {
+        let terminal = std::env::var("TERMINAL").ok();
+        program = linux_terminal(terminal.as_deref(), &on_path);
+    }
     spawn_detached(&program, &args, Some(path), app, os)
+}
+
+/// The terminal to open on Linux (w80-4): `x-terminal-emulator` is Debian's
+/// alternatives name, which Fedora, Arch, openSUSE and NixOS lack. `$TERMINAL`
+/// first, then the common ones; each opens in the child's working directory.
+/// Falls back to `x-terminal-emulator`, so a miss says what it always said.
+pub(crate) fn linux_terminal(terminal: Option<&str>, on_path: &dyn Fn(&str) -> bool) -> String {
+    const KNOWN: &[&str] = &[
+        "x-terminal-emulator",
+        "xdg-terminal-exec",
+        "gnome-terminal",
+        "ptyxis",
+        "konsole",
+        "xfce4-terminal",
+        "kitty",
+        "alacritty",
+        "wezterm",
+        "xterm",
+    ];
+    terminal
+        .filter(|t| !t.is_empty() && !t.contains(char::is_whitespace) && on_path(t))
+        .or_else(|| KNOWN.iter().copied().find(|t| on_path(t)))
+        .unwrap_or("x-terminal-emulator")
+        .to_string()
+}
+
+/// `name` is an executable file in a `$PATH` directory.
+fn on_path(name: &str) -> bool {
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path).any(|d| {
+        let f = d.join(name);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(&f).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        }
+        #[cfg(not(unix))]
+        {
+            f.is_file()
+        }
+    })
 }
 
 /// Start `program` without waiting for it, in `cwd` when given; a missing
@@ -149,6 +196,21 @@ pub(crate) fn spawn_detached(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_linux_without_debian_alternatives_finds_its_terminal() {
+        let only = |have: &'static [&'static str]| move |n: &str| have.contains(&n);
+        assert_eq!(linux_terminal(None, &only(&["konsole"])), "konsole");
+        assert_eq!(
+            linux_terminal(Some("kitty"), &only(&["kitty", "x-terminal-emulator"])),
+            "kitty"
+        );
+        assert_eq!(
+            linux_terminal(Some("nope"), &only(&["x-terminal-emulator"])),
+            "x-terminal-emulator"
+        );
+        assert_eq!(linux_terminal(None, &only(&[])), "x-terminal-emulator");
+    }
 
     #[test]
     fn every_app_has_a_program_on_every_os() {

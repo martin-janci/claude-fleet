@@ -234,19 +234,11 @@
             },
             {
               "type": "field",
-              "key": "orchestrator.run_subagents",
-              "when": {
-                "key": "orchestrator.enabled",
-                "truthy": true
-              }
+              "key": "orchestrator.run_subagents"
             },
             {
               "type": "field",
-              "key": "orchestrator.build_cache",
-              "when": {
-                "key": "orchestrator.enabled",
-                "truthy": true
-              }
+              "key": "orchestrator.build_cache"
             },
             {
               "type": "field",

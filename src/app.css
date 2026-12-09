@@ -527,8 +527,16 @@ html, body, #app {
    `formKeys` dialogs set `data-shortcut` from `submitHint`, as DialogSheet does. */
 button[data-shortcut]::after {
   content: ' ' attr(data-shortcut);
+  /* Out of the accessible name: `aria-keyshortcuts` already says it (review
+     w42-2). An engine without alt text keeps the line above. */
+  content: ' ' attr(data-shortcut) / '';
   opacity: 0.7;
   font-size: 0.9em;
+}
+/* On a filled primary, 0.7 falls under 4.5:1 (review w42-2). */
+.btn--primary[data-shortcut]::after,
+button.primary[data-shortcut]::after {
+  opacity: 1;
 }
 
 /* Visually hidden, still read by screen readers. A component with its own

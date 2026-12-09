@@ -156,7 +156,7 @@ describe('NewTaskDialog', () => {
       await type('new-task-notes', 'Sums drift; round at the end.');
       await fireEvent.blur(screen.getByTestId('new-task-notes'));
       await waitFor(() => expect(titleValue()).toBe('Round totals once'));
-      expect(calls('draft_task_title')[0][1]).toEqual({ args: { notes: 'Sums drift; round at the end.' } });
+      expect(calls('draft_task_title')[0][1]).toEqual({ args: { notes: 'Sums drift; round at the end.', project_id: null } });
       expect(screen.getByTestId('new-task-drafted').textContent).toMatch(/Drafted.*by haiku on mercury/);
       // Leaving the same notes again does not spend a second call.
       await fireEvent.blur(screen.getByTestId('new-task-notes'));

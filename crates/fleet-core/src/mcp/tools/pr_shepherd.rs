@@ -53,8 +53,8 @@ fn shepherd_writer(caller: &Caller) -> Result<(), McpError> {
         "E_FORBIDDEN",
         format!(
             "this device may read the shepherd's rules; to change them, the hub's \
-             operator trusts it (a full device): fleet-hub client trust {}",
-            caller.client.as_ref().map_or("<name>", |c| c.name.as_str())
+             operator trusts it (a full device): {}",
+            super::fleet::trust_command(caller)
         ),
         None,
     ))

@@ -22,7 +22,7 @@ it.
 | **No projects found** | The projects base is empty, does not exist, or uses a different layout | Set this machine's projects base and layout in **Settings → Projects**, then click **Save & rescan**. With no base set, `CLAUDE_FLEET_PROJECTS_BASE` and then `~/projects/github.com` are used. (`E_FLEET_PROJECTS_BASE`) |
 | A host or session is in a known broken state (out-of-date fleet files, a missing or wrong fleet entry in the host's `~/.claude.json`, a session stuck on a prompt), or the host chip shows a count | Autofix found it; a safe fix may already have run, or the fix waits for you | Check **Needs you → Problems & fixes**: each finding says what is wrong, what its fix runs and whether it was tried. Apply or dismiss it there. |
 | Session **won't attach** / appears as a ghost | The underlying tmux session has been destroyed | Use **Recreate** to replace the session, or **Dismiss** to remove the ghost entry. |
-| **Every** session on one host turned into a ghost | The host rebooted or its tmux server restarted | See [tmux server restarted](#a-hosts-tmux-server-restarted-all-sessions-become-ghosts). Recreate before the next pass removes the rows. |
+| **Every** session on one host turned into a ghost | The host rebooted or its tmux server restarted | See [tmux server restarted](#a-hosts-tmux-server-restarted-all-sessions-become-ghosts). Rows with a conversation are kept for `sessions.lost_ttl_secs` (14 days) and resumed on their own while `recovery.auto_restore` is on (the default); wait for that before recreating by hand. |
 | Hosts **offline** right after the laptop wakes | SSH ControlMasters went stale during sleep | Wait one or two reconcile passes, or click **Re-probe**. See [after sleep / wake](#after-laptop-sleep--wake). |
 | Sidebar looks **stale** | Cache-first `list_sessions` inside the reconcile interval | Click **Refresh** (forced pass). See [reconcile tick](#the-reconcile-tick-reconcileinterval_secs-and-refresh). |
 | Need logs / reporting a bug | n/a | **Settings → Error reports → Copy diagnostics**; logs under `<app data>/logs/`. See [Logs](#logs-where-they-live-and-how-to-raise-verbosity). |
@@ -77,10 +77,12 @@ such as `/usr/local/bin`.
 
 ### Provisioning failed (`E_PROVISION`)
 
-Provisioning writes four things to the remote host: the fleet-control skill
+Provisioning writes, among other things (the full list is the [who owns
+what on a host](hub.md) table): the fleet-control skill
 (`~/.claude/skills/claude-fleet-control/SKILL.md`), the fleet-friendly-name
-skill, a managed block in `~/.claude/CLAUDE.md`, and a merged
-`~/.claude.json` with the MCP server entry. A backup of the original
+skill, the fleet-prompt-suggestion plugin, a managed block in
+`~/.claude/CLAUDE.md`, the hook entries in `~/.claude/settings.json`, and a
+merged `~/.claude.json` with the MCP server entry. A backup of the original
 `~/.claude.json` is written to `~/.claude.json.fleet-bak` before any changes.
 
 If provisioning fails, the per-host result contains a `detail` field describing
@@ -104,7 +106,8 @@ A hub with a public URL writes that URL's `/hook` into every host's hooks, so
 a hub whose public name resolves to a private address — an in-cluster ingress,
 a split-horizon DNS name, a VPN address — has every http hook on such a host
 dropped: `Stop`, `UserPromptSubmit`, `SessionEnd`, `PostToolUse`,
-`Notification`, `PreCompact`, `PostCompact` and `StopFailure`. The session
+`Notification`, `PreCompact`, `PostCompact`, `StopFailure` and
+`SubagentStart`. The session
 then changes state only when reconcile reads its pane, `hooks_silent` turns
 true in `fleet_health`, and `safe_kill_session` never finalizes. The
 `SessionStart` hook is a `curl` command and still arrives, and so does the MCP
@@ -376,25 +379,33 @@ Re-attach the terminal view if it froze during sleep.
 If a host reboots or its tmux server is killed (`tmux kill-server`, OOM),
 every session on it disappears from `tmux ls`. On the next reconcile pass
 claude-fleet marks each of those rows `ghost` and stamps `lost_at`; the
-sidebar shows them as ghosts. A ghost that is **still** missing on the following pass is removed
-from the database. Worktrees, files and Claude's own transcripts on the host
-are not touched either way.
+sidebar shows them as ghosts. Worktrees, files and Claude's own transcripts
+on the host are not touched.
 
-To recover:
+How long a ghost stays depends on why it was lost:
 
-- **While the row is still a ghost:** use **Recreate**. It starts a new tmux
-  session with the same name in the same worktree and resumes the recorded
-  Claude conversation (`claude --resume <id>`) when the row has one.
-  **Dismiss** removes a ghost you do not want back.
+- **A reboot or a lost tmux server, for a row with a conversation:** the row
+  is kept for `sessions.lost_ttl_secs` (14 days by default), counted from
+  `lost_at`. With `recovery.auto_restore` on (the default) the fleet resumes
+  it by itself once the host answers again; nothing needs doing.
+- **Any other ghost** (no recorded conversation, or a session that simply
+  went missing) is removed no sooner than five minutes after it was lost.
+
+To recover by hand:
+
+- **While the row is a ghost:** use **Recreate** (or **Restart**, which
+  revives such a row itself). It starts a new tmux session with the same
+  name in the same worktree and resumes the recorded Claude conversation
+  (`claude --resume <id>`) when the row has one. With auto-restore on, give
+  it a few minutes first so the two do not race. **Dismiss** removes a ghost
+  you do not want back.
 - **After the row is gone:** start a new session on the same project/worktree
   and resume inside Claude with `/resume` (or `claude --resume <id>`).
 - If Recreate fails with `E_TMUX`, check that tmux works on the host
   (`ssh <alias> tmux ls`; "no server running" is fine, since Recreate starts
   one).
 
-To keep ghosts around longer before removal, raise
-`reconcile.interval_secs`. Removal happens on the pass after the ghosting
-pass.
+To keep lost rows longer, raise `sessions.lost_ttl_secs`.
 
 ### Producing a diagnostics bundle for a bug report
 

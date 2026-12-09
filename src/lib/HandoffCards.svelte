@@ -316,7 +316,8 @@
     const tray = head?.closest<HTMLElement>('[data-testid="conv-composer-above"]');
     if (!head || !tray) return;
     const top = head.getBoundingClientRect().top - tray.getBoundingClientRect().top + tray.scrollTop;
-    tray.scrollTo?.({ top: Math.max(0, top - 4), behavior: 'smooth' });
+    // Smooth only at full motion (review w42-7).
+    tray.scrollTo?.({ top: Math.max(0, top - 4), behavior: $effectiveMotion === 'full' ? 'smooth' : 'auto' });
   }
 
   function minutesLeft(h: ControlHandoff): number {

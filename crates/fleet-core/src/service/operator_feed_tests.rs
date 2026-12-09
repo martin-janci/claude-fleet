@@ -40,6 +40,38 @@ const CFG: FeedConfig = FeedConfig {
     min_interval_secs: 60,
 };
 
+/// Review w82-2: while auto-restore is on, a session lost to a reboot is a
+/// routine line that says fleet brings it back; a kill or a missing pane,
+/// or auto-restore off, stays urgent.
+#[test]
+fn a_loss_auto_restore_brings_back_is_not_urgent() {
+    let mut on = vec![
+        ev(1, 2, 100, "lost", Some("host_reboot")),
+        ev(2, 3, 100, "lost", Some("killed")),
+    ];
+    mark_lost_coming_back(&mut on, true);
+    let lines = session_lines(&on, 100);
+    assert!(
+        lines[0]
+            .text
+            .ends_with("fleet brings it back automatically"),
+        "{}",
+        lines[0].text
+    );
+    assert!(!classify(&on[0].kind, on[0].detail.as_deref())
+        .unwrap()
+        .needs_control());
+    assert!(classify(&on[1].kind, on[1].detail.as_deref())
+        .unwrap()
+        .needs_control());
+    let mut off = vec![ev(1, 2, 100, "lost", Some("host_reboot"))];
+    mark_lost_coming_back(&mut off, false);
+    assert_eq!(
+        classify(&off[0].kind, off[0].detail.as_deref()),
+        Some(What::Lost("host_reboot".into()))
+    );
+}
+
 #[test]
 fn each_reported_kind_is_classified_and_the_rest_are_not() {
     assert_eq!(
@@ -377,7 +409,9 @@ async fn changes_inside_the_interval_wait_and_go_out_together() {
     run_with(&w.store, &fake, &CFG, now).await;
     event(&w, w.child, "stuck", Some("press_enter"));
     assert!(run_with(&w.store, &fake, &CFG, now).await.sent);
-    event(&w, w.child, "lost", Some("process_died"));
+    // A loss auto-restore brings back is routine (review w82-2): one it
+    // does not is what goes out.
+    event(&w, w.child, "lost", Some("missing"));
     let r = run_with(&w.store, &fake, &CFG, now + 10).await;
     assert_eq!(r.held, Some("min_interval"));
     event(&w, w.child, "auto_restored", Some("process_died"));

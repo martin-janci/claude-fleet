@@ -1965,6 +1965,22 @@ impl Store {
         // (review w13-2).
         super::forms::cancel_pending_forms_in(&tx, &[id], now_unix())?;
         Store::release_pr_openers_in(&tx, &[id])?;
+        // The controller record is kept by (host, name): a later session of
+        // that name, anyone's, would inherit it (review w02-3).
+        let is_controller: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sessions s \
+               JOIN settings h ON h.key = 'controller.host' AND h.value = s.host_alias \
+               JOIN settings t ON t.key = 'controller.tmux' AND t.value = s.tmux_name \
+               WHERE s.id = ?1)",
+            rusqlite::params![id],
+            |r| r.get(0),
+        )?;
+        if is_controller {
+            tx.execute(
+                "DELETE FROM settings WHERE key IN ('controller.host', 'controller.tmux')",
+                [],
+            )?;
+        }
         tx.execute("DELETE FROM sessions WHERE id=?1", rusqlite::params![id])?;
         tx.commit()?;
         self.form_notify.notify_waiters();

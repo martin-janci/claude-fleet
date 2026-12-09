@@ -710,7 +710,8 @@
     background: var(--fg-muted);
   }
   .dot-progress {
-    background: var(--accent);
+    /* A status, so a status colour; the accent is for action (w60-4). */
+    background: var(--status-working);
   }
   .dot-done {
     background: var(--status-done);

@@ -152,7 +152,7 @@ describe('PrimaryFleetHeader', () => {
     await tick();
     const note = screen.getByTestId('primary-fleet-hidden');
     expect(note.textContent).toContain('4 sessions on rlt hidden');
-    expect(note.textContent).toContain('Machine: eva-air on Papaya POS (hub)');
+    expect(note.textContent).toContain('Host: eva-air on Papaya POS (hub)');
     await fireEvent.click(screen.getByTestId('primary-fleet-hidden-clear'));
     expect(get(fleetHostFilter)).toBeNull();
   });
@@ -201,8 +201,8 @@ describe('SidebarFilters with an extra fleet', () => {
     render(SidebarFilters, { props });
     await fireEvent.click(screen.getByTestId('filters-open'));
     await tick();
-    expect(screen.getByRole('group', { name: 'Machine · rlt' })).toBeTruthy();
-    expect(screen.getByRole('group', { name: 'Machine · Papaya POS (hub)' })).toBeTruthy();
+    expect(screen.getByRole('group', { name: 'Host · rlt' })).toBeTruthy();
+    expect(screen.getByRole('group', { name: 'Host · Papaya POS (hub)' })).toBeTruthy();
     expect(screen.getByRole('group', { name: 'Organisation · Papaya POS (hub)' })).toBeTruthy();
     expect(screen.getByTestId('filter-host-mac')).toBeTruthy();
     await fireEvent.click(screen.getByTestId('filter-fleet-host-company-eva-air'));

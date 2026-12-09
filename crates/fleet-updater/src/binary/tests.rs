@@ -365,6 +365,9 @@ async fn one_that_never_connects_goes_back_to_the_previous_release() {
         Path::new("0.5.3")
     );
     assert_eq!(r.m.lock().unwrap().running.as_deref(), Some("0.5.3"));
+    // Review w66-4: the failed build's folder goes with the rollback.
+    assert!(!r.root.join("0.5.4").exists());
+    assert!(r.root.join("0.5.3").join(BIN).is_file());
     assert!(phases(&r).ends_with(&["failed", "rolling_back", "recovered"]));
     let failed = r
         .hub

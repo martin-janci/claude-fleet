@@ -616,7 +616,7 @@ async fn the_loop_never_applies_a_card_a_person_decided_meanwhile() {
     };
     decide_card(&dismiss, &fx.deps, &fx.me).await.unwrap();
     // A person is mid-decision on the third.
-    let _theirs = CardClaim::take(cards[2].id).unwrap();
+    let _theirs = CardClaim::take(&fx.deps, cards[2].id).unwrap();
     let m = mission_now(&fx);
     let shown = loop_apply_cards(&fx.deps, &m, cards, AUTO_LEVEL, true)
         .await
@@ -685,6 +685,90 @@ async fn a_card_is_decided_once_and_never_by_an_agent() {
             .code,
         codes::E_INVALID_STATE
     );
+}
+
+/// Review w86-1: a `cancel` card holds its item, so the cancelled run
+/// (an attempt that failed) is not retried on the next tick.
+#[tokio::test]
+async fn a_cancel_card_holds_its_item() {
+    let fx = fixture();
+    let item = member(&fx, "one");
+    let card = lock(&fx.deps.store)
+        .unwrap()
+        .add_card(
+            fx.m.id,
+            &NewCard {
+                decision_id: "t:1",
+                source: "planner",
+                kind: "cancel",
+                work_item_id: Some(item),
+                payload: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let args = WorkLinkArgs {
+        action: "card_decide".into(),
+        card_id: Some(card.id),
+        ok: Some(true),
+        ..Default::default()
+    };
+    let c = decide_card(&args, &fx.deps, &fx.me).await.unwrap();
+    assert_eq!(c.state, "applied", "{c:?}");
+    assert!(lock(&fx.deps.store)
+        .unwrap()
+        .get_work_item(item)
+        .unwrap()
+        .unwrap()
+        .held_at
+        .is_some());
+    let steps = {
+        let m = mission_now(&fx);
+        let s = lock(&fx.deps.store).unwrap();
+        plan_for(&s, &m)
+            .unwrap()
+            .map(|p| p.steps)
+            .unwrap_or_default()
+    };
+    assert!(
+        !steps
+            .iter()
+            .any(|st| st.item_id == Some(item) && matches!(st.kind.as_str(), "run" | "retry")),
+        "{steps:?}"
+    );
+}
+
+/// Review w86-5: Apply on a `complete` card of a paused mission says the
+/// mission is paused, not that its tasks are unfinished.
+#[tokio::test]
+async fn a_complete_card_on_a_paused_mission_names_the_pause() {
+    let fx = fixture();
+    let card = {
+        let s = lock(&fx.deps.store).unwrap();
+        s.set_mission_state(fx.m.id, None, "paused", "ana").unwrap();
+        s.add_card(
+            fx.m.id,
+            &NewCard {
+                decision_id: "t:1",
+                source: "planner",
+                kind: "complete",
+                work_item_id: None,
+                payload: None,
+            },
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let args = WorkLinkArgs {
+        action: "card_decide".into(),
+        card_id: Some(card.id),
+        ok: Some(true),
+        ..Default::default()
+    };
+    let c = decide_card(&args, &fx.deps, &fx.me).await.unwrap();
+    assert_eq!(c.state, "refused");
+    let note = c.note.unwrap_or_default();
+    assert!(note.contains("is paused"), "{note}");
 }
 
 #[tokio::test]
@@ -1240,6 +1324,44 @@ async fn red_ci_holds_the_complete_step() {
     assert_eq!(mission_now(&fx).state, "active");
 }
 
+/// Review w86-4: a grant's budget counts the mission's whole spend, so one
+/// at or under what was spent already is refused, not braked a tick later.
+#[test]
+fn a_grant_budget_under_the_spend_so_far_is_refused() {
+    let fx = fixture();
+    let item = member(&fx, "a");
+    {
+        let s = lock(&fx.deps.store).unwrap();
+        s.upsert_host("h").unwrap();
+        let sid = s
+            .upsert_session("w1", "h", None, None, 0, 0, "running", None)
+            .unwrap();
+        s.conn_ref()
+            .execute(
+                "UPDATE sessions SET usage_cost_micros = 30000000 WHERE id = ?1",
+                [sid],
+            )
+            .unwrap();
+        s.conn_ref()
+            .execute(
+                "INSERT INTO tasks (worker_session_id, state, created_at, finished_at, nonce, \
+                                    work_item_id) VALUES (?1, 'done', 1, 2, 'w1', ?2)",
+                rusqlite::params![sid, item],
+            )
+            .unwrap();
+    }
+    let args = |cents: i64| WorkLinkArgs {
+        level: Some(2),
+        hours: Some(8),
+        budget_cents: Some(cents),
+        ..by_id("mission_grant", fx.m.id)
+    };
+    let e = grant(&args(500), &fx.deps.store, &fx.me).unwrap_err();
+    assert_eq!(e.code, codes::E_INVALID);
+    assert!(e.message.contains("$30.00"), "{}", e.message);
+    assert!(grant(&args(3_500), &fx.deps.store, &fx.me).is_ok());
+}
+
 /// Contract 14: the missions list carries each mission's spend and its
 /// grant's budget, and the plan an average run's cost for the run cards.
 #[test]
@@ -1340,11 +1462,22 @@ fn two_planner_runs_in_one_second_keep_both_answers_and_run_one_at_a_time() {
 /// with the first.
 #[test]
 fn a_card_is_claimed_while_it_is_decided() {
-    let first = CardClaim::take(987_654).expect("free");
-    let second = CardClaim::take(987_654).expect_err("held");
+    let fx = fixture();
+    let first = CardClaim::take(&fx.deps, 987_654).expect("free");
+    let second = CardClaim::take(&fx.deps, 987_654).expect_err("held");
     assert_eq!(second.code, codes::E_INVALID_STATE);
+    // Another store's card with the same id is its own: tests (and any
+    // second store in one process) never refuse each other's decisions.
+    let other = fixture();
+    assert!(
+        CardClaim::take(&other.deps, 987_654).is_ok(),
+        "another store"
+    );
     drop(first);
-    assert!(CardClaim::take(987_654).is_ok(), "released with the first");
+    assert!(
+        CardClaim::take(&fx.deps, 987_654).is_ok(),
+        "released with the first"
+    );
 }
 
 /// Control review F5: a run no longer takes the grant's first host; it goes
@@ -1372,6 +1505,20 @@ fn a_run_goes_to_the_best_host_inside_its_grant() {
     seed(&s, "htz", Some("spare"), "acct-spare", 5.0, now);
     crate::service::account_limits::ready_host(&s, "mac");
     crate::service::account_limits::ready_host(&s, "htz");
+    // No project yet: the host is placement's, but the login is left to
+    // the start, which picks on that host once the project is resolved
+    // (review w16-1: a login picked with no forbids is never billed).
+    let start = start_for(&s, &fx.m, item, &Actor::Loop, Some(&g)).unwrap();
+    assert_eq!(start.host_alias.as_deref(), Some("htz"));
+    assert_eq!(start.profile, None, "no project: the start picks the login");
+    // With its project known, the run goes on the login with headroom.
+    let project = s.upsert_project("o", "r", "/src/r").unwrap();
+    s.conn_ref()
+        .execute(
+            "UPDATE work_items SET project_id = ?1 WHERE id = ?2",
+            rusqlite::params![project, item],
+        )
+        .unwrap();
     let start = start_for(&s, &fx.m, item, &Actor::Loop, Some(&g)).unwrap();
     assert_eq!(start.host_alias.as_deref(), Some("htz"));
     assert_eq!(
@@ -2386,4 +2533,35 @@ fn the_waiting_list_holds_only_missions_that_wait_on_a_person() {
     assert!(missions::waiting_missions(&fx.deps.store, &fx.me)
         .unwrap()
         .is_empty());
+}
+
+/// w69-3: a person's cancel of a member's implement run holds the item, so
+/// the loop does not start a retry beside the worker still running; a
+/// cancelled review leaves no hold.
+#[test]
+fn cancelling_a_members_implement_run_holds_its_item() {
+    let fx = fixture();
+    let (one, two) = (member(&fx, "one"), member(&fx, "two"));
+    let s = lock(&fx.deps.store).unwrap();
+    s.upsert_host("h").unwrap();
+    let task = |name: &str, item: i64, role: &str| -> i64 {
+        let sid = s
+            .upsert_session(name, "h", None, None, 0, 0, "running", None)
+            .unwrap();
+        s.conn_ref()
+            .execute(
+                "INSERT INTO tasks (worker_session_id, state, created_at, nonce, work_item_id, role) \
+                 VALUES (?1, 'running', 1, ?2, ?3, ?4)",
+                rusqlite::params![sid, name, item, role],
+            )
+            .unwrap();
+        s.conn_ref().last_insert_rowid()
+    };
+    let held = |item: i64| s.get_work_item(item).unwrap().unwrap().held_at.is_some();
+    let impl_run = task("w1", one, "implement");
+    crate::service::tasks::cancel_task_by_person(&s, impl_run, "x", "ana").unwrap();
+    assert!(held(one), "the implement run's item is on hold");
+    let review = task("w2", two, "review");
+    crate::service::tasks::cancel_task_by_person(&s, review, "x", "ana").unwrap();
+    assert!(!held(two), "a cancelled review holds nothing");
 }

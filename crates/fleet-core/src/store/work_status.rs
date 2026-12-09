@@ -1,8 +1,8 @@
 //! Who decided an item's status (design 2026-09-28 §2). The only writers of
 //! `work_items.status_set_by` live here: a person's explicit setting, and the
 //! derived stamp made when a session's PR is seen merged — by
-//! `Store::set_pr_signals`, where that fact is recorded, and by
-//! `Store::tidy_sessions`, which reads the same signal. Both are also
+//! `Store::set_pr_signals`, where that fact is recorded (and reconcile's
+//! second call once the link is confirmed). Both are also
 //! the only local-item writers of `status_changed_at` (a tracker item's is
 //! written by `store::tracker_items` on every sync) — without it, the tidy
 //! planner's `done_long` (`service/gc/tidy.rs`) can never see a local item
@@ -236,10 +236,12 @@ impl Store {
     ///   unless `work.auto_tidy` is on (default off, D2), so before this
     ///   site existed a merged PR followed by a `kill_session` lost `done`
     ///   permanently unless a person happened to open Tidy-up first.
-    /// * `Store::tidy_sessions` — kept because it is free (the pass already
-    ///   reads every session's `pr_signals`) and because a person opening
-    ///   Tidy-up should see delivered work as `done` in that same answer,
-    ///   not one probe later. Idempotent, so a second site is harmless.
+    /// * reconcile's second call, after `resolve_session` confirms the link
+    ///   the first write could not see yet.
+    ///
+    /// `Store::tidy_sessions` no longer stamps (review w84-1): the stored
+    /// signal stays MERGED while the session sits on its merged branch, so
+    /// a read-time stamp marked work named AFTER the merge done.
     ///
     /// The PRIMARY link only, deliberately: a session may hold confirmed
     /// secondary links (an epic, a ticket it also touched), and "my PR
@@ -354,6 +356,12 @@ impl Store {
     /// The status history of each of `item_ids` as `(at, category)`, oldest
     /// first; an item with none is absent. Read in chunks, so a dashboard
     /// over thousands of tasks is a handful of queries.
+    ///
+    /// An item older than its first row (created before migration 170 began
+    /// the log, so its first row is a CHANGE) starts with a synthetic
+    /// `(created_at, "todo")`: it was there, and not done, before that
+    /// change. Without it a burn-up read the item's first move as scope
+    /// added that day (review w74-3).
     pub fn status_logs(
         &self,
         item_ids: &[i64],
@@ -362,16 +370,25 @@ impl Store {
         for chunk in item_ids.chunks(500) {
             let marks = vec!["?"; chunk.len()].join(",");
             let mut stmt = self.conn.prepare(&format!(
-                "SELECT item_id, at, category FROM work_status_log \
-                 WHERE item_id IN ({marks}) ORDER BY item_id, at, id"
+                "SELECT item_id, at, category, id AS ord FROM work_status_log \
+                 WHERE item_id IN ({marks}) \
+                 UNION ALL \
+                 SELECT w.id, w.created_at, 'todo', -1 FROM work_items w \
+                 WHERE w.id IN ({marks}) AND w.created_at IS NOT NULL \
+                   AND w.created_at < (SELECT MIN(l.at) FROM work_status_log l \
+                                       WHERE l.item_id = w.id) \
+                 ORDER BY 1, 2, 4"
             ))?;
-            let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })?;
+            let rows = stmt.query_map(
+                rusqlite::params_from_iter(chunk.iter().chain(chunk.iter())),
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )?;
             for row in rows {
                 let (item, at, category) = row?;
                 out.entry(item).or_default().push((at, category));

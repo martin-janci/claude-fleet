@@ -175,6 +175,15 @@ pub fn read_pair_response(base_url: &str, response: HubResponse) -> Result<Paire
             ),
         ));
     }
+    // The header check every later call applies (review w12-4): a token
+    // with a space or a line break would be stored, the code spent, and
+    // every call after fail without saying why.
+    if let Err(why) = fleet_core::http_client::check_bearer(&token) {
+        return Err(IpcError::new(
+            codes::E_PARSE,
+            format!("{base_url} sent a client token this app cannot use: {why}"),
+        ));
+    }
     Ok(PairedClient {
         token,
         name: non_empty(body.get("name")).unwrap_or_else(|| DEFAULT_NAME.to_string()),

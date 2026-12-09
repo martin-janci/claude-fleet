@@ -179,11 +179,7 @@
         },
         {
           "type": "field",
-          "key": "gc.sweep_interval_secs",
-          "when": {
-            "key": "gc.enabled",
-            "truthy": true
-          }
+          "key": "gc.sweep_interval_secs"
         },
         {
           "type": "field",

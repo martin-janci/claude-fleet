@@ -239,6 +239,9 @@ fn an_answer_never_carries_a_secret_the_store_knows() {
     let fleet = data(&call(&st, &src, &json!({ "name": "fleet" }), now));
     assert_eq!(fleet["hub"]["version"], "0.6.3");
     assert!(fleet["hosts"].is_array());
+    // w73-1: the hub-level health signals travel with it.
+    assert!(fleet["health"]["loops"].is_array(), "{fleet}");
+    assert!(fleet["health"]["automation_paused"].is_boolean(), "{fleet}");
     assert_eq!(
         call(&st, &src, &json!({ "name": "rm" }), now)["isError"],
         true
@@ -320,9 +323,18 @@ fn a_host_log_script_is_fixed_and_quoted() {
         oom.contains("journalctl --no-pager -q -k") && oom.contains("dmesg -T"),
         "{oom}"
     );
+    // w73-4: an unreadable kernel log is said, not counted as 0; a Mac reads
+    // its unified log.
+    assert!(
+        oom.contains("not readable by this user") && oom.contains("Darwin"),
+        "{oom}"
+    );
     let agent = script(json!({ "source": "agent" })).unwrap();
     assert!(
-        agent.contains("--user -u fleet-agent") && agent.contains("fleet-agent/agent.log"),
+        agent.contains("--user -u fleet-agent")
+            && agent.contains("systemctl cat fleet-agent.service")
+            && agent.contains("Library/Logs/fleet-agent.log")
+            && agent.contains("fleet-agent/agent.log"),
         "{agent}"
     );
     let docker = script(json!({ "source": "docker", "container": "fleet-hub" })).unwrap();

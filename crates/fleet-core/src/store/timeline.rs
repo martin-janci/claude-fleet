@@ -259,11 +259,20 @@ impl Store {
                 |row| row.get(0),
             )?;
             if Self::timeline_needs_prune(count) {
+                // The newest keep (`tidy_kept`) is a durable marker, not
+                // history: a busy session pruned it and Clean up offered a
+                // session the person had asked to keep (review w27-1).
                 self.conn.execute(
                     "DELETE FROM session_events WHERE session_id=?1 AND id NOT IN (\
                            SELECT id FROM session_events WHERE session_id=?1 \
-                           ORDER BY at DESC, id DESC LIMIT ?2)",
-                    rusqlite::params![session_id, SESSION_EVENTS_CAP],
+                           ORDER BY at DESC, id DESC LIMIT ?2) \
+                       AND id IS NOT (SELECT MAX(id) FROM session_events \
+                           WHERE session_id=?1 AND kind=?3)",
+                    rusqlite::params![
+                        session_id,
+                        SESSION_EVENTS_CAP,
+                        super::work_tidy::EVENT_TIDY_KEPT
+                    ],
                 )?;
             }
             Ok(id)
@@ -1315,6 +1324,37 @@ mod tests {
         );
         // The other session's timeline is untouched.
         assert_eq!(s.list_session_events(8, 50).unwrap().len(), 1);
+    }
+
+    /// Review w27-1: the newest keep outlives the cap; older keeps and the
+    /// rest of the history are pruned as before.
+    #[test]
+    fn the_cap_keeps_the_newest_tidy_keep() {
+        let s = Store::open_in_memory().expect("open");
+        s.insert_session_event(7, "tidy_kept", Some("old")).unwrap();
+        s.insert_session_event(7, "tidy_kept", Some("new")).unwrap();
+        for i in 0..(SESSION_EVENTS_CAP + 25) {
+            s.insert_session_event(7, "prompt_sent", Some(&format!("v{i}")))
+                .unwrap();
+        }
+        let keeps: Vec<Option<String>> = s
+            .conn
+            .prepare("SELECT detail FROM session_events WHERE session_id=7 AND kind='tidy_kept'")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(keeps, [Some("new".to_string())]);
+        let count: i64 = s
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM session_events WHERE session_id=7",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, SESSION_EVENTS_CAP + 1);
     }
 
     #[test]

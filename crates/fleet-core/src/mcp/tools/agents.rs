@@ -140,8 +140,8 @@ fn agents_writer(caller: &Caller, action: &str) -> Result<(), McpError> {
         "E_FORBIDDEN",
         format!(
             "this device may read the agents' rules; to change them or answer an \
-             action, the hub's operator trusts it (a full device): fleet-hub client trust {}",
-            caller.client.as_ref().map_or("<name>", |c| c.name.as_str())
+             action, the hub's operator trusts it (a full device): {}",
+            super::fleet::trust_command(caller)
         ),
         None,
     ))

@@ -863,8 +863,6 @@ pub(crate) fn listing_scope(caller: &Caller) -> catalog::ListingScope {
     }
 }
 
-/// Who may see every catalog — its name, paths, remotes, grantees and
-/// assets, across orgs: the master, or a person's own unbound full device.
 /// The gate of the stand-alone fleet-wide asset tools (`plan_sync`,
 /// `scan_assets`, `propose_layers`): what their `catalog_admin` twins ask,
 /// the personal catalog's grant (review w13-5). They scan every host over
@@ -907,6 +905,8 @@ fn require_every_catalog_reader(caller: &Caller, tool: &str) -> Result<(), McpEr
     ))
 }
 
+/// Who may see every catalog — its name, paths, remotes, grantees and
+/// assets, across orgs: the master, or a person's own unbound full device.
 /// The one rule behind both `list_catalogs` (`Touches::Nothing` in
 /// `catalog_admin`) and [`listing_scope`], so the two audiences cannot
 /// drift apart (final review, minor 3).

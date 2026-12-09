@@ -388,6 +388,8 @@ export const ROUTED_ACTIONS = [
   'probe_host',
   // Add host on a paired desktop: the hub's add_host (contract 13).
   'add_host',
+  // An account's daily limit (and Add account): the hub's add_account.
+  'add_account',
   // A host's health checklist, run by the hub over its own SSH.
   'check_host',
   // The fleet-agent install job, run by the hub over its own SSH (4.9).

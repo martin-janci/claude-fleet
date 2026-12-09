@@ -1748,6 +1748,17 @@ pub struct RefreshOutcome {
     pub fetched: usize,
 }
 
+/// How long the refresh tick waits: `interval`, or after `unreachable` (>0)
+/// transport failures in a row, a minute doubling per failure, capped at
+/// `interval` (w32-7).
+fn refresh_retry_secs(interval: u64, unreachable: u32) -> u64 {
+    if unreachable == 0 {
+        return interval;
+    }
+    let shift = (unreachable - 1).min(16);
+    (60_u64 << shift).min(interval)
+}
+
 fn update_err(e: UpdateError) -> IpcError {
     match e {
         UpdateError::Unverified(v) => IpcError::new(codes::E_UPDATE_UNVERIFIED, v.to_string()),
@@ -2021,6 +2032,11 @@ pub fn spawn_refresh_tick(
         // the reason changes, so a hub offline for a week does not warn every
         // tick.
         let mut last_code: Option<String> = None;
+        // Transport failures in a row (w32-7): a hub that started before its
+        // network, or a short GitHub outage, retries on a doubling backoff
+        // from a minute instead of waiting the whole interval (6 h on
+        // stable). A 404 or a bad signature keeps the full interval.
+        let mut unreachable_in_a_row: u32 = 0;
         loop {
             let base = channel_base_url();
             let fetch = HttpsFetch::new(Some(&base));
@@ -2034,6 +2050,9 @@ pub fn spawn_refresh_tick(
                 .as_ref()
                 .map(|_| ())
                 .map_err(|e| e.message.clone());
+            let refreshed_unreachable = refreshed
+                .as_ref()
+                .is_err_and(|e| e.code == codes::E_HUB_UNREACHABLE);
             match refreshed {
                 Ok(o) => {
                     last_code = None;
@@ -2059,6 +2078,13 @@ pub fn spawn_refresh_tick(
             let interval = lock(&store)
                 .map(|s| channel_poll_secs(&s))
                 .unwrap_or(21_600);
+            let unreachable = refreshed_unreachable;
+            unreachable_in_a_row = if unreachable {
+                unreachable_in_a_row.saturating_add(1)
+            } else {
+                0
+            };
+            let interval = refresh_retry_secs(interval, unreachable_in_a_row);
             crate::service::loops::report(
                 "updates",
                 outcome,

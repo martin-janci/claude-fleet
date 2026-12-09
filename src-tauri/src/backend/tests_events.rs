@@ -2112,7 +2112,7 @@ fn an_extra_fleets_stream_names_its_kinds() {
         Some(crate::backend::fleets::EXTRA_FLEET_KINDS),
     );
     assert!(
-        req.starts_with("GET /events?kinds=session,host,project HTTP/1.1\r\n"),
+        req.starts_with("GET /events?kinds=session,host,project,grant HTTP/1.1\r\n"),
         "{req}"
     );
 }
