@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases are cut with `scripts/release.sh` — see [docs/RELEASING.md](docs/RELEASING.md).
 Entries before 0.2.4 were plain version bumps and were not recorded individually.
 
-## [0.6.5] - 2026-12-03
+## [0.6.5] - 2026-12-09
 
 ### Added
 - **projects:** merge a repository registered twice into one project row
@@ -140,6 +140,7 @@ Entries before 0.2.4 were plain version bumps and were not recorded individually
 - trust-prompt Enter on the send paths and steadier timing tests
 - settle the integrated suite for the second review round
 - **deps:** url 2.5.9 for RUSTSEC-2026-0592
+- **deps:** serde_json 1.0.157 for the new cargo-deny advisories (#1154)
 
 ### Fixed
 - **autofix:** the trust_prompt fix chooses the yes row, never a bare Enter
@@ -422,6 +423,18 @@ Entries before 0.2.4 were plain version bumps and were not recorded individually
 - **trust:** answer a person's Enter into the trust dialog with its yes row
 - **release:** list Linux tarballs before macOS ones in the manifest
 - **audit:** never keep a setup token in an mcp_call audit row
+- **store:** migration 232 releases session refs by range, adds indexes, device-minted tokens (#1154)
+- **hub,mcp:** tighter access, trust and pairing gates; org admins pair first devices only; org-fenced accounts (#1154)
+- **accounts:** sign-out, rotation, spend and placement follow the right login; a quota-parked turn continues after a switch (#1154)
+- **sessions,moves:** leave copy mode before typing, hold prompts during a move, queue sends for a down host (#1154)
+- **missions,routines:** cancel cards hold their item, limit holds and skips keep held retries (#1154)
+- **trackers,shepherd:** back off on 5xx and rate limits, never post twice, dedupe reruns (#1154)
+- **hardening:** no link-following restores, durable updates, redacted secrets, safer fleet attach (#1154)
+- **desktop:** load failures get a Retry, terminal reconnect and copy, a11y focus and announcements, settings floors (#1154)
+- **platform:** ssh config includes, Windows/macOS paths, WSL probe cached, ssh refusals named on the host card (#1154)
+- **updater:** stop on SIGTERM, prune only pre-update backups, back off an unreachable hub (#1154)
+- **ssh:** a host ssh never reached is E_SSH, not E_TMUX (#1152)
+- **operator:** a moved Control restarts in its own folder, not the pane's old one (#1153)
 
 ### Documentation
 - Plan first on the phone, in several repositories, and when a look fails
