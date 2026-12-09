@@ -4,7 +4,8 @@ import { render, screen, fireEvent } from '@testing-library/svelte';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { tick } from 'svelte';
 
-vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async () => { throw { code: 'E_TEST', message: 'no backend' }; }) }));
+const invoke = vi.hoisted(() => vi.fn(async (..._a: unknown[]): Promise<unknown> => { throw { code: 'E_TEST', message: 'no backend' }; }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke }));
 vi.mock('./ConversationPanel.svelte', () => ({ default: () => ({}) }));
 
 import ControlView from './ControlView.svelte';
@@ -50,5 +51,25 @@ describe('ControlView', () => {
     expect(l.active).toBe('today');
     expect(l.hidden).not.toContain('today');
     expect(screen.getByTestId('control-overview').getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('Restart asks once, then restarts the agent’s session (Martin, 2026-12-09)', async () => {
+    invoke.mockClear();
+    render(ControlView, { isMac: false });
+    await fireEvent.click(screen.getByTestId('control-restart'));
+    expect(screen.getByTestId('control-restart-ask')).toBeTruthy();
+    expect(invoke.mock.calls.some((c) => c[0] === 'restart_session')).toBe(false);
+    await fireEvent.click(screen.getByTestId('control-restart-cancel'));
+    expect(screen.queryByTestId('control-restart-ask')).toBeNull();
+    await fireEvent.click(screen.getByTestId('control-restart'));
+    await fireEvent.click(screen.getByTestId('control-restart-confirm'));
+    for (let i = 0; i < 5; i++) await tick();
+    expect(invoke.mock.calls.some((c) => c[0] === 'restart_session')).toBe(true);
+  });
+
+  it('Restart is not offered before the agent has a session', () => {
+    operatorSession.set(null);
+    render(ControlView, { isMac: false });
+    expect(screen.queryByTestId('control-restart')).toBeNull();
   });
 });
