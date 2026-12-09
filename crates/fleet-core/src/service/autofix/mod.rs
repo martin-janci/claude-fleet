@@ -41,6 +41,9 @@ impl Severity {
 #[serde(rename_all = "snake_case")]
 pub enum Safety {
     Safe,
+    /// Also what an unknown value from a newer hub reads as (w29-2): it
+    /// waits for a person.
+    #[serde(other)]
     NeedsApproval,
 }
 
@@ -84,7 +87,13 @@ pub enum FixPlan {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum ClientAction {
-    Login { host: String },
+    Login {
+        host: String,
+    },
+    /// A value a newer hub sends that this build does not know (w29-2):
+    /// read as this, so the whole answer still decodes.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

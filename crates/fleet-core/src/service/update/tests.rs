@@ -1552,6 +1552,53 @@ async fn a_rollout_opens_wave_by_wave_and_completes() {
     assert_eq!(st[0].outcome.as_deref(), Some("completed"));
 }
 
+/// w69-1: a target still showing a failure from before the rollout began
+/// (an earlier release's attempt) does not count against this rollout.
+#[tokio::test]
+async fn a_failure_from_before_the_rollout_does_not_count_against_it() {
+    let key = TestKey::new(9);
+    let (store, _) = published_store(&key).await;
+    let k = keys(&key);
+    desktops(&store, &k, 40);
+    let v = Version::new(0, 3, 4);
+    let in_wave: Vec<i64> = (1..=40)
+        .filter(|id| fleet_update::decide::in_cohort(&format!("client:{id}"), &v, 50))
+        .collect();
+    assert!(in_wave.len() >= 2);
+    report(
+        &store,
+        &client(in_wave[1], TokenMode::Full, None),
+        &desktop_report("old", UpdatePhase::RollbackFailed, "0.3.2"),
+        NOW - 100,
+    )
+    .unwrap();
+    rollout_start(
+        &store,
+        "desktop",
+        "0.3.4",
+        Some(vec![50, 100]),
+        Some(0.2),
+        &k,
+        NOW,
+    )
+    .unwrap();
+    report(
+        &store,
+        &client(in_wave[0], TokenMode::Full, None),
+        &desktop_report("a", UpdatePhase::Success, "0.3.4"),
+        NOW,
+    )
+    .unwrap();
+    {
+        let s = lock(&store).unwrap();
+        let r = s.update_rollout_active("desktop").unwrap().unwrap();
+        let t = rollout::tally(&s, &r).unwrap();
+        assert_eq!((t.installed, t.failed), (1, 0));
+    }
+    let moved = rollout::advance(&store, NOW + 3600).unwrap();
+    assert_eq!(moved[0].what, "advanced");
+}
+
 #[tokio::test]
 async fn a_failing_wave_halts_the_rollout_and_says_so() {
     let key = TestKey::new(9);
@@ -2343,4 +2390,17 @@ async fn an_update_now_pin_is_lifted_once_its_version_succeeds() {
     )
     .unwrap();
     assert_eq!(pins().len(), 1);
+}
+
+/// w32-7: a transport failure retries on a doubling backoff from a minute,
+/// capped at the poll interval; anything else waits the whole interval.
+#[test]
+fn an_unreachable_channel_retries_sooner_than_the_interval() {
+    assert_eq!(super::refresh_retry_secs(21_600, 0), 21_600);
+    assert_eq!(super::refresh_retry_secs(21_600, 1), 60);
+    assert_eq!(super::refresh_retry_secs(21_600, 2), 120);
+    assert_eq!(super::refresh_retry_secs(21_600, 9), 15_360);
+    assert_eq!(super::refresh_retry_secs(21_600, 10), 21_600);
+    assert_eq!(super::refresh_retry_secs(21_600, 400), 21_600);
+    assert_eq!(super::refresh_retry_secs(30, 1), 30);
 }

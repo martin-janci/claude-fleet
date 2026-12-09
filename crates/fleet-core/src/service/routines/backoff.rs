@@ -111,17 +111,14 @@ fn skipped_at_limit(s: &Store, r: &RoutineRow, run: &RoutineRunRow, now: i64) ->
         && crate::service::account_limits::over_limit(s, &r.host_alias, r.profile.as_deref(), now)
             .ok()
             .flatten()
-            .is_some_and(|o| skip_reason_is(run.reason.as_deref(), &o.reason()))
+            // By whose limit, not the whole text (w69-2): a refused
+            // fallback appends to it, and the usage numbers in it move.
+            .is_some_and(|o| reason_names_limit(run.reason.as_deref(), &o.subject()))
 }
 
-/// PURE: whether a skip's `reason` is `why`, alone or with the note a
-/// fallback that could not take the run either adds ("; its fallback …
-/// cannot take it: …", review w85-5).
-fn skip_reason_is(reason: Option<&str>, why: &str) -> bool {
-    reason.is_some_and(|r| {
-        r.strip_prefix(why)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with("; its fallback "))
-    })
+/// PURE: a skip `reason` is the limit of the login `subject` names.
+fn reason_names_limit(reason: Option<&str>, subject: &str) -> bool {
+    reason.is_some_and(|r| r.starts_with(subject) && r[subject.len()..].starts_with(' '))
 }
 
 /// Why the next fire is later than the schedule says.
@@ -207,6 +204,26 @@ pub fn retry_waits(s: &Store, r: &RoutineRow, run: &RoutineRunRow, now: i64) -> 
 
 #[cfg(test)]
 mod tests {
+    /// w69-2: a refused fallback's tail and moved numbers still read as the
+    /// limit skip; another skip does not.
+    #[test]
+    fn a_limit_skip_is_recognised_by_whose_limit_it_is() {
+        let who = "profile work on mac (ada@x)";
+        assert!(super::reason_names_limit(
+            Some("profile work on mac (ada@x) is 97% used, past the 90% pause line; its fallback b cannot take it: signed out"),
+            who
+        ));
+        assert!(!super::reason_names_limit(
+            Some("its last run is still going"),
+            who
+        ));
+        assert!(!super::reason_names_limit(
+            Some("profile work on mac (ada@x)2 is"),
+            who
+        ));
+        assert!(!super::reason_names_limit(None, who));
+    }
+
     use super::*;
     use crate::service::account_usage::Window;
 
@@ -282,22 +299,6 @@ mod tests {
         );
         assert_eq!(first_at_or_after(3600, 99, |_| None), Some(3600));
         assert_eq!(first_at_or_after(3600, 7200, |_| None), None);
-    }
-
-    #[test]
-    fn a_limit_skip_with_a_refused_fallback_is_still_a_limit_skip() {
-        let why = "its login is past the line";
-        assert!(skip_reason_is(Some(why), why));
-        assert!(skip_reason_is(
-            Some("its login is past the line; its fallback mac cannot take it: forbidden"),
-            why
-        ));
-        assert!(!skip_reason_is(
-            Some("its login is past the line, and more"),
-            why
-        ));
-        assert!(!skip_reason_is(Some("its last run is still going"), why));
-        assert!(!skip_reason_is(None, why));
     }
 
     #[test]

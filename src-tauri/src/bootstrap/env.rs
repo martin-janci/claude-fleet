@@ -146,7 +146,11 @@ pub(crate) fn import_login_shell_env() -> bool {
         return false;
     };
     // Order MUST match the positional parsing in `parse_login_env`.
-    const VARS: &[&str] = &["PATH", "LANG", "LC_ALL", "LC_CTYPE"];
+    // SSH_AUTH_SOCK (review w79-3): a key held by 1Password, Secretive or
+    // gpg-agent is reachable only through the socket the user's shell names;
+    // a Finder launch inherits launchd's (Apple's agent), and every fleet ssh
+    // runs with BatchMode=yes, so nothing could prompt for the key.
+    const VARS: &[&str] = &["PATH", "LANG", "LC_ALL", "LC_CTYPE", "SSH_AUTH_SOCK"];
     // Print a sentinel first so any banner/chatter the rc files emit to stdout
     // is discarded, then each value `\x1e`-terminated.
     let mut script = format!("printf '%s' '{ENV_DUMP_SENTINEL}'");
@@ -167,10 +171,66 @@ pub(crate) fn import_login_shell_env() -> bool {
     };
     let mut any_set = false;
     for (var, val) in parse_login_env(&stdout, VARS) {
+        // A stale socket path must never replace launchd's working one.
+        if var == "SSH_AUTH_SOCK" && !is_socket(&val) {
+            continue;
+        }
         std::env::set_var(var, val);
         any_set = true;
     }
     any_set
+}
+
+/// Drop an `$APPIMAGE` / `$APPDIR` this process inherited from another
+/// AppImage (review w80-3): a `.deb` started from Cursor's terminal would
+/// otherwise call itself an AppImage, take an in-place update meant for one,
+/// and restart into the other app. Runs before anything reads them.
+#[cfg(target_os = "linux")]
+pub(crate) fn drop_leaked_appimage_env() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let appimage = std::env::var_os("APPIMAGE");
+    let appdir = std::env::var_os("APPDIR");
+    if appimage_env_leaked(
+        appimage.is_some(),
+        appdir.as_deref().map(std::path::Path::new),
+        &exe,
+    ) {
+        tracing::warn!(
+            exe = %exe.display(),
+            "[startup] APPIMAGE/APPDIR came from another app; this is not an AppImage"
+        );
+        std::env::remove_var("APPIMAGE");
+        std::env::remove_var("APPDIR");
+    }
+}
+
+/// PURE: `$APPIMAGE` or `$APPDIR` is set but `exe` runs from neither the
+/// AppImage's mount (`$APPDIR`) nor any `.mount_*` directory.
+#[cfg(target_os = "linux")]
+fn appimage_env_leaked(
+    appimage: bool,
+    appdir: Option<&std::path::Path>,
+    exe: &std::path::Path,
+) -> bool {
+    if !appimage && appdir.is_none() {
+        return false;
+    }
+    let under_appdir = appdir.is_some_and(|d| !d.as_os_str().is_empty() && exe.starts_with(d));
+    let under_mount = exe.ancestors().any(|a| {
+        a.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(".mount_"))
+    });
+    !(under_appdir || under_mount)
+}
+
+/// `path` names an existing Unix socket.
+#[cfg(unix)]
+fn is_socket(path: &str) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    std::fs::metadata(path).is_ok_and(|m| m.file_type().is_socket())
 }
 
 /// How long the login shell may take to print its dump. It runs on the main
@@ -370,15 +430,31 @@ fn no_proxy_with_loopback(current: Option<&str>) -> Option<String> {
 /// login-shell import is redundant. Errs toward `false` (run the import) when
 /// unsure: claude-fleet only shells out to `ssh`/`git`/`tmux`, which live in
 /// the standard bin dirs `backfill_path_for_gui_launch` guarantees anyway.
+///
+/// Off macOS (review w80-2) the Homebrew signature means nothing: a Linux
+/// desktop session has `/usr/local/bin` and a UTF-8 locale from systemd
+/// whatever launched the app, so a menu launch would skip the import and miss
+/// the PATH lines in `.bashrc`/`.zshrc`. There only a terminal launch (`TERM`
+/// set) counts as complete.
 #[cfg(unix)]
 pub(crate) fn env_looks_complete() -> bool {
-    let path = std::env::var("PATH").unwrap_or_default();
+    let var = |k: &str| std::env::var(k).ok();
+    env_complete_for(cfg!(target_os = "macos"), &var)
+}
+
+/// The pure part of [`env_looks_complete`], `get` reading the environment.
+#[cfg(unix)]
+fn env_complete_for(macos: bool, get: &dyn Fn(&str) -> Option<String>) -> bool {
+    if !macos {
+        return get("TERM").is_some_and(|t| !t.is_empty() && t != "dumb");
+    }
+    let path = get("PATH").unwrap_or_default();
     let has_brew = path
         .split(':')
         .any(|p| p == "/opt/homebrew/bin" || p == "/usr/local/bin");
     let has_utf8 = ["LC_ALL", "LANG", "LC_CTYPE"]
         .iter()
-        .filter_map(|v| std::env::var(v).ok())
+        .filter_map(|v| get(v))
         .any(|v| {
             let u = v.to_ascii_uppercase();
             u.contains("UTF-8") || u.contains("UTF8")
@@ -559,7 +635,63 @@ mod path_backfill_tests {
         assert!(needs_locale_backfill("POSIX", "POSIX", ""));
     }
 
-    const VARS: &[&str] = &["PATH", "LANG", "LC_ALL", "LC_CTYPE"];
+    const VARS: &[&str] = &["PATH", "LANG", "LC_ALL", "LC_CTYPE", "SSH_AUTH_SOCK"];
+
+    /// w80-2: off macOS, /usr/local/bin and a UTF-8 locale are every
+    /// desktop session's; only a terminal launch skips the import.
+    #[cfg(unix)]
+    #[test]
+    fn a_linux_menu_launch_runs_the_login_shell_import() {
+        let env = |term: Option<&'static str>| {
+            move |k: &str| match k {
+                "PATH" => Some("/usr/local/bin:/usr/bin".to_string()),
+                "LANG" => Some("en_US.UTF-8".to_string()),
+                "TERM" => term.map(str::to_string),
+                _ => None,
+            }
+        };
+        assert!(!env_complete_for(false, &env(None)));
+        assert!(env_complete_for(false, &env(Some("xterm-256color"))));
+        assert!(
+            env_complete_for(true, &env(None)),
+            "macOS keeps its heuristic"
+        );
+    }
+
+    /// w80-3: an APPIMAGE inherited from another AppImage is not ours.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_inherited_appimage_variable_is_recognised_as_leaked() {
+        let deb = std::path::Path::new("/usr/bin/claude-fleet");
+        assert!(appimage_env_leaked(
+            true,
+            Some(std::path::Path::new("/tmp/.mount_CursorX")),
+            deb
+        ));
+        assert!(appimage_env_leaked(true, None, deb));
+        assert!(!appimage_env_leaked(false, None, deb));
+        let ours = std::path::Path::new("/tmp/.mount_OrbitAb/usr/bin/claude-fleet");
+        assert!(!appimage_env_leaked(
+            true,
+            Some(std::path::Path::new("/tmp/.mount_OrbitAb")),
+            ours
+        ));
+        assert!(!appimage_env_leaked(true, None, ours));
+    }
+
+    /// w79-3: only an existing socket replaces the inherited SSH_AUTH_SOCK.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_live_socket_counts_as_an_ssh_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("agent.sock");
+        let _l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        assert!(is_socket(sock.to_str().unwrap()));
+        assert!(!is_socket(dir.path().join("gone.sock").to_str().unwrap()));
+        let file = dir.path().join("plain");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(!is_socket(file.to_str().unwrap()));
+    }
 
     #[test]
     fn parse_login_env_reads_values_positionally_and_skips_empty() {

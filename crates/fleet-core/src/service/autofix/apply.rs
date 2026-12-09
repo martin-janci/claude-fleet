@@ -1,6 +1,6 @@
 //! Eligibility, execution and the apply → re-scan step.
 
-use super::sync::{sync, sync_with, Judge, Scope, SyncOutcome};
+use super::sync::{sync_with, Judge, Scope, SyncOutcome};
 use super::{detector_of, scan_all, Finding, FindingBody, Fix, FixPlan, Safety, ScanCx};
 use crate::ipc_error::{codes, lock, IpcError};
 use crate::service::playbooks::PressEnterOutcome;
@@ -645,7 +645,25 @@ async fn apply_with(
                 .into_iter()
                 .filter(|f| detector_of(&f.kind).is_some_and(|d| d.id == detector))
                 .collect();
-            sync(&s, &found, Scope::Detector(detector), now)?;
+            // Judged as a full pass is (w40-3): a row on a host nobody could
+            // reach stays as it is, and one whose detector is off or whose
+            // host or session is gone is retired, never `cleared` as fixed.
+            // Without the live agent list an agent host reads unreachable
+            // here, which only leaves its rows alone.
+            let cx = gather(&s, &[], now)?;
+            let cfg = Config::read(&s);
+            let retire =
+                |r: &AutofixRow| !cfg.detector_on(&r.kind) || subject_gone(&cx, &r.subject);
+            let judge = Judge {
+                unjudged_hosts: cx
+                    .health
+                    .iter()
+                    .filter(|h| !h.reachable)
+                    .map(|h| h.alias.as_str())
+                    .collect(),
+                retire: Some(&retire),
+            };
+            sync_with(&s, &found, Scope::Detector(detector), &judge, now)?;
         }
     }
     s.autofix_finding(id)?

@@ -2,7 +2,7 @@
 // (primary first) / suggested / past / rejected, Make primary as a
 // compare-and-set, Remove with the link's version, Add task… that never
 // takes an existing primary, conflicts, and "Show in Work view".
-import { render, screen, fireEvent, within } from '@testing-library/svelte';
+import { render, screen, fireEvent, within, waitFor } from '@testing-library/svelte';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { tick } from 'svelte';
 import { get } from 'svelte/store';
@@ -131,9 +131,9 @@ describe('SessionTasks', () => {
     await flush();
     await fireEvent.click(screen.getByTestId('session-tasks-add'));
     await fireEvent.input(screen.getByTestId('session-tasks-query'), { target: { value: 'audit' } });
-    await new Promise((r) => setTimeout(r, 300));
+    // Past the 250 ms search debounce, however late the timer runs (review w68-8).
+    await waitFor(() => expect(calls('work_tickets')[0]).toEqual({ query: 'audit', limit: 10, include_local: true }), { timeout: 3000 });
     await flush();
-    expect(calls('work_tickets')[0]).toEqual({ query: 'audit', limit: 10, include_local: true });
     await fireEvent.click(screen.getByTestId('session-tasks-result'));
     await flush();
     expect(calls('link_session_work')[0]).toEqual({ session_id: 7, item_id: 15, primary: false, ack_live: false });

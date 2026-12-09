@@ -90,6 +90,12 @@ libc = "0.2"
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3"
 
+# The start-up failure box on Linux (bootstrap/fatal.rs, review w80-1): drawn
+# with gtk on the main thread, which owns GLib's context there. The version
+# tao and wry already pull in.
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
+
 # Windows Credential Manager for the same token (`backend/token_store.rs`),
 # through the raw Win32 bindings: the version already in the lockfile, and
 # only the two API families it calls.

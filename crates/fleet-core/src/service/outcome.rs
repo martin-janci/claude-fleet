@@ -196,8 +196,10 @@ pub fn build_pr_probe_script(targets: &[(String, String)]) -> String {
         // every platform, so the tab-separated record is built with it. The
         // payload has tabs/newlines squeezed out so one record is one line.
         // The full field list first; an older `gh` that refuses a field or
-        // `--jq` gets the basic list (a "no pull requests found" answer is
-        // already final). Then the commit messages since the upstream, for
+        // `--jq` gets the basic list. Only that refusal falls back: a rate
+        // limit, a connection error or "no pull requests found" would fail
+        // the second call the same way, doubling the calls GitHub is
+        // refusing (w32-6). Then the commit messages since the upstream, for
         // their trailers: no extra round trip, at most 200 lines / 8k. Then
         // the worktree's HEAD, its lead on the upstream and whether tracked
         // files differ from HEAD (result evidence §1): local reads, no
@@ -206,7 +208,7 @@ pub fn build_pr_probe_script(targets: &[(String, String)]) -> String {
         script.push_str(&format!(
             "if cd {cwd} 2>/dev/null; then \
              out=\"$(gh pr view --json {fields} --jq '.body |= ((. // \"\")[0:4000])' 2>&1)\"; rc=$?; \
-             if [ \"$rc\" -ne 0 ] && ! printf '%s' \"$out\" | grep -qi 'no pull requests found'; then \
+             if [ \"$rc\" -ne 0 ] && printf '%s' \"$out\" | grep -qiE 'unknown json field|unknown flag'; then \
              out=\"$(gh pr view --json {basic} 2>&1)\"; rc=$?; fi; \
              msgs=\"$(git log --format=%B '@{{u}}..HEAD' 2>/dev/null | head -n 200 | head -c 8000 | tr '\\n\\t' '\\037 ')\"; \
              head=\"$(git rev-parse HEAD 2>/dev/null)\"; \
@@ -450,7 +452,7 @@ pub fn reduce_ci_status(checks: &[serde_json::Value]) -> Option<String> {
         return None;
     }
     let mut pending = false;
-    for c in checks {
+    for c in latest_checks(checks) {
         match classify_check(c) {
             CheckState::Failing => return Some("failing".into()),
             CheckState::Pending => pending = true,
@@ -463,6 +465,7 @@ pub fn reduce_ci_status(checks: &[serde_json::Value]) -> Option<String> {
 /// Count a PR's check rollup for the evidence card: how many, how many
 /// still running or skipped, and the failing ones by name.
 pub fn summarize_checks(checks: &[serde_json::Value]) -> CheckSummary {
+    let checks = latest_checks(checks);
     let mut out = CheckSummary {
         total: checks.len() as u32,
         ..CheckSummary::default()
@@ -492,6 +495,47 @@ pub fn summarize_checks(checks: &[serde_json::Value]) -> CheckSummary {
             CheckState::Pending => out.pending += 1,
             CheckState::Skipped => out.skipped += 1,
             CheckState::Passing => {}
+        }
+    }
+    out
+}
+
+/// One entry per check (w40-2): `statusCheckRollup` lists every run on the
+/// head, a re-run job's superseded attempts included, so a test that failed
+/// and passed on re-run would count as failing for as long as that head
+/// stands. The newest by `startedAt` (`completedAt` breaking a tie) is kept
+/// per `(name or context, workflowName)`, as `gh pr checks` does; an entry
+/// with no name is kept as it is. First-seen order.
+pub fn latest_checks(checks: &[serde_json::Value]) -> Vec<&serde_json::Value> {
+    let text = |c: &serde_json::Value, k: &str| -> String {
+        c.get(k)
+            .and_then(|x| x.as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let mut out: Vec<&serde_json::Value> = Vec::with_capacity(checks.len());
+    let mut at: std::collections::HashMap<(String, String), usize> =
+        std::collections::HashMap::new();
+    for c in checks {
+        let name = Some(text(c, "name"))
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| text(c, "context"));
+        if name.is_empty() {
+            out.push(c);
+            continue;
+        }
+        let key = (name, text(c, "workflowName"));
+        match at.get(&key) {
+            Some(&i) => {
+                let stamp = |c: &serde_json::Value| (text(c, "startedAt"), text(c, "completedAt"));
+                if stamp(c) > stamp(out[i]) {
+                    out[i] = c;
+                }
+            }
+            None => {
+                at.insert(key, out.len());
+                out.push(c);
+            }
         }
     }
     out
@@ -660,6 +704,8 @@ mod tests {
         assert!(script.contains(&format!("gh pr view --json {PR_FIELDS_BASIC} 2>&1")));
         assert!(script.contains("git log --format=%B '@{u}..HEAD'"));
         assert!(script.contains("head -n 200"));
+        // w32-6: only a refused field or flag falls back to the basic list.
+        assert!(script.contains("grep -qiE 'unknown json field|unknown flag'"));
     }
 
     #[test]
@@ -779,6 +825,28 @@ mod tests {
             v["conclusion"] = serde_json::Value::String(c.into());
         }
         v
+    }
+
+    /// w40-2: a job that failed and passed on re-run counts once, as its
+    /// newest attempt; another check of the same name in another workflow
+    /// is its own.
+    #[test]
+    fn a_rerun_that_passed_supersedes_its_failed_attempt() {
+        let run = |name: &str, wf: &str, at: &str, conclusion: &str| {
+            serde_json::json!({ "name": name, "workflowName": wf, "status": "COMPLETED",
+                "conclusion": conclusion, "startedAt": at })
+        };
+        let rollup = [
+            run("test", "CI", "2026-12-08T10:00:00Z", "FAILURE"),
+            run("test", "CI", "2026-12-08T10:20:00Z", "SUCCESS"),
+            run("lint", "CI", "2026-12-08T10:00:00Z", "SUCCESS"),
+        ];
+        assert_eq!(reduce_ci_status(&rollup).as_deref(), Some("passing"));
+        let sum = summarize_checks(&rollup);
+        assert_eq!((sum.total, sum.failing_total), (2, 0));
+        let mut other = rollup.to_vec();
+        other.push(run("test", "Nightly", "2026-12-08T09:00:00Z", "FAILURE"));
+        assert_eq!(reduce_ci_status(&other).as_deref(), Some("failing"));
     }
 
     #[test]

@@ -852,18 +852,17 @@ async fn probe_with_token(
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let failure = crate::ssh_diag::classify(host, out.status.code(), &stderr);
-        let summary = failure
-            .as_ref()
-            .map(|f| format!("{}; ", f.kind.summary()))
-            .unwrap_or_default();
-        let err = IpcError::new(
-            codes::E_PROBE,
-            format!(
-                "ssh {host}: {summary}exited {:?}: {}",
-                out.status.code(),
-                stderr.trim()
-            ),
-        );
+        // ssh's own failure reads as its kind and ssh's last line (w33-4);
+        // the probe script's own failure keeps its stderr.
+        let what =
+            crate::ssh_diag::failure_line(out.status.code(), &stderr).unwrap_or_else(|| match out
+                .status
+                .code()
+            {
+                Some(c) => format!("exit {c}: {}", stderr.trim()),
+                None => format!("killed by a signal: {}", stderr.trim()),
+            });
+        let err = IpcError::new(codes::E_PROBE, format!("ssh {host}: {what}"));
         return Err(match failure {
             Some(f) => err.with_details(serde_json::json!({ "ssh_failure": f })),
             None => err,
@@ -2245,7 +2244,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, "E_PROBE");
         assert!(
-            err.message.contains("exited Some(255)") && err.message.contains("connect to host"),
+            err.message.contains("connect to host") && !err.message.contains("Some("),
             "ssh's own diagnostic must survive: {}",
             err.message
         );

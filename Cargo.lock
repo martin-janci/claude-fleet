@@ -784,6 +784,7 @@ dependencies = [
  "fleet-proto",
  "fleet-update",
  "futures-util",
+ "gtk",
  "libc",
  "portable-pty",
  "rfd",

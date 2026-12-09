@@ -40,6 +40,10 @@ pub struct OrgSpend {
 pub enum Period {
     Daily,
     Monthly,
+    /// A value a newer hub sends that this build does not know (w29-2):
+    /// read as this, so the whole answer still decodes.
+    #[serde(other)]
+    Unknown,
 }
 
 /// An org at or over one of its budgets, as `fleet_health.org_budgets`

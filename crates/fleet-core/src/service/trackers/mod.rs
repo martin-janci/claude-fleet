@@ -542,6 +542,17 @@ impl TrackerError {
             || (m.starts_with("curl on ") && (m.contains("(exit 52)") || m.contains("(exit 56)")))
     }
 
+    /// The status of a 5xx answer (`Invalid("HTTP 5xx")`, as `check_http`
+    /// and Jira's `check` word it), which may be a passing outage (w32-1).
+    pub fn server_status(&self) -> Option<u16> {
+        let TrackerError::Invalid(m) = self else {
+            return None;
+        };
+        m.strip_prefix("HTTP ")
+            .and_then(|n| n.parse::<u16>().ok())
+            .filter(|s| (500..=599).contains(s))
+    }
+
     /// This error as one of a read that comes BEFORE a write is sent
     /// (Jira's `createmeta`, Linear's team lookup, GitHub's node id): a
     /// timeout or a cut answer there is not "the write may have landed",
@@ -1361,6 +1372,13 @@ pub(crate) fn retry_after(resp: &crate::net::https::Response) -> Option<u64> {
     Some((reset - crate::service::catalog::now_secs()).clamp(1, MAX_RETRY_AFTER_SECS as i64) as u64)
 }
 
+/// A 403 body that is a rate limit, not a refusal (GitHub's secondary and
+/// abuse limits answer without `Retry-After` or `X-RateLimit-Remaining`).
+fn secondary_rate_limit(body: &str) -> bool {
+    let b = body.to_ascii_lowercase();
+    b.contains("secondary rate limit") || b.contains("abuse detection")
+}
+
 /// Map a non-2xx answer for the providers after Jira (GitHub, Asana,
 /// Linear, Jira DC): the same table as Jira's, plus a 403 that is really a
 /// spent rate limit.
@@ -1378,6 +1396,12 @@ pub(crate) fn check_http(
             retry_after_secs: wait,
         },
         429 => TrackerError::RateLimited {
+            retry_after_secs: None,
+        },
+        // GitHub's secondary rate limit is a 403 with neither header ("You
+        // have exceeded a secondary rate limit … wait at least one minute"):
+        // a wait, not a view to switch off for good (w32-3).
+        403 if secondary_rate_limit(&resp.text()) => TrackerError::RateLimited {
             retry_after_secs: None,
         },
         403 if call == CallKind::Identity => TrackerError::Auth("403 on the identity call".into()),
@@ -1508,6 +1532,36 @@ pub fn parse_timestamp(s: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// w32-3: GitHub's secondary rate limit (a 403 with no header) waits;
+    /// it does not switch the view off. A plain 403 on a view still does.
+    #[test]
+    fn a_secondary_rate_limit_403_waits_rather_than_disabling_the_view() {
+        let limited = crate::net::https::Response::new(
+            403,
+            "{\"message\":\"You have exceeded a secondary rate limit. Please wait a few minutes before you try again.\"}",
+        );
+        assert!(matches!(
+            check_http(&limited, CallKind::View),
+            Err(TrackerError::RateLimited {
+                retry_after_secs: None
+            })
+        ));
+        let refused =
+            crate::net::https::Response::new(403, "{\"message\":\"Resource not accessible\"}");
+        assert!(matches!(
+            check_http(&refused, CallKind::View),
+            Err(TrackerError::Forbidden(_))
+        ));
+        assert_eq!(
+            TrackerError::Invalid("HTTP 502".into()).server_status(),
+            Some(502)
+        );
+        assert_eq!(
+            TrackerError::Invalid("HTTP 404".into()).server_status(),
+            None
+        );
+    }
 
     /// w16-2: a timeout of the read that comes before a write is not "the
     /// write may have landed"; a timeout of the write itself still is.

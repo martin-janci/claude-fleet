@@ -18,6 +18,20 @@ describe('error copy', () => {
     expect(errorText({ code: 'E_SQLITE', message: 'x', details: { origin: 'hub' } })).toBe("The hub's database couldn't do that");
   });
 
+  it('words an Add host probe that ssh refused by its kind (review w33-4)', () => {
+    const e = {
+      code: 'E_PROBE',
+      message: 'ssh mercury: host key not in known_hosts: Host key verification failed.',
+      details: { ssh_failure: { kind: 'host_key_unknown', ssh_alias: 'mercury', raw_tail: '' } },
+    };
+    expect(errorText(e, { read: true })).toContain("known_hosts");
+    expect(errorText({ ...e, details: { ssh_failure: { kind: 'unknown' } } }, { read: true })).toBe("Couldn't reach the host over SSH");
+    // Another probe's E_PROBE (an Anthropic key check) keeps its own sentence.
+    expect(errorText({ code: 'E_PROBE', message: 'Anthropic did not answer in time; try again' }, { read: true })).toBe(
+      'Anthropic did not answer in time; try again',
+    );
+  });
+
   it('points an unknown tool at the hub (review w15-5)', () => {
     expect(errorText({ code: 'E_HUB_PROTOCOL', message: 'tool not found' })).toBe("The hub doesn't know this action yet. Update the hub");
   });

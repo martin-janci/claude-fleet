@@ -43,6 +43,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unix_reads_home_and_caches_under_dot_cache() {
+        // The catalog tests point HOME at a temp dir under this lock; both
+        // reads below must see the same HOME (w68-4).
+        let _lock = crate::service::catalog::CATALOG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let Some(home) = std::env::var_os("HOME") else {
             return;
         };

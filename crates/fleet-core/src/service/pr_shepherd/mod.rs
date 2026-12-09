@@ -97,6 +97,10 @@ pub struct Candidate {
     pub evidence: PrEvidence,
     /// A live tmux session with a pane fleet can type into.
     pub live: bool,
+    /// Its kind has no pane at all (it can never be nudged), as opposed to
+    /// a session that is not running for now (a ghost auto-restore may
+    /// bring back, w40-5).
+    pub paneless: bool,
     /// Mid-turn, blocked on a question or stuck: not now.
     pub busy: bool,
     pub idle_since: Option<i64>,
@@ -126,6 +130,7 @@ impl Candidate {
             pr_url: r.pr_url.clone(),
             evidence,
             live: r.status == "running" && !crate::store::has_no_pane(&r.kind),
+            paneless: crate::store::has_no_pane(&r.kind),
             busy,
             idle_since: r.idle_since,
             is_controller: controller.is_some_and(|(h, t)| h == &r.host_alias && t == &r.tmux_name),
@@ -163,6 +168,8 @@ pub struct Planned {
     /// For Jev's `pr_triage` (step 4), asked once the episode is recorded.
     pub org_id: Option<i64>,
     pub evidence: PrEvidence,
+    /// Its project, whose rule is read again before a nudge goes out.
+    pub project_id: i64,
 }
 
 /// What the planner needs besides the candidates, read under one lock.
@@ -176,6 +183,9 @@ pub struct Seen {
     pub merges_tried: HashSet<(i64, String)>,
     /// When the merge queue last acted on each project.
     pub last_merge: HashMap<i64, i64>,
+    /// `(session, head, condition)` whose PR another session was already
+    /// nudged about, in an earlier tick (w40-1).
+    pub nudged_elsewhere: HashSet<(i64, String, &'static str)>,
 }
 
 /// What the planner makes of one candidate this tick.
@@ -271,8 +281,18 @@ pub fn judge(
     }
     let action = if rule.level == "watch" {
         Action::Record("watched".into())
-    } else if !c.live {
+    } else if seen
+        .nudged_elsewhere
+        .contains(&(c.session_id, head.clone(), condition.as_str()))
+    {
+        Action::Record("skipped:other_session".into())
+    } else if !c.live && c.paneless {
         Action::Record("skipped:no_session".into())
+    } else if !c.live {
+        // A ghost or lost session can come back under the same id; a skip
+        // recorded now would be final for this head (w40-5). The staleness
+        // check above takes over if it never does.
+        return Judged::Waiting("its session is not running".into());
     } else if c.is_controller {
         Action::Record("skipped:controller".into())
     } else if c.busy {
@@ -307,6 +327,7 @@ pub fn judge(
         action,
         org_id: c.org_id,
         evidence: c.evidence.clone(),
+        project_id: c.project_id,
     }))
 }
 
@@ -573,21 +594,57 @@ impl ShepherdExec for RealShepherdExec {
         if let Some(why) = merge::live_refusal(&String::from_utf8_lossy(&view.stdout), head_oid) {
             return Ok(MergeOutcome::Refused(why));
         }
-        let out = crate::service::sessions::run_host_script(
+        // A merge call that met a passing failure (the SSH link, GitHub's
+        // 5xx or rate limit, a base that moved under it) is retried after
+        // `REFUSAL_RETRY_SECS` like a refusal, not recorded `failed:` and
+        // final for the head (w32-5). Each retry re-reads the PR live first,
+        // and `--match-head-commit` guards the merge itself.
+        let out = match crate::service::sessions::run_host_script(
             &self.ssh,
             host_alias,
             &merge::merge_script(pr_url, head_oid)?,
             timeout,
         )
-        .await?;
+        .await
+        {
+            Ok(o) => o,
+            Err(e) => {
+                tracing::warn!(host = %host_alias, pr = %pr_url, error = %e, "[pr_shepherd] the merge call failed; it is tried again");
+                return Ok(MergeOutcome::Refused("merge_failed".into()));
+            }
+        };
         if !out.status.success() {
-            return Err(IpcError::new(
-                crate::ipc_error::codes::E_SHELL,
-                String::from_utf8_lossy(&out.stderr).trim().to_string(),
-            ));
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if merge_failure_is_passing(&stderr) {
+                tracing::warn!(host = %host_alias, pr = %pr_url, error = %stderr, "[pr_shepherd] the merge call failed; it is tried again");
+                return Ok(MergeOutcome::Refused("merge_failed".into()));
+            }
+            return Err(IpcError::new(crate::ipc_error::codes::E_SHELL, stderr));
         }
         Ok(MergeOutcome::Merged)
     }
+}
+
+/// `gh pr merge`'s stderr names a failure that may pass on its own: GitHub's
+/// 5xx, a rate limit, the network, or a base branch that moved meanwhile.
+pub(crate) fn merge_failure_is_passing(stderr: &str) -> bool {
+    let e = stderr.to_ascii_lowercase();
+    [
+        "http 500",
+        "http 502",
+        "http 503",
+        "http 504",
+        "rate limit",
+        "timed out",
+        "timeout",
+        "error connecting",
+        "connection reset",
+        "connection refused",
+        "base branch was modified",
+        "something went wrong",
+    ]
+    .iter()
+    .any(|n| e.contains(n))
 }
 
 /// Read the rules in force, the candidates and what was seen, under one lock.
@@ -632,11 +689,32 @@ fn snapshot(s: &Store, now: i64) -> (Vec<Candidate>, HashMap<i64, ShepherdRuleRo
             seen.episodes
                 .insert((c.session_id, head.to_string(), cond.as_str()));
         }
+        if let Some(url) = c.pr_url.as_deref() {
+            if let Ok(true) = s.shepherd_pr_nudged_elsewhere(url, head, cond.as_str(), c.session_id)
+            {
+                seen.nudged_elsewhere
+                    .insert((c.session_id, head.to_string(), cond.as_str()));
+            }
+        }
         if let Ok(n) = s.count_shepherd_nudges_since(c.session_id, now - NUDGE_WINDOW_SECS) {
             seen.nudges.insert(c.session_id, n);
         }
     }
     (candidates, rules, seen)
+}
+
+/// Whether, read now, automation is not paused and `project_id`'s rule is
+/// in force at one of `levels`.
+fn still_allowed(store: &Mutex<Store>, project_id: i64, levels: &[&str], now: i64) -> bool {
+    let Ok(s) = store.lock() else {
+        return false;
+    };
+    if crate::service::loops::paused(&s) {
+        return false;
+    }
+    s.list_shepherd_rules().unwrap_or_default().iter().any(|r| {
+        r.project_id == project_id && r.active_at(now) && levels.contains(&r.level.as_str())
+    })
 }
 
 /// Plan and apply one tick: nudges first, then at most one merge per
@@ -664,6 +742,13 @@ pub async fn run_with(store: &Mutex<Store>, exec: &dyn ShepherdExec, now: i64) -
     };
     let mut recorded = 0;
     for p in planned {
+        // A Pause all, a `pause_all` or a rule lowered while this tick's
+        // earlier actions ran over SSH stops what it planned (w40-4).
+        if matches!(p.action, Action::Nudge(_))
+            && !still_allowed(store, p.project_id, &["nudge", "merge"], now)
+        {
+            continue;
+        }
         let outcome = match &p.action {
             Action::Record(o) => o.clone(),
             Action::Nudge(prompt) => match exec.nudge(&p.host_alias, &p.tmux_name, prompt).await {
@@ -724,6 +809,11 @@ pub async fn run_with(store: &Mutex<Store>, exec: &dyn ShepherdExec, now: i64) -
             .map_or(true, |s| crate::service::loops::paused(&s))
         {
             break;
+        }
+        // The shepherd's own stop (`pause_all` deletes the rules) and a rule
+        // lowered from `merge` meanwhile stop it too (w40-4).
+        if !still_allowed(store, m.project_id, &["merge"], now) {
+            continue;
         }
         let outcome = match exec
             .merge_if_green(&m.host_alias, &m.pr_url, &m.head_oid)

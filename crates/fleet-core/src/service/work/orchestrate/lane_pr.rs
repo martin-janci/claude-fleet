@@ -143,6 +143,46 @@ fn tried() -> &'static Mutex<HashMap<i64, String>> {
     T.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Lanes whose last try of a head failed in a way that is tried again (no
+/// answer, a `gh` that failed): `(head, failures, next try at)`. The mission
+/// tick runs every 20 s, and without a hold a lane whose PR cannot be opened
+/// (a token without `repo` scope, a gone base) ran push + `gh pr list` +
+/// `gh pr create` on every one of them (w32-4).
+type Holds = Mutex<HashMap<i64, (String, u32, i64)>>;
+
+fn retry_hold() -> &'static Holds {
+    static H: std::sync::OnceLock<Holds> = std::sync::OnceLock::new();
+    H.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// How long after its `failures`-th failure in a row a head waits: a minute,
+/// doubling, at most an hour.
+fn retry_wait_secs(failures: u32) -> i64 {
+    (60_i64 << failures.saturating_sub(1).min(6)).min(3_600)
+}
+
+/// Whether `lane`'s try of `head` is held back at `now`.
+fn held(lane: i64, head: &str, now: i64) -> bool {
+    retry_hold().lock().is_ok_and(|h| {
+        h.get(&lane)
+            .is_some_and(|(hd, _, at)| hd == head && now < *at)
+    })
+}
+
+/// A try of `head` on `lane` failed at `now` in a way that is tried again.
+fn hold_after_failure(lane: i64, head: &str, now: i64) {
+    if let Ok(mut h) = retry_hold().lock() {
+        let failures = match h.get(&lane) {
+            Some((hd, n, _)) if hd == head => n + 1,
+            _ => 1,
+        };
+        h.insert(
+            lane,
+            (head.to_string(), failures, now + retry_wait_secs(failures)),
+        );
+    }
+}
+
 /// Whether a try of `head` on `lane` that is tried again (no answer, or a
 /// `gh` that failed) is the first said for that head: the log says it once.
 fn first_retry_note(lane: i64, head: &str) -> bool {
@@ -190,6 +230,7 @@ pub async fn sync(deps: &Deps, m: &MissionRow) {
             };
             if lane.pr_head.as_deref() == Some(head.as_str())
                 || tried().lock().is_ok_and(|t| t.get(&lane.id) == Some(&head))
+                || held(lane.id, &head, crate::store::now_unix())
             {
                 continue;
             }
@@ -252,6 +293,11 @@ pub async fn sync(deps: &Deps, m: &MissionRow) {
             if let Ok(mut t) = tried().lock() {
                 t.insert(j.lane, j.head.clone());
             }
+            if let Ok(mut h) = retry_hold().lock() {
+                h.remove(&j.lane);
+            }
+        } else {
+            hold_after_failure(j.lane, &j.head, crate::store::now_unix());
         }
         match said {
             Some(Pushed::Done { url }) => {
@@ -298,6 +344,24 @@ pub async fn sync(deps: &Deps, m: &MissionRow) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// w32-4: a lane whose PR cannot be opened waits a doubling minute, up to
+    /// an hour, before the same head is tried again; a new head goes at once.
+    #[test]
+    fn a_failing_lane_pr_backs_off() {
+        assert_eq!(retry_wait_secs(1), 60);
+        assert_eq!(retry_wait_secs(2), 120);
+        assert_eq!(retry_wait_secs(7), 3_600);
+        assert_eq!(retry_wait_secs(40), 3_600);
+        let lane = -4242;
+        hold_after_failure(lane, "h1", 1_000);
+        assert!(held(lane, "h1", 1_059));
+        assert!(!held(lane, "h1", 1_060));
+        assert!(!held(lane, "h2", 1_000), "a new head is not held");
+        hold_after_failure(lane, "h1", 1_060);
+        assert!(held(lane, "h1", 1_179));
+        assert!(!held(lane, "h1", 1_180));
+    }
 
     fn mission() -> MissionRow {
         serde_json::from_value(serde_json::json!({

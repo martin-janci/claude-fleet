@@ -159,6 +159,14 @@ describe('terminal_keys — Slovak macOS Option layer sends text, not Meta', () 
   });
 });
 
+describe('terminal_keys, Option composing a non-ASCII glyph (review w79-4)', () => {
+  it('sends € and other glyphs as text, not as a Meta chord', () => {
+    expect(keyToBytes(k('€', { altKey: true, code: 'KeyE' }), mac)).toBe('€');
+    expect(keyToBytes(k('€', { altKey: true, shiftKey: true, code: 'Digit2' }), mac)).toBe('€');
+    expect(keyToBytes(k('°', { altKey: true, shiftKey: true, code: 'Digit8' }), mac)).toBe('°');
+  });
+});
+
 describe('terminal_keys.detectMac', () => {
   it('recognises macOS / iOS platforms and Macintosh UAs', () => {
     expect(detectMac({ platform: 'MacIntel' })).toBe(true);

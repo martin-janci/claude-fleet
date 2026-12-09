@@ -106,13 +106,53 @@ pub fn classify(ssh_alias: &str, exit_code: Option<i32>, stderr: &str) -> Option
     })
 }
 
-/// The connect-failure kind named by the LAST non-empty stderr line, if any.
-pub(crate) fn connect_failure_kind(stderr: &str) -> Option<SshFailureKind> {
-    use SshFailureKind::*;
-    let last = stderr
+/// One line a person can read for a failed ssh run: `"<kind summary>: <ssh's
+/// last line>"` for a failure ssh itself reported (exit 255), never the
+/// `@@@` banner a changed host key opens with; just the last non-empty line
+/// when ssh's wording is not recognised. `None` unless the exit was 255.
+pub fn failure_line(exit_code: Option<i32>, stderr: &str) -> Option<String> {
+    let failure = classify("", exit_code, stderr)?;
+    let last = last_line(stderr);
+    Some(match (failure.kind, last) {
+        (SshFailureKind::Unknown, Some(l)) => l.to_string(),
+        (SshFailureKind::Unknown, None) => "ssh exited 255 without a message".to_string(),
+        (k, Some(l)) => format!("{}: {l}", k.summary()),
+        (k, None) => k.summary().to_string(),
+    })
+}
+
+/// The last non-empty stderr line, trimmed.
+fn last_line(stderr: &str) -> Option<&str> {
+    stderr
         .lines()
         .map(|l| l.trim_matches(|c: char| c == '\r' || c.is_whitespace()))
-        .rfind(|l| !l.is_empty())?;
+        .rfind(|l| !l.is_empty())
+}
+
+/// The connect-failure kind named by the LAST non-empty stderr line, if any.
+pub(crate) fn connect_failure_kind(stderr: &str) -> Option<SshFailureKind> {
+    let mut lines = stderr
+        .lines()
+        .map(|l| l.trim_matches(|c: char| c == '\r' || c.is_whitespace()))
+        .filter(|l| !l.is_empty())
+        .rev();
+    let last = lines.next()?;
+    // A ProxyJump whose jump failed ends with this line; the jump's own
+    // failure (a timeout, a DNS miss) is the line before it.
+    if last.starts_with("Connection closed by UNKNOWN port 65535") {
+        return Some(
+            lines
+                .next()
+                .and_then(|before| line_kind(before, stderr))
+                .unwrap_or(SshFailureKind::Handshake),
+        );
+    }
+    line_kind(last, stderr)
+}
+
+/// The connect-failure kind `last` names, `stderr` being the whole text.
+fn line_kind(last: &str, stderr: &str) -> Option<SshFailureKind> {
+    use SshFailureKind::*;
     if last.starts_with("Host key verification failed.") {
         let changed = stderr.contains("REMOTE HOST IDENTIFICATION HAS CHANGED")
             || stderr.contains("has changed and you have requested strict checking");
@@ -145,8 +185,20 @@ pub(crate) fn connect_failure_kind(stderr: &str) -> Option<SshFailureKind> {
     }
     if last.starts_with("kex_exchange_identification:")
         || (last.starts_with("Connection closed by ") && last.contains(" port "))
+        || (last.starts_with("Connection reset by ") && last.contains(" port "))
     {
         return Some(Handshake);
+    }
+    // sshd accepted TCP and never spoke (banner timeout).
+    if last.starts_with("Connection to ") && last.contains(" port ") && last.ends_with("timed out")
+    {
+        return Some(Timeout);
+    }
+    // A bare `Disconnected from` can follow a login; only with the
+    // too-many-keys refusal before it is it a refused authentication.
+    if last.starts_with("Disconnected from ") && stderr.contains("Too many authentication failures")
+    {
+        return Some(AuthDenied);
     }
     None
 }
@@ -218,6 +270,26 @@ mod tests {
             ("ssh: connect to host h port 22: Network is unreachable\n", Timeout),
             ("kex_exchange_identification: read: Connection reset by peer\n", Handshake),
             ("Connection closed by 10.0.0.1 port 22\n", Handshake),
+            // w33-6: sshpkt_fatal's line comes last for these.
+            (
+                "kex_exchange_identification: read: Connection reset by peer\r\nConnection reset by 10.0.0.1 port 22\r\n",
+                Handshake,
+            ),
+            ("Connection to 10.0.0.1 port 22 timed out\n", Timeout),
+            (
+                "Received disconnect from 10.0.0.1 port 22:2: Too many authentication failures\r\nDisconnected from 10.0.0.1 port 22\r\n",
+                AuthDenied,
+            ),
+            ("Disconnected from 10.0.0.1 port 22\n", Unknown),
+            (
+                "ssh: connect to host jump.example port 22: Connection timed out\r\nConnection closed by UNKNOWN port 65535\r\n",
+                Timeout,
+            ),
+            (
+                "ssh: Could not resolve hostname jump.example: Name or service not known\r\nConnection closed by UNKNOWN port 65535\r\n",
+                DnsFail,
+            ),
+            ("Connection closed by UNKNOWN port 65535\n", Handshake),
             ("mux_client_request_session: read from master failed: Broken pipe\n", MuxBroken),
             ("Control socket connect(/x/cm-h.sock): Connection refused\nsomething else\n", MuxBroken),
             ("bash: line 1: tmux: command not found\n", Unknown),
@@ -226,6 +298,47 @@ mod tests {
         for (stderr, want) in cases {
             assert_eq!(kind(stderr), Some(*want), "{stderr:?}");
         }
+    }
+
+    /// The desktop's HostOffline words a host by these prefixes
+    /// (`sshRefusal` in src/lib/states/states.ts, review w33-2).
+    #[test]
+    fn the_desktop_knows_the_refusal_summaries() {
+        let ts = crate::repo_files::read("src/lib/states/states.ts");
+        for k in [
+            SshFailureKind::HostKeyChanged,
+            SshFailureKind::HostKeyUnknown,
+            SshFailureKind::AuthDenied,
+            SshFailureKind::DnsFail,
+        ] {
+            assert!(
+                ts.contains(&format!("'{}'", k.summary())),
+                "states.ts lacks {:?}",
+                k.summary()
+            );
+        }
+    }
+
+    #[test]
+    fn a_failure_line_names_the_kind_and_ssh_s_last_line() {
+        let changed = "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
+             @    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n\
+             @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
+             Offending ED25519 key in /root/.ssh/known_hosts:3\n\
+             Host key verification failed.\n";
+        assert_eq!(
+            failure_line(Some(255), changed).unwrap(),
+            "host key CHANGED since it was recorded: Host key verification failed."
+        );
+        assert_eq!(
+            failure_line(Some(255), "m@h: Permission denied (publickey).\n").unwrap(),
+            "authentication refused: m@h: Permission denied (publickey)."
+        );
+        assert_eq!(
+            failure_line(Some(255), "x\nsomething odd\n").unwrap(),
+            "something odd"
+        );
+        assert_eq!(failure_line(Some(1), "x\n"), None);
     }
 
     #[test]

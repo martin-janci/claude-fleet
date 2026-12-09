@@ -1636,8 +1636,16 @@ impl<C: SshExec> TmuxExec for RemoteTmux<C> {
                     Ok(snap) => snap,
                     Err(e) => {
                         let stderr = String::from_utf8_lossy(&out.stderr);
+                        // Exit 255 is ssh's own failure: name its kind and
+                        // ssh's last line (w33-1), never the `@@@` banner a
+                        // changed key opens with, nor a parse error about
+                        // output that was never the probe's.
                         let why = if out.status.success() {
                             e.message
+                        } else if let Some(line) =
+                            crate::ssh_diag::failure_line(out.status.code(), &stderr)
+                        {
+                            line
                         } else {
                             format!("{} ({})", stderr.trim(), e.message)
                         };

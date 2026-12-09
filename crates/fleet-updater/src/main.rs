@@ -80,20 +80,38 @@ async fn hub_container(docker: &EngineDocker) -> String {
         None => None,
     };
     if let Some(project) = project {
+        // Not a `docker compose run fleet-hub …` one-off, which carries the
+        // same project and service labels (w77-2); a running container
+        // before an exited one.
         let labels = [
             format!("com.docker.compose.project={project}"),
             format!("com.docker.compose.service={service}"),
+            "com.docker.compose.oneoff=False".to_string(),
         ];
         if let Ok(list) = docker.list_containers(&labels).await {
-            if let Some(name) = list
-                .first()
-                .and_then(|c| c.get("Names")?.as_array()?.first()?.as_str())
-            {
-                return name.trim_start_matches('/').to_string();
+            if let Some(name) = pick_hub_container(&list) {
+                log!("the hub container is {name}");
+                return name;
             }
         }
     }
     "fleet-hub".into()
+}
+
+/// The container to treat as the hub out of a compose service's list: the
+/// first running one, else the first listed (Docker lists newest first).
+fn pick_hub_container(list: &[serde_json::Value]) -> Option<String> {
+    let name = |c: &serde_json::Value| {
+        c.get("Names")?
+            .as_array()?
+            .first()?
+            .as_str()
+            .map(|n| n.trim_start_matches('/').to_string())
+    };
+    list.iter()
+        .find(|c| c.get("State").and_then(|s| s.as_str()) == Some("running"))
+        .and_then(name)
+        .or_else(|| list.first().and_then(name))
 }
 
 fn usage() -> ExitCode {
@@ -488,5 +506,25 @@ mod tests {
         assert!(token(d.path()).unwrap_err().contains("fleet-updater pair"));
         std::fs::write(d.path().join(TOKEN_FILE), "tok\n").unwrap();
         assert_eq!(token(d.path()).unwrap(), "tok");
+    }
+}
+
+#[cfg(test)]
+mod hub_container_tests {
+    use super::pick_hub_container;
+
+    /// w77-2: a running hub wins over an exited container listed first.
+    #[test]
+    fn a_running_container_is_picked_over_an_exited_one() {
+        let list = vec![
+            serde_json::json!({ "Names": ["/fleet-hub-old"], "State": "exited" }),
+            serde_json::json!({ "Names": ["/fleet-hub-1"], "State": "running" }),
+        ];
+        assert_eq!(pick_hub_container(&list).as_deref(), Some("fleet-hub-1"));
+        assert_eq!(
+            pick_hub_container(&list[..1]).as_deref(),
+            Some("fleet-hub-old")
+        );
+        assert_eq!(pick_hub_container(&[]), None);
     }
 }

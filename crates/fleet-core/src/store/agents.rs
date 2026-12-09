@@ -445,6 +445,17 @@ impl Store {
         Ok(added)
     }
 
+    /// Stamp a poll attempt that failed: `polled_at` moves, the cursor
+    /// stays, so the rule waits its interval before the next try (w72-1).
+    pub fn touch_agent_poll(&self, rule_id: i64, polled_at: i64) -> Result<(), rusqlite::Error> {
+        self.conn.execute(
+            "INSERT INTO agent_cursors (rule_id, polled_at, cursor) VALUES (?1, ?2, NULL) \
+             ON CONFLICT(rule_id) DO UPDATE SET polled_at = excluded.polled_at",
+            params![rule_id, polled_at],
+        )?;
+        Ok(())
+    }
+
     /// Put every running job whose lease ran out back to `pending` (its
     /// runner died with the process, or never answered). Returns how many.
     pub fn release_stale_agent_jobs(&self, now: i64) -> Result<usize, rusqlite::Error> {
