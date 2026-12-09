@@ -1694,7 +1694,9 @@ else
   # it, only the operator's own provisioning. Written beside the running
   # hub the way that provisioning writes it.
   OPTOK="op-e2e-$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-  wdb "INSERT INTO client_tokens (name, token_sha256, mode, created_at) VALUES ('ux-agent', '$(printf %s "$OPTOK" | sha256sum | cut -d' ' -f1)', 'full', strftime('%s','now'));"
+  # Bound to the personal owner as `operator::ensure_operator` binds it:
+  # the owner's reach, never the owner's trust.
+  wdb "INSERT INTO client_tokens (name, token_sha256, mode, created_at, person_id) VALUES ('ux-agent', '$(printf %s "$OPTOK" | sha256sum | cut -d' ' -f1)', 'full', strftime('%s','now'), (SELECT id FROM people WHERE is_personal_owner = 1));"
   n_before=$(wtmux ls 2>/dev/null | wc -l | tr -d ' ')
   op=$(wcall "$OPTOK" work_link "{\"action\":\"start\",\"key\":\"E2E-2\",\"project_id\":${PWEB:-0},\"host_alias\":\"local\"}")
   check "the operator's start waits for the owner's approval on a hub" 'echo "$op" | grep -q E_CONFIRM_REQUIRED' "${op:0:400}"
