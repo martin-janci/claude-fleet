@@ -16,7 +16,13 @@
 
   ⌘E opens Control and ⌘⇧T puts Today on the right (control.ts). The old
   header's Chat and Today tabs are gone: the chat is the page, Today is a
-  view. Overview and the Control settings stay in the chat header.
+  view. Overview, Restart and the Control settings stay in the chat header.
+
+  Restart (Martin, 2026-12-09: "a way to restart Control by hand") is the
+  panel's `lost` recovery offered at any time: a Control that still looks
+  ready can be wedged. It asks once, inline, then runs `restartOperator()`,
+  which keeps the row and the conversation; a failure shows in the chat
+  through `operatorError`.
 -->
 <script lang="ts">
   import AgentPanel from './AgentPanel.svelte';
@@ -27,7 +33,8 @@
   import { controlLeftCollapsed, controlLeftPx, controlRightPx, dragLeft, dragRight } from './control_room';
   import { shortcutLabel } from './shortcuts';
   import { openSettingsAt } from './app_views';
-  import { operatorHost } from './operator';
+  import { operatorError, operatorHost, operatorSession, restartOperator } from './operator';
+  import { get } from 'svelte/store';
   import { controlVersions, loadControlVersions, versionsSummary } from './control_versions';
   import { onMount } from 'svelte';
   import type { AgentContextInput } from './agent_context';
@@ -55,6 +62,26 @@
     void loadControlVersions();
   });
   const versions = $derived(versionsSummary($controlVersions));
+
+  // Restart asks once, inline, and takes no second press while it runs.
+  let confirmingRestart = $state(false);
+  let restarting = $state(false);
+  // Why the last Restart stopped short. The chat shows `operatorError` only
+  // in its blocked state, and a Control that still looks ready has none, so
+  // the header says it beside the button.
+  let restartError = $state<string | null>(null);
+  async function restart() {
+    confirmingRestart = false;
+    if (restarting) return;
+    restarting = true;
+    restartError = null;
+    try {
+      await restartOperator();
+      restartError = get(operatorError);
+    } finally {
+      restarting = false;
+    }
+  }
 
   const leftCol = $derived($controlLeftCollapsed ? '0px' : `${$controlLeftPx}px`);
   const rightCol = $derived($controlViews.open ? `${$controlRightPx}px` : '0px');
@@ -101,6 +128,37 @@
         aria-pressed={$controlViews.open && $controlViews.active === 'today'}
         onclick={() => selectView('today')}>Overview</button
       >
+      {#if $operatorSession}
+        {#if confirmingRestart}
+          <span class="sub" data-testid="control-restart-ask">Restart Control? Its conversation continues.</span>
+          <button
+            type="button"
+            class="btn btn--primary restart"
+            data-testid="control-restart-confirm"
+            onclick={() => void restart()}>Restart</button
+          >
+          <button
+            type="button"
+            class="btn btn--quiet restart"
+            data-testid="control-restart-cancel"
+            onclick={() => (confirmingRestart = false)}>Cancel</button
+          >
+        {:else}
+          <button
+            type="button"
+            class="btn btn--quiet restart"
+            data-testid="control-restart"
+            disabled={restarting}
+            title="Restart the agent's session on {$operatorHost}: for a Control that is stuck or not answering. Its conversation continues."
+            onclick={() => (confirmingRestart = true)}>{restarting ? 'Restarting…' : 'Restart'}</button
+          >
+          {#if restartError}
+            <span class="sub restart-error" role="alert" data-testid="control-restart-error" title={restartError}
+              >{restartError}</span
+            >
+          {/if}
+        {/if}
+      {/if}
       <button
         type="button"
         class="btn btn--quiet btn--icon settings"
@@ -190,6 +248,7 @@
   }
   .settings,
   .overview,
+  .restart,
   .edge {
     flex: none;
   }
@@ -208,6 +267,9 @@
   }
   .right-handle > :global(.resizer) {
     flex: 1;
+  }
+  .restart-error {
+    color: var(--danger);
   }
   .versions.behind {
     color: var(--usage-warn);
