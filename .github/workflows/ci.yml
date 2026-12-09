@@ -642,9 +642,20 @@ jobs:
       # registry, a good image, one that crashes on start and one that
       # migrates and never gets ready, each ending in the right state, the
       # last with the pre-update backup restored. minisign is installed above.
+      #
+      # The script binds fixed ports (5055/5056) and fixed container names on
+      # the shared Docker daemon, so on APOLLO, where several runners share
+      # one network namespace and one daemon, two hub-headless jobs at once
+      # took each other's ports and both failed ("Address already in use",
+      # then a pair code the other run's stand-in hub refused). One at a time
+      # per machine there; a hosted runner is alone anyway.
       - name: Run the updater end-to-end script
-        timeout-minutes: 10
-        run: bash scripts/updater-e2e.sh
+        timeout-minutes: 15
+        run: |
+          if [ "${{ runner.environment }}" = self-hosted ]; then
+            exec flock -w 600 /tmp/claude-fleet-updater-e2e.lock bash scripts/updater-e2e.sh
+          fi
+          bash scripts/updater-e2e.sh
 
   # THE HUB IMAGE, BUILT BEFORE A TAG NEEDS IT. hub-image.yml builds
   # crates/fleet-hub/Dockerfile only for a pushed v* tag, so a Dockerfile the
