@@ -2414,7 +2414,8 @@ fn a_done_task_is_not_blocked() {
 }
 
 /// Redesign step 6.3: a task's cost is the spend of its sessions, each
-/// counted once, and the org's group header sums its tasks.
+/// counted once, and the org's group header sums its tasks' sessions, each
+/// once however many of the tasks it worked on (review w74-2).
 #[test]
 fn a_tasks_cost_sums_its_sessions_and_the_group_header_sums_its_tasks() {
     let w = world();
@@ -2442,7 +2443,8 @@ fn a_tasks_cost_sums_its_sessions_and_the_group_header_sums_its_tasks() {
         .filter(|g| g.org_id == Some(w.org_a))
         .map(|g| g.cost_micros)
         .sum();
-    assert_eq!(org_total, 2_250_000);
+    // s1 (1.25) + s2 (0.5) once, not TK-1 + TK-2 = 2.25 with s2 twice.
+    assert_eq!(org_total, 1_750_000);
     // A scope that cannot see the sessions sees no spend either.
     let p = page(&w, &strict(w.org_b), WorkTreeFilters::default());
     assert!(p.tasks.iter().all(|t| t.cost_micros == 0));

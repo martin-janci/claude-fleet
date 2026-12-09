@@ -1494,6 +1494,20 @@ fn a_run_goes_to_the_best_host_inside_its_grant() {
     seed(&s, "htz", Some("spare"), "acct-spare", 5.0, now);
     crate::service::account_limits::ready_host(&s, "mac");
     crate::service::account_limits::ready_host(&s, "htz");
+    // No project yet: the host is placement's, but the login is left to
+    // the start, which picks on that host once the project is resolved
+    // (review w16-1: a login picked with no forbids is never billed).
+    let start = start_for(&s, &fx.m, item, &Actor::Loop, Some(&g)).unwrap();
+    assert_eq!(start.host_alias.as_deref(), Some("htz"));
+    assert_eq!(start.profile, None, "no project: the start picks the login");
+    // With its project known, the run goes on the login with headroom.
+    let project = s.upsert_project("o", "r", "/src/r").unwrap();
+    s.conn_ref()
+        .execute(
+            "UPDATE work_items SET project_id = ?1 WHERE id = ?2",
+            rusqlite::params![project, item],
+        )
+        .unwrap();
     let start = start_for(&s, &fx.m, item, &Actor::Loop, Some(&g)).unwrap();
     assert_eq!(start.host_alias.as_deref(), Some("htz"));
     assert_eq!(

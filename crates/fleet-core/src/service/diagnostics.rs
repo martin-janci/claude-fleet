@@ -583,6 +583,12 @@ mod tests {
 
     #[test]
     fn bundle_counts_sessions_by_host_and_status_and_handles_no_logs() {
+        // `wsl-ubuntu` is a WSL host only once a `wsl.exe --list` found its
+        // distribution: put it in the process-wide table, as `refresh` would.
+        let _table = crate::wsl::TEST_TABLE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::wsl::set_for_tests(vec![("wsl-ubuntu".into(), "Ubuntu".into())]);
         let tmp = tempfile::tempdir().unwrap();
         let logs = tmp.path().join("logs-never-created");
         let store = Mutex::new(Store::open_in_memory().unwrap());
@@ -638,6 +644,7 @@ mod tests {
         );
         assert!(b.text.contains("log_file: (none yet)"));
         assert!(b.log_file.is_none());
+        crate::wsl::set_for_tests(Vec::new());
     }
 
     /// A hub client's Settings, control API, Hosts and Sessions come from its
