@@ -165,6 +165,13 @@ describe('terminal_keys, Option composing a non-ASCII glyph (review w79-4)', () 
     expect(keyToBytes(k('€', { altKey: true, shiftKey: true, code: 'Digit2' }), mac)).toBe('€');
     expect(keyToBytes(k('°', { altKey: true, shiftKey: true, code: 'Digit8' }), mac)).toBe('°');
   });
+
+  it('types Polish Pro letters behind Option+C / Option+L (review w99-6)', () => {
+    expect(keyToBytes(k('ł', { altKey: true, code: 'KeyL' }), mac)).toBe('ł');
+    expect(keyToBytes(k('Ł', { altKey: true, shiftKey: true, code: 'KeyL' }), mac)).toBe('Ł');
+    expect(keyToBytes(k('ć', { altKey: true, code: 'KeyC' }), mac)).toBe('ć');
+    expect(keyToBytes(k('Ć', { altKey: true, shiftKey: true, code: 'KeyC' }), mac)).toBe('Ć');
+  });
 });
 
 describe('terminal_keys.detectMac', () => {

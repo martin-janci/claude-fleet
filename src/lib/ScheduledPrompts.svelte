@@ -6,7 +6,7 @@
   import { untrack } from 'svelte';
   import { errorText, isOlderHub, mayHaveGoneThrough } from './error_copy';
   import { cancelQueuedPrompt, queuePrompt, queuedPrompts, type QueuedPrompt } from './sessions';
-  import { failedPrompts, scheduledWhen, waitingPrompts } from './send_later';
+  import { dismissFailed, dismissedFailed, failedPrompts, scheduledWhen, waitingPrompts } from './send_later';
   import { heldPreview } from './composer_hold';
   import { push, pushError } from './toasts';
   import { hubActionBlocked, hubStatus } from './hub';
@@ -26,8 +26,9 @@
   let waiting = $state<QueuedPrompt[]>([]);
   /** Prompts whose typing failed in the last day (review w92-3). */
   let failed = $state<QueuedPrompt[]>([]);
-  /** Failed prompts the person dismissed in this window. */
-  const dismissed = new Set<number>();
+  /** A failed prompt being sent again: one at a time, so a double click
+   *  cannot queue its words twice (review w99-2). */
+  let resending = $state<number | null>(null);
   // The session `waiting` was read for. One instance serves every session
   // (ConversationPanel is not keyed), so the list is drawn, and a cancel
   // sent, only for the session it belongs to.
@@ -69,7 +70,8 @@
     if (mine !== seq) return;
     if (r.ok) {
       waiting = waitingPrompts(r.value ?? []);
-      failed = failedPrompts(r.value ?? [], Math.floor(Date.now() / 1000), dismissed);
+      const now = Math.floor(Date.now() / 1000);
+      failed = failedPrompts(r.value ?? [], now, dismissedFailed(now));
       waitingFor = id;
       stale = false;
     } else if (NO_LIST.has(r.error.code) || isOlderHub(r.error) || waitingFor !== id) {
@@ -138,18 +140,22 @@
   /** A failed prompt sent again, when the session is next idle. */
   async function sendAgain(q: QueuedPrompt) {
     const owner = waitingFor;
-    if (owner === null) return;
+    if (owner === null || resending !== null) return;
+    resending = q.id;
     const r = await queuePrompt(owner, q.body);
     if (!r.ok) {
+      resending = null;
       pushError(r.error, 'Could not send it again');
       return;
     }
-    dismissed.add(q.id);
+    dismissFailed(q, Math.floor(Date.now() / 1000));
+    failed = failed.filter((f) => f.id !== q.id);
+    resending = null;
     if (sessionId === owner) await load(owner);
   }
 
   function dismiss(q: QueuedPrompt) {
-    dismissed.add(q.id);
+    dismissFailed(q, Math.floor(Date.now() / 1000));
     failed = failed.filter((f) => f.id !== q.id);
   }
 
@@ -167,14 +173,14 @@
 {#if shown.length > 0 || shownFailed.length > 0}
   <div class="scheduled" data-testid="conv-scheduled">
     {#each shownFailed as q (q.id)}
-      <div class="scheduled-chip scheduled-failed" role="alert" data-testid="conv-scheduled-failed">
+      <div class="scheduled-chip scheduled-failed" role="status" data-testid="conv-scheduled-failed">
         <span class="scheduled-text" title={q.body}>Not sent: {heldPreview(q.body)}</span>
         {#if q.error}<span class="scheduled-when" title={q.error}>· {q.error}</span>{/if}
         <button
           type="button"
           class="btn btn--quiet scheduled-cancel"
           data-testid="conv-scheduled-send-again"
-          disabled={readBlocked !== null}
+          disabled={resending !== null || readBlocked !== null}
           onclick={() => void sendAgain(q)}>Send again</button>
         <button
           type="button"

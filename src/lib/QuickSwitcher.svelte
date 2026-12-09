@@ -42,6 +42,7 @@
   import { catalog } from './assets';
   import { selectedSession, selectSessionExplicitly } from './selection';
   import { openFleetSession, selectedFleetSession, visibleExtraFleets } from './fleets';
+  import { anchor } from './fleet_filters';
   import { requestNewSession } from './new_session_request';
   import { detectMac } from './terminal_keys';
   import {
@@ -318,7 +319,7 @@
     scopeEntries(
       [
         ...buildEntries($sessions, $projects, $hosts),
-        ...fleetSessionEntries($visibleExtraFleets),
+        ...fleetSessionEntries($visibleExtraFleets, $anchor),
         ...assetEntries($catalog),
         ...commandEntries(),
         ...commandRows(paletteCommands({ selected: paletteSelected, sessionView: $sessionView }), isMac),

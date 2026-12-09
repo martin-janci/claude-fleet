@@ -252,8 +252,10 @@ export function keyToBytes(ev: KeyLike, opts: KeyOpts): string | null {
 
 /** The Option chords a Mac sends as Meta when its layout composes a
  *  non-ASCII glyph there (review w79-4): readline/zsh word motions and
- *  edits, yank / last argument, and digits (a numeric argument). */
-const MAC_META_KEYS = new Set(['b', 'f', 'd', 'u', 'l', 'c', 't', 'y', '.', '<', '>', '_', ...'0123456789']);
+ *  delete-word, yank / last argument, and digits (a numeric argument).
+ *  Not the case changes and transpose (u l c t, review w99-6): Polish Pro
+ *  composes ć and ł on Option+C and Option+L, letters people type daily. */
+const MAC_META_KEYS = new Set(['b', 'f', 'd', 'y', '.', '<', '>', '_', ...'0123456789']);
 
 /** True when `el` is a text-entry control — a keystroke there belongs to the
  *  field, not to a global shortcut. */

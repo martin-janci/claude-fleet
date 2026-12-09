@@ -28,6 +28,7 @@ import { rowMatches, sessionFilterRow, type FilterRow } from './sidebar_index';
 import type { Mission } from './missions';
 import type { FleetInfo, FleetRows } from './fleets';
 import { isLostRow } from './lost_fold';
+import { fleetListView, type Anchor } from './fleet_filters';
 
 /** A cached tracker ticket or own task and the section it is listed under. */
 export interface SwitcherTicket {
@@ -353,12 +354,28 @@ function worktreeLabel(s: SessionRow, p: ProjectTreeRow | undefined): string | n
 /** The extra fleets' sessions, each labelled with its fleet and keyed by
  *  it, so ⌘K reaches another fleet's work as the sidebar does (review
  *  w90-4). `extras` is what the fleet filter shows (`visibleExtraFleets`);
- *  a lost row is the sidebar's fold, not a place to jump to. */
-export function fleetSessionEntries(extras: readonly { fleet: FleetInfo; rows: FleetRows }[]): SwitcherEntry[] {
+ *  a lost row is the sidebar's fold, not a place to jump to. The Machine /
+ *  Org anchor applies as in the sidebar (`fleetListView`, review w99-1):
+ *  that fleet's own org ids when it anchors, nothing of it when another
+ *  fleet does. `scopeEntries` leaves these rows alone. */
+export function fleetSessionEntries(
+  extras: readonly { fleet: FleetInfo; rows: FleetRows }[],
+  anchor: Anchor | null = null,
+): SwitcherEntry[] {
   const out: SwitcherEntry[] = [];
   for (const { fleet, rows } of extras) {
     const byId = new Map(rows.projects.map((p) => [p.project.id, p]));
-    for (const s of rows.sessions.values()) {
+    const { shown } = fleetListView(fleet.id, rows, {
+      anchor,
+      search: '',
+      recency: 'all',
+      nowSec: 0,
+      showBg: true,
+      agent: 'any',
+      needsYouOnly: false,
+      needs: new Set(),
+    });
+    for (const s of shown) {
       if (isLostRow(s)) continue;
       const p = s.project_id == null ? undefined : byId.get(s.project_id);
       const projectName = p ? `${p.project.owner}/${p.project.repo}` : null;
@@ -697,6 +714,10 @@ export function scopeEntries(
 ): SwitcherEntry[] {
   if (scope === 'all') return [...entries];
   return entries.filter((e) => {
+    // Another fleet's row: its org ids are that hub's, so the primary's
+    // scope says nothing about it (`fleetSessionEntries` applies the
+    // anchor instead, review w99-1).
+    if (e.fleet) return true;
     if (e.kind === 'session' && e.session) {
       return rowMatches(sessionFilterRow(e.session, sessionScope), { scope });
     }

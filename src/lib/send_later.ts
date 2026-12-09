@@ -4,6 +4,7 @@
 // `skip_if_archived`). Pure and clock-taking, so the tests hold the time;
 // SendLaterSheet.svelte renders it.
 import type { SendLaterTiming } from './sessions';
+import { readPref, writePref } from './prefs';
 
 export type SendLaterChoice = 'idle' | 'hour' | 'tomorrow' | 'limit' | 'at';
 
@@ -113,6 +114,28 @@ export function failedPrompts<T extends { failed_at?: number | null; cancelled_a
   return rows
     .filter((q) => !!q.failed_at && !q.cancelled_at && nowSec - q.failed_at <= FAILED_SHOWN_SECS && !dismissed.has(q.id))
     .sort((a, b) => (b.failed_at ?? 0) - (a.failed_at ?? 0));
+}
+
+const DISMISSED_KEY = 'scheduled.failed.dismissed';
+type Dismissed = [id: number, failedAt: number][];
+const isDismissed = (v: unknown): v is Dismissed =>
+  Array.isArray(v) && v.every((e) => Array.isArray(e) && e.length === 2 && e.every((n) => typeof n === 'number'));
+function readDismissed(nowSec: number): Dismissed {
+  return readPref<Dismissed>(DISMISSED_KEY, [], isDismissed).filter(([, at]) => nowSec - at <= FAILED_SHOWN_SECS);
+}
+
+/** The failed prompts the person dismissed or sent again, kept across a
+ *  relaunch and the pop-out for as long as the hub shows them (review
+ *  w99-3): forgotten, a chip whose words already went came back with its
+ *  Send again. */
+export function dismissedFailed(nowSec: number): Set<number> {
+  return new Set(readDismissed(nowSec).map(([id]) => id));
+}
+
+/** Remember `q` as dismissed, dropping entries past the shown window. */
+export function dismissFailed(q: { id: number; failed_at?: number | null }, nowSec: number): void {
+  const kept = readDismissed(nowSec).filter(([id]) => id !== q.id);
+  writePref<Dismissed>(DISMISSED_KEY, [...kept, [q.id, q.failed_at ?? nowSec]]);
 }
 
 /** When a waiting prompt goes, in the words the sheet used to schedule it. */

@@ -550,7 +550,9 @@
     const now = Date.now();
     const slept = now - lastWakeTick > WAKE_TICK_MS + 60_000;
     lastWakeTick = now;
-    if (slept) {
+    // A hidden window's timers are throttled, so a late tick there is not a
+    // sleep; it re-fetches on `visibilitychange` when it returns (w99-4).
+    if (slept && document.visibilityState === 'visible') {
       lastFocusFetch = 0;
       onFocus();
     }

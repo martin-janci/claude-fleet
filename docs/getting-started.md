@@ -86,7 +86,7 @@ Opens the Get started wizard: host, project and agent in one place. Done once a 
 
 The dialog offers a generated name ("blue sirius") so you never have to invent one — press **🎲** or **Ctrl/⌘+R** to roll another, type over it to use your own, and **Enter** to create. The name becomes the session label, the branch/worktree slug (`blue-sirius`) and the tail of the tmux name (`dev-<owner>-<repo>--blue-sirius`); leave the tmux name empty and fleet picks one. The dialog remembers the host, worktree and type you last used per project.
 
-### Connect GitHub for PRs
+### Connect GitHub issues
 
 Opens **Settings → Trackers**. Done once a GitHub tracker has synced successfully (see *Connect a tracker* below).
 

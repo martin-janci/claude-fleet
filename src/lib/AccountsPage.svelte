@@ -240,6 +240,8 @@
   }
   const nicknameBlocked = $derived(hubActionBlocked('set_account_nickname', $hubStatus, $hubConnection));
   const projectsBlocked = $derived(hubActionBlocked('set_account_projects', $hubStatus, $hubConnection));
+  // The daily limit is an `add_account` call (review w99-5).
+  const dailyLimitBlocked = $derived(hubActionBlocked('add_account', $hubStatus, $hubConnection));
   // Review 2026-11-03 D3: on a paired desktop usage is read by the hub, so
   // Refresh would only raise an error, and this app keeps no history.
   const refreshBlocked = $derived(hubActionBlocked('refresh_account_usage', $hubStatus, $hubConnection));
@@ -674,7 +676,11 @@
             <!-- The limit a spent-limit refusal sends the person here to change (review w49-1). -->
             {@const keyLogin = a.logins.find((l) => l.profile)}
             {#if keyLogin?.profile}
-              <DailyLimitEditor host={keyLogin.host} profile={keyLogin.profile} />
+              <DailyLimitEditor
+                host={keyLogin.host}
+                profile={keyLogin.profile}
+                blocked={dailyLimitBlocked}
+              />
             {/if}
           {/if}
 

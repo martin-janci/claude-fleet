@@ -20,6 +20,8 @@
     SIGNAL_LOST_AFTER_MS,
   } from './hub_connection';
   import { checkForUpdate, desktopUpdate, installUpdate } from './updates';
+  import { openUrl } from '@tauri-apps/plugin-opener';
+  import { push, pushError } from './toasts';
   import Loader from './Loader.svelte';
   import Banner from './kit/Banner.svelte';
   import Button from './kit/Button.svelte';
@@ -66,8 +68,28 @@
       return;
     }
     checking = true;
-    await checkForUpdate(true);
+    const r = await checkForUpdate(true);
     checking = false;
+    // Review w99-8: every outcome says something, or the banner's one
+    // button looks dead. An in-place update turns it into "Update now".
+    if (!r.ok) {
+      pushError(r.error, 'Update check failed', undefined, { read: true });
+      return;
+    }
+    const u = r.value;
+    if (u.status !== 'update_available') {
+      push({ kind: 'info', message: 'No newer version of this app yet', sub: `This is ${u.installed}.` });
+    } else if (u.install !== 'in_place') {
+      const url = u.download_url;
+      push({
+        kind: 'info',
+        message: `${u.version ?? 'A newer version'} is available`,
+        sub: url
+          ? 'This install does not update itself: download it to update.'
+          : 'This install does not update itself: update it the way it was installed.',
+        ...(url ? { action: { label: 'Download', run: () => void openUrl(url) } } : {}),
+      });
+    }
   }
 
   async function retry() {
