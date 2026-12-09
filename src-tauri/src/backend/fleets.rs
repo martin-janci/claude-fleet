@@ -58,8 +58,9 @@ pub const FLEET_EVENT: &str = "fleet:event";
 /// The event kinds an extra fleet's bridge subscribes to (`/events?kinds=`):
 /// what the window keeps of an extra fleet (`ROW_EVENTS` in
 /// `src/lib/fleets.ts`). The rest would cross the link and IPC only to be
-/// dropped (review w08-3).
-pub const EXTRA_FLEET_KINDS: &str = "session,host,project";
+/// dropped (review w08-3). `grant` carries `grant:changed`, which decides
+/// which of that fleet's rows wait on this person (review w90-1).
+pub const EXTRA_FLEET_KINDS: &str = "session,host,project,grant";
 
 /// The `fleet:event` name [`Fleets::load`] sends after it adds each fleet,
 /// so a window that listed the fleets first lists them again.
@@ -310,6 +311,11 @@ pub trait FleetLinks: Send + Sync {
 /// One extra fleet, live.
 struct FleetHandle {
     record: ExtraFleet,
+    /// When this fleet was added, as an order: loaded in the stored (added)
+    /// order, a new one after every other. Of two fleets that name the same
+    /// hub, the one added LATER is the duplicate, whatever the slot ids sort
+    /// as (review w12-3). A Retry keeps it.
+    seq: u64,
     /// `None` while the stored row cannot be used; `unavailable` says why.
     backend: Option<Arc<FleetBackend>>,
     status: Option<Arc<HubConnectionStatus>>,
@@ -395,6 +401,8 @@ pub struct Fleets {
     records_lock: Mutex<()>,
     /// See [`PrimaryIdentity`]; `None` in tests that are not about it.
     primary_identity: Option<PrimaryIdentity>,
+    /// The next [`FleetHandle::seq`].
+    next_seq: std::sync::atomic::AtomicU64,
 }
 
 impl Fleets {
@@ -414,6 +422,7 @@ impl Fleets {
             handles: RwLock::new(BTreeMap::new()),
             records_lock: Mutex::new(()),
             primary_identity: None,
+            next_seq: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -425,20 +434,21 @@ impl Fleets {
     }
 
     /// Which fleet `id` is the same hub as, by the fleet ids the hubs named:
-    /// the primary, or an extra fleet earlier in slot order. `None` while
-    /// either side has not named one.
+    /// the primary, or an extra fleet added earlier. `None` while either side
+    /// has not named one.
     fn duplicate_label(
         handles: &BTreeMap<String, FleetHandle>,
         id: &str,
         primary_fleet_id: Option<&str>,
     ) -> Option<String> {
-        let mine = handles.get(id)?.status.as_ref()?.fleet_id()?;
+        let me = handles.get(id)?;
+        let mine = me.status.as_ref()?.fleet_id()?;
         if primary_fleet_id == Some(mine.as_str()) {
             return Some("the primary fleet".to_string());
         }
         handles
             .iter()
-            .take_while(|(slot, _)| slot.as_str() != id)
+            .filter(|(slot, h)| slot.as_str() != id && h.seq < me.seq)
             .find(|(_, h)| {
                 h.status
                     .as_ref()
@@ -485,8 +495,12 @@ impl Fleets {
     /// that fleet's token; never anyone else's.
     fn connect(&self, record: ExtraFleet) -> FleetHandle {
         let cancel = self.shutdown.child_token();
+        let seq = self
+            .next_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let unusable = |reason: String| FleetHandle {
             record: record.clone(),
+            seq,
             backend: None,
             status: None,
             unavailable: Some(reason),
@@ -541,6 +555,7 @@ impl Fleets {
         );
         FleetHandle {
             record,
+            seq,
             backend: Some(backend),
             status: Some(status),
             unavailable: None,
@@ -803,6 +818,7 @@ impl Fleets {
             if e.code != codes::E_NOTFOUND {
                 let unusable = FleetHandle {
                     record: handle.record,
+                    seq: handle.seq,
                     backend: None,
                     status: None,
                     unavailable: Some(format!("remove did not finish: {}", e.message)),
@@ -848,16 +864,17 @@ impl Fleets {
     /// Retry cancels what it replaces, so a cancelled token is that sign.
     pub fn retry(&self, id: &str) -> Result<(), IpcError> {
         let gone = || IpcError::new(codes::E_NOTFOUND, format!("no fleet {id:?} is configured"));
-        let (record, started_from) = {
+        let (record, started_from, seq) = {
             let handles = self.read();
             let handle = handles.get(id).ok_or_else(gone)?;
             if let Some(status) = &handle.status {
                 status.retry_now();
                 return Ok(());
             }
-            (handle.record.clone(), handle.cancel.clone())
+            (handle.record.clone(), handle.cancel.clone(), handle.seq)
         };
-        let handle = self.connect(record);
+        let mut handle = self.connect(record);
+        handle.seq = seq;
         let mut handles = self.write();
         if started_from.is_cancelled() || !handles.contains_key(id) {
             drop(handles);

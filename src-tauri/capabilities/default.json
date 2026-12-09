@@ -17,6 +17,9 @@
     "notification:allow-remove-listener",
     "core:window:allow-close",
     "core:window:allow-set-focus",
+    "core:window:allow-unminimize",
+    "core:window:allow-show",
+    "core:window:allow-set-title",
     "core:webview:allow-set-webview-zoom"
   ]
 }

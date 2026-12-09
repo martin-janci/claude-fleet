@@ -467,6 +467,37 @@ fn mark_stale_sessions(s: &Store, host_alias: &str, profile: Option<&str>, at: i
     write_stale(s, &stale);
 }
 
+/// A person saved a new key or token on `profile` (review w14-2): every
+/// session live under it still exports the old one, whether or not the
+/// login was signed out when it was replaced. A key rotated before the old
+/// one was revoked otherwise never marked them, and their first 401 signed
+/// the new key out.
+pub(crate) fn note_credential_replaced(s: &Store, host_alias: &str, profile: &str, at: i64) {
+    mark_stale_sessions(s, host_alias, Some(profile), at);
+}
+
+/// The login `profile` on `host_alias` was removed (review w14-5): drop
+/// its queued notes and its cleared mark, so the next pass does not bring
+/// back a signed-out card for a profile that no longer exists.
+pub fn forget(s: &Store, host_alias: &str, profile: Option<&str>) {
+    with_noted(|q| {
+        q.retain(|n| !(n.obs.host_alias == host_alias && n.obs.profile.as_deref() == profile))
+    });
+    let mut c = read_cleared(s);
+    let before = c.len();
+    c.retain(|(h, p, _)| !(h == host_alias && p.as_deref() == profile));
+    if c.len() != before {
+        match serde_json::to_string(&c) {
+            Ok(json) => {
+                if let Err(e) = s.set_setting(CLEARED_KEY, &json) {
+                    tracing::debug!(error = %e, "[login-health] cleared mark not dropped");
+                }
+            }
+            Err(e) => tracing::debug!(error = %e, "[login-health] cleared marks not encoded"),
+        }
+    }
+}
+
 /// Session `session_id`'s `claude` was relaunched (restart, recreate,
 /// repair, Switch account): it runs on its login's current credential.
 pub fn note_relaunched(s: &Store, session_id: i64) {
@@ -771,6 +802,33 @@ mod tests {
     /// the old one. Its turns AFTER the clear must not mark the login
     /// signed out again (nothing rechecks such a login); once the session
     /// is relaunched, its pane counts again.
+    /// w14-2: a key rotated while the old one still worked marks the
+    /// sessions on it, so their later 401 does not sign the new key out.
+    /// w14-5: a removed login's queued notes go with it.
+    #[test]
+    fn a_rotated_key_and_a_removed_login_leave_no_signed_out_card() {
+        let s = Store::open_in_memory().unwrap();
+        s.upsert_host("nh").unwrap();
+        let old = s
+            .upsert_session("old", "nh", None, None, 1, 1, "running", None)
+            .unwrap();
+        s.set_session_profile(old, Some("api")).unwrap();
+        let out =
+            |s: &Store, p: &str| is_signed_out(&s.get_host_row("nh").unwrap().unwrap(), Some(p));
+        note_credential_replaced(&s, "nh", "api", 1_000);
+        note_signed_out_from_pane("nh", Some("api"), 1_500, Some(old));
+        drain_noted(&s, 1_510);
+        assert!(
+            !out(&s, "api"),
+            "the old session's 401 is about the old key"
+        );
+
+        note_signed_out_from_pane("nh", Some("gone"), 1_600, None);
+        forget(&s, "nh", Some("gone"));
+        drain_noted(&s, 1_610);
+        assert!(!out(&s, "gone"), "a removed login's note went with it");
+    }
+
     #[test]
     fn a_session_still_on_the_replaced_token_does_not_sign_the_login_out() {
         let s = Store::open_in_memory().unwrap();

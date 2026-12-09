@@ -688,6 +688,22 @@ pub(crate) fn attach_alias(
     }
 }
 
+/// [`attach_alias`], except for another fleet's session (`away`), whose
+/// alias names that hub's machine: never this one (review w12-1), even
+/// when this machine's agent is recorded under the same alias and its tmux
+/// has a session of that name.
+pub(crate) fn attach_alias_for(
+    away: bool,
+    host_alias: &str,
+    identity: impl FnOnce() -> Option<fleet_proto::identity::LocalIdentity>,
+    has_session: impl FnOnce() -> bool,
+) -> String {
+    if away {
+        return host_alias.to_string();
+    }
+    attach_alias(host_alias, identity(), has_session)
+}
+
 /// Whether this machine's own tmux has the session `name`, exactly. Blocking
 /// (one short `tmux has-session`); never called under a lock.
 fn local_tmux_has_session(name: &str) -> bool {
@@ -829,6 +845,11 @@ pub struct PtyOpenArgs {
     /// Initial PTY size from the frontend's xterm.js fit().
     pub cols: u16,
     pub rows: u16,
+    /// The session is another fleet's (review w12-1): its alias is that
+    /// hub's name, so this machine's own agent identity or WSL distribution
+    /// never stands in for it, and the attach always goes over ssh.
+    #[serde(default)]
+    pub away: bool,
 }
 
 /// Attach the PTY `args.id` to a session's tmux pane.
@@ -902,7 +923,7 @@ fn open_blocking(
     // On Windows the agent of an agent host the desktop runs on lives in a
     // WSL distribution, whose identity file the desktop's own home does not
     // hold: ask the running distributions (`None` everywhere else).
-    let own_distro = if fleet_core::wsl::is_wsl_host(&args.host_alias) {
+    let own_distro = if args.away || fleet_core::wsl::is_wsl_host(&args.host_alias) {
         None
     } else {
         fleet_core::wsl::distro_hosting(&args.host_alias, &args.session_name)
@@ -911,9 +932,10 @@ fn open_blocking(
     let host_alias = if is_wsl {
         args.host_alias.clone()
     } else {
-        attach_alias(
+        attach_alias_for(
+            args.away,
             &args.host_alias,
-            fleet_core::home::home_dir().and_then(|h| fleet_proto::identity::read(&h)),
+            || fleet_core::home::home_dir().and_then(|h| fleet_proto::identity::read(&h)),
             || local_tmux_has_session(&args.session_name),
         )
     };
@@ -1399,6 +1421,9 @@ mod tests {
             attach_alias("local", me(), || panic!("never asked")),
             "local"
         );
+        // Review w12-1: another fleet's `mac` is that hub's machine.
+        assert_eq!(attach_alias_for(true, "mac", me, || true), "mac");
+        assert_eq!(attach_alias_for(false, "mac", me, || true), "local");
     }
 
     #[test]
@@ -2005,7 +2030,13 @@ mod tests {
         // its buffer was cleared; the second is live with its own buffer.
         assert!(died(pid1), "first attachment must be killed on re-open");
         assert!(alive(pid2));
-        assert!(sh1.buffer.lock().unwrap().bytes.is_empty());
+        // The stale text is gone. Not "empty": the old writer thread may
+        // still note its own write error into the detached buffer (w68-1).
+        {
+            let b = sh1.buffer.lock().unwrap();
+            let text = String::from_utf8_lossy(&b.bytes);
+            assert!(!text.contains("stale"), "{text:?}");
+        }
         assert!(state.lock().unwrap().is_open(ID));
 
         close_pty(&state, ID);

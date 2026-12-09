@@ -316,6 +316,14 @@ pub fn tmux_name(value: &str) -> Result<(), IpcError> {
             "session name must not end in --sh and a number; that suffix names a terminal",
         ));
     }
+    // Add account's sign-in panes: every list leaves them out, and a sign-in
+    // that finds one by its name reuses or kills it (review w37-6).
+    if value.starts_with(crate::tmux::LOGIN_SESSION_PREFIX) {
+        return Err(invalid(format!(
+            "session name must not start with {}; that prefix names a sign-in pane",
+            crate::tmux::LOGIN_SESSION_PREFIX
+        )));
+    }
     Ok(())
 }
 

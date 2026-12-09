@@ -64,7 +64,7 @@ describe('getStartedItems', () => {
       'Add a host',
       'Sign in a Claude account',
       'Start your first session',
-      'Connect GitHub for PRs',
+      'Connect GitHub issues',
       'Pair your phone',
       'Turn on a routine',
     ]);

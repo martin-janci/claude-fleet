@@ -331,9 +331,12 @@ pub fn plan(
     // Accounts some live session in the fleet runs on: their use moves, so
     // an old reading of theirs may be hours behind. A session on a
     // signed-out login spends nothing (review w10-2).
+    // Claude panes only, as placement counts them (review w15-3): a shell
+    // pane carries the host's account and spends nothing on it.
     let in_use: BTreeSet<&str> = sessions
         .iter()
         .filter(|r| r.status != "ghost" && r.lost_at.is_none())
+        .filter(|r| r.kind != "shell" && r.agent == crate::store::AGENT_CLAUDE)
         .filter(|r| !signed_out_at(&r.host_alias, r.claude_profile.as_deref()))
         .filter_map(|r| r.account_uuid.as_deref())
         .collect();
@@ -472,7 +475,13 @@ pub fn plan(
         };
         taken.insert(target.account_uuid.clone());
         let continue_after = match answering_person(row, personal_owner) {
-            Some(p) => s.person_auto_switch_continue(p)? && last_turn_cut_off(s, row.id, reason)?,
+            // A turn Claude Code parked at its quota has not ended, so the
+            // newest turn end is an earlier one; the restart discards the
+            // parked turn, so it is told to continue too (review w83-2).
+            Some(p) => {
+                s.person_auto_switch_continue(p)?
+                    && (parked || last_turn_cut_off(s, row.id, reason)?)
+            }
             None => false,
         };
         out.push(Planned {
@@ -800,15 +809,39 @@ pub async fn run_with(
             );
             continue;
         }
-        {
+        let (prev_session, prev_target) = {
             let mut r = recent.lock().unwrap_or_else(|e| e.into_inner());
-            r.sessions.insert(p.session_id, now);
-            // A failed try counts too: whether the restart got as far as
-            // the new login is not known.
-            r.targets.insert(p.target.account_uuid.clone(), now);
-        }
+            (
+                r.sessions.insert(p.session_id, now),
+                // A failed try counts too: whether the restart got as far
+                // as the new login is not known.
+                r.targets.insert(p.target.account_uuid.clone(), now),
+            )
+        };
         let profile = p.target.profile.clone().unwrap_or_default();
         let result = switcher.switch(&p.host_alias, &p.tmux_name, &profile).await;
+        // Review w83-3: someone else (a person's Switch now, a Restart) is
+        // relaunching this pane. Not our failure: no event, no backoff, and
+        // the target is not taken; the next run plans it afresh.
+        if let Err(e) = &result {
+            if e.code == crate::ipc_error::codes::E_CONFLICT {
+                tracing::debug!(
+                    "[account-switch] {} on {} is being relaunched by someone else; left alone",
+                    p.tmux_name,
+                    p.host_alias
+                );
+                let mut r = recent.lock().unwrap_or_else(|e| e.into_inner());
+                match prev_session {
+                    Some(at) => r.sessions.insert(p.session_id, at),
+                    None => r.sessions.remove(&p.session_id),
+                };
+                match prev_target {
+                    Some(at) => r.targets.insert(p.target.account_uuid.clone(), at),
+                    None => r.targets.remove(&p.target.account_uuid),
+                };
+                continue;
+            }
+        }
         let (kind, code) = match &result {
             Ok(()) => {
                 report.switched += 1;

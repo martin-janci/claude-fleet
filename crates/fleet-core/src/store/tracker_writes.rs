@@ -45,7 +45,10 @@ pub fn comment_write_url(comment_id: i64) -> String {
 }
 
 /// Attempts before a write is given up (`failed`).
-pub const WRITE_MAX_ATTEMPTS: i64 = 5;
+/// Twelve: the doubling backoff (1 min … 6 h) then spans about 20 hours, so
+/// a laptop offline for a train ride or a tracker down for an afternoon
+/// does not give up every queued write (w32-2; five ended after ~15 min).
+pub const WRITE_MAX_ATTEMPTS: i64 = 12;
 
 /// One outbox row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -291,18 +294,23 @@ impl Store {
     /// fleet comment is still live: what the tracker's own comment list
     /// leaves out, since fleet already shows each as its own. A comment
     /// deleted in fleet stays at the tracker, so it shows from there again.
+    /// Matched by the fleet comment's task `item_id` too: a ticket whose key
+    /// changed since (moved to another project or team) keeps its outbox
+    /// rows under the old key (w39-3).
     pub fn posted_comment_ids(
         &self,
         tracker_id: i64,
         item_key: &str,
+        item_id: i64,
     ) -> Result<std::collections::HashSet<String>, IpcError> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT w.remote_id FROM tracker_writes w \
                JOIN work_item_comments c ON w.url = 'fleet-comment:' || c.id \
-             WHERE w.tracker_id = ?1 AND w.item_key = ?2 AND w.op = 'comment' \
+             WHERE w.tracker_id = ?1 AND (w.item_key = ?2 OR c.item_id = ?3) \
+               AND w.op = 'comment' \
                AND w.state = 'done' AND w.remote_id IS NOT NULL AND c.deleted_at IS NULL",
         )?;
-        let rows = stmt.query_map(rusqlite::params![tracker_id, item_key], |r| {
+        let rows = stmt.query_map(rusqlite::params![tracker_id, item_key, item_id], |r| {
             r.get::<_, String>(0)
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -395,11 +403,14 @@ impl Store {
         let why: String = why.chars().take(300).collect();
         let mut stmt = self.conn.prepare(
             "UPDATE tracker_writes SET state = 'failed', last_error = ?3, updated_at = ?4 \
-             WHERE tracker_id = ?1 AND op = ?2 AND state = 'pending' RETURNING url",
+             WHERE tracker_id = ?1 AND op = ?2 AND state = 'pending' \
+               AND COALESCE(last_error, '') <> ?5 RETURNING url",
         )?;
-        let rows = stmt.query_map(rusqlite::params![tracker_id, op, why, now_unix()], |r| {
-            r.get::<_, String>(0)
-        })?;
+        // A write being sent right now is the drain's to settle (w39-2).
+        let rows = stmt.query_map(
+            rusqlite::params![tracker_id, op, why, now_unix(), WRITE_SENDING],
+            |r| r.get::<_, String>(0),
+        )?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 

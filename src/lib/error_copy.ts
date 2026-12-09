@@ -115,6 +115,13 @@ function connectionLost(e: Pick<IpcError, 'details'>): boolean {
   return (e.details as { connection_lost?: unknown } | null | undefined)?.connection_lost === true;
 }
 
+/** Whether a failed write may have taken effect all the same: its answer
+ *  never came (a timeout, a dropped connection). A batch must not offer
+ *  such a row in a blanket Retry, which could send it twice (review w35-3). */
+export function mayHaveGoneThrough(e: Pick<IpcError, 'code' | 'details'>): boolean {
+  return connectionLost(e) || mayHaveRun(e);
+}
+
 /** Review w15-4: the same codes from the hub (`details.origin`, set by the
  *  desktop's remote backend): the hub restarts itself only for its store
  *  lock, and restarting this app does nothing for the hub's. */
@@ -127,8 +134,31 @@ function fromHub(e: Pick<IpcError, 'details'>): boolean {
   return (e.details as { origin?: unknown } | null | undefined)?.origin === 'hub';
 }
 
+/** Review w33-4: a strict probe (Add host) that ssh itself failed carries
+ *  `details.ssh_failure.kind` (`ssh_diag::SshFailureKind`); ssh's text goes
+ *  under Details. E_PROBE without it is someone else's probe (an Anthropic
+ *  key check) whose message is already a sentence. */
+const SSH_FAILURE: Record<string, string> = {
+  host_key_unknown: "The host's SSH key isn't in known_hosts yet. Add it to fleet's known_hosts (ssh-keyscan -H), then try again",
+  host_key_changed: "The host's SSH key changed since it was recorded. If it was reinstalled, replace its known_hosts line; otherwise find out why",
+  auth_denied: "The host refused fleet's SSH key. Add fleet's key to the host's authorized_keys",
+  dns_fail: "The host's name doesn't resolve. Check its HostName in the SSH config",
+  refused: 'Nothing answers SSH on that host (connection refused)',
+  timeout: "Couldn't reach the host over SSH (it timed out)",
+  handshake: "The host's SSH server closed the connection before login",
+};
+
+function sshFailurePlain(e: Pick<IpcError, 'code' | 'details'>): string | undefined {
+  if (e.code !== 'E_PROBE') return undefined;
+  const f = (e.details as { ssh_failure?: { kind?: unknown } } | null | undefined)?.ssh_failure;
+  if (!f) return undefined;
+  return (typeof f.kind === 'string' && SSH_FAILURE[f.kind]) || "Couldn't reach the host over SSH";
+}
+
 function plainFor(e: Pick<IpcError, 'code' | 'details'>): string | undefined {
   if (connectionLost(e)) return CONNECTION_LOST;
+  const ssh = sshFailurePlain(e);
+  if (ssh) return ssh;
   if (fromHub(e) && HUB_PLAIN[e.code]) return HUB_PLAIN[e.code];
   return PLAIN[e.code];
 }
@@ -206,11 +236,19 @@ function gitRefusalText(msg: string): string | undefined {
   return undefined;
 }
 
+/** Review w49-3: the forbidden-account refusal ends in an MCP argument hint
+ *  (`(profile "home")`, `(profile unset)`) the desktop has no field for. */
+function accountForbiddenText(msg: string): string | undefined {
+  const out = msg.replace(/ \(profile (?:"[^"]*"|unset)\)/, '');
+  return out === msg ? undefined : out;
+}
+
 /** A code whose backend message is replaced by a sentence built from it or
  *  its details; `undefined` keeps the message. */
 function rewordedFor(e: Pick<IpcError, 'code' | 'details'>, msg: string): string | undefined {
   if (e.code === 'E_LOCAL_ONLY') return localOnlyText(msg);
   if (e.code === 'E_ACCOUNT_LIMIT') return accountLimitText(e.details);
+  if (e.code === 'E_ACCOUNT_FORBIDDEN') return accountForbiddenText(msg);
   if (e.code === 'E_SECRET_MISSING') return secretMissingText(msg);
   if (e.code === 'E_REPO') return gitRefusalText(msg);
   if (e.code === 'E_HUB_UNAVAILABLE') return hubUnavailableText(msg);

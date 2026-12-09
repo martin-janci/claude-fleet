@@ -33,8 +33,14 @@
   let assigning = $state(false);
   let assignee = $state('');
 
+  // Only the newest read lands: an older one (Mine off) answering after a
+  // newer one (Mine on) would show everyone's tasks under a pressed Mine
+  // (review w47-5).
+  let loadSeq = 0;
   async function load() {
+    const mine = ++loadSeq;
     const r = await workTree({ filters: { mine: chips.mine || undefined, archived: true }, limit: 200, per_task: 1 });
+    if (mine !== loadSeq) return;
     loaded = true;
     if (!r.ok) {
       loadError = r.error;
@@ -115,7 +121,9 @@
     note = null;
     const fails: string[] = [];
     for (const t of native) {
-      const r = await editWorkItem(t.item_id, { assignees: who });
+      // Added to each task's own people, not in place of them (review w47-5).
+      const all = [...new Set([...(t.assignees ?? []), ...who])];
+      const r = await editWorkItem(t.item_id, { assignees: all });
       if (!r.ok) fails.push(`${taskLabel(t)}: ${errorText(r.error)}`);
     }
     busy = false;

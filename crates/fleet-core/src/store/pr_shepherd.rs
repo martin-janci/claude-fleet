@@ -140,6 +140,29 @@ impl Store {
             .optional()
     }
 
+    /// Whether a session other than `session_id` was nudged about the same
+    /// pull request, head and condition (w40-1): one nudge per PR holds
+    /// across ticks, not only within one.
+    pub fn shepherd_pr_nudged_elsewhere(
+        &self,
+        pr_url: &str,
+        head_oid: &str,
+        condition: &str,
+        session_id: i64,
+    ) -> Result<bool, rusqlite::Error> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM pr_shepherd_episodes \
+                 WHERE pr_url = ?1 AND head_oid = ?2 AND condition = ?3 \
+                   AND outcome = 'nudged' AND session_id <> ?4 LIMIT 1",
+                params![pr_url, head_oid, condition, session_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
     /// How many nudges the shepherd sent session `session_id` since `since`
     /// (a failed send counts: it was an attempt).
     pub fn count_shepherd_nudges_since(

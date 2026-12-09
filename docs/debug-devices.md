@@ -184,7 +184,10 @@ call can drive the device but not the machine it is attached to:
 - `simctl`: `launch`, `terminate`, `openurl`, `uninstall`, `listapps`,
   `appinfo`, `get_app_container`, `privacy`, `ui`, `status_bar`,
   `location`, `erase`. Not `spawn`, which runs any process on the Mac.
-- `devicectl device`: `info`, `process`, `uninstall`, `reboot`.
+  `--stdout` / `--stderr` (a file on the Mac) are refused.
+- `devicectl device`: `info`, `process`, `uninstall`, `reboot`. Its global
+  `--json-output` / `-j` and `--log-output` write a file on the Mac and are
+  refused.
 
 Output is capped at 256 KiB (`truncated` says so); a command runs at most 600 s.
 

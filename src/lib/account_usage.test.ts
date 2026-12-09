@@ -19,6 +19,7 @@ import {
   paceFraction,
   paceLabel,
   parseHostNotes,
+  loginAgainHint,
   refreshCountdown,
   severity,
   severityBadge,
@@ -382,6 +383,13 @@ describe('parseHostNotes and missingToolText', () => {
     ]);
     expect(parseHostNotes(null)).toEqual([]);
     expect(parseHostNotes('rate limited by the usage endpoint')).toEqual([]);
+  });
+
+  it("keeps a profile's note, and its login hint names the profile (review w49-2)", () => {
+    const notes = parseHostNotes('mac (work): login expired');
+    expect(notes.map((n) => [n.host, n.problem])).toEqual([['mac (work)', 'login_expired']]);
+    expect(loginAgainHint('mac (work)')).toContain('CLAUDE_CONFIG_DIR=~/.claude-profiles/work claude /login');
+    expect(loginAgainHint('mac')).toBe('Run claude /login there.');
   });
 
   it('names what is missing', () => {

@@ -2485,3 +2485,14 @@ describe('the Missions board helpers (gap G3.6)', () => {
     expect(runStateLabel('cancelled')).toBe('Idle · cancelled');
   });
 });
+
+describe('isMissionFilters (review w47-7)', () => {
+  it('takes a stored filter set and refuses a malformed one', async () => {
+    const { isMissionFilters } = await import('./missions');
+    expect(isMissionFilters({})).toBe(true);
+    expect(isMissionFilters({ needsYou: true, mine: false, orgId: 3, projectId: null, mode: 'finite' })).toBe(true);
+    expect(isMissionFilters({ orgId: 'acme' })).toBe(false);
+    expect(isMissionFilters([])).toBe(false);
+    expect(isMissionFilters(null)).toBe(false);
+  });
+});

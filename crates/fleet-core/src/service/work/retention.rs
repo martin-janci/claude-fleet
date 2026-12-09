@@ -67,6 +67,33 @@ impl RetentionDays {
         }
     }
 
+    /// Fold M2's `work.journal_days` into `work.retention.journal_days`
+    /// once, so Settings shows the window the sweep uses: with the legacy
+    /// key alone, the page read "365 (default)" while an old `0` kept the
+    /// journal forever, and the first edit there could delete what the old
+    /// value kept (review w75-1). The new key is written only when the
+    /// legacy one changes the answer (never pinning today's default), then
+    /// the legacy key is dropped.
+    pub fn fold_legacy(s: &Store) -> Result<(), IpcError> {
+        if s.get_setting(settings::LEGACY_WORK_JOURNAL_DAYS)?.is_none() {
+            return Ok(());
+        }
+        if s.get_setting(settings::WORK_RETENTION_JOURNAL_DAYS)?
+            .is_none()
+        {
+            let folded = Self::from_store(s).journal;
+            if folded != days_of(s, settings::WORK_RETENTION_JOURNAL_DAYS) {
+                settings::set(
+                    s,
+                    settings::WORK_RETENTION_JOURNAL_DAYS,
+                    &folded.to_string(),
+                )?;
+            }
+        }
+        s.delete_setting(settings::LEGACY_WORK_JOURNAL_DAYS)?;
+        Ok(())
+    }
+
     pub fn of(&self, t: RetentionTable) -> i64 {
         match t {
             RetentionTable::Journal => self.journal,
@@ -237,7 +264,12 @@ pub fn sweep_capped(store: &Mutex<Store>, now: i64, batch: usize, cap: usize) ->
         ..Default::default()
     };
     let days = match store.lock() {
-        Ok(s) => RetentionDays::from_store(&s),
+        Ok(s) => {
+            if let Err(e) = RetentionDays::fold_legacy(&s) {
+                tracing::warn!(error = %e.message, "[work] folding work.journal_days failed");
+            }
+            RetentionDays::from_store(&s)
+        }
         Err(_) => return out,
     };
     // The write-back outbox is one of these tables, here rather than in a
@@ -334,6 +366,34 @@ mod tests {
         )
         .unwrap();
         assert_eq!(days(&st).journal, 0, "the new key wins, 0 included");
+    }
+
+    /// Review w75-1: the first sweep writes what the legacy key meant into
+    /// the key Settings shows, and drops the legacy key. A legacy value that
+    /// changes nothing pins no default.
+    #[test]
+    fn the_first_sweep_folds_the_legacy_journal_window_into_the_new_key() {
+        for (legacy, want) in [("0", Some("0")), ("900", Some("900")), ("30", None)] {
+            let st = store();
+            {
+                let s = st.lock().unwrap();
+                s.set_setting(settings::LEGACY_WORK_JOURNAL_DAYS, legacy)
+                    .unwrap();
+            }
+            sweep(&st, 1_000_000);
+            let s = st.lock().unwrap();
+            assert_eq!(
+                s.get_setting(settings::WORK_RETENTION_JOURNAL_DAYS)
+                    .unwrap()
+                    .as_deref(),
+                want,
+                "{legacy}"
+            );
+            assert_eq!(
+                s.get_setting(settings::LEGACY_WORK_JOURNAL_DAYS).unwrap(),
+                None
+            );
+        }
     }
 
     #[test]

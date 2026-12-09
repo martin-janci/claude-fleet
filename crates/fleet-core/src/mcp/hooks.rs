@@ -275,7 +275,13 @@ pub async fn handle_hook(
             }
         }
         Err(e) if e.code == codes::E_VALIDATE || e.code == codes::E_INVALID => {
-            tracing::warn!(code = %e.code, error = %e.message, "[hook] rejected payload");
+            tracing::warn!(
+                caller = %caller.label(),
+                event = ?payload.hook_event_name,
+                code = %e.code,
+                error = %e.message,
+                "[hook] rejected payload"
+            );
             StatusCode::BAD_REQUEST.into_response()
         }
         Err(e) if e.code == codes::E_FORBIDDEN => {

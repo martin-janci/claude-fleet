@@ -198,9 +198,18 @@ export function attachCommandFor(
       why: `${s.host_alias} reaches the hub through its fleet-agent, and this machine has no SSH route to it, so there is no command to attach it from another terminal.`,
     };
   if (s.host_alias === 'local') return { command: exact, why: null };
+  // A name that is not a host alias could be an ssh option once pasted
+  // (review w12-2).
+  if (!/^[A-Za-z0-9._][A-Za-z0-9._-]*$/.test(s.host_alias))
+    return { command: null, why: `"${s.host_alias}" is not a host alias ssh can be given, so there is no command to attach it from another terminal.` };
   if (windows && /^wsl-/.test(s.host_alias))
     return { command: null, why: `This session runs in WSL ("${s.host_alias}"): attach from a shell in that distribution with ${exact}.` };
   const host = /^[A-Za-z0-9_.@%+:,/-][A-Za-z0-9_.@%+=:,/-]*$/.test(s.host_alias) ? s.host_alias : quoteAlways(s.host_alias);
+  // Review w78-6: PowerShell (Windows Terminal's default) mangles the POSIX
+  // quoting below. A plain name in double quotes, the remote command quoting
+  // it singly, reads the same in bash, zsh, cmd and PowerShell.
+  if (windows && host === s.host_alias && /^[A-Za-z0-9_@%+=,/-]+$/.test(s.tmux_name))
+    return { command: `ssh -t ${host} "tmux attach -t '=${s.tmux_name}'"`, why: null };
   // ssh joins its words into one string the REMOTE shell parses again, so
   // the remote command is quoted once more as one word: the remote shell
   // then reads `tmux attach -t '=name'`, quoted (zsh there too).
@@ -528,6 +537,12 @@ function scheduleGrantRefresh(): void {
 
 /** Test seam: forget who we are, the way a fresh launch has not asked yet. */
 export function resetAccessForTests(): void {
+  // The module's frame state too, or a test's 300 ms re-read fires inside
+  // the next test (w70-4).
+  if (refreshTimer !== null) clearTimeout(refreshTimer);
+  refreshTimer = null;
+  grantTouchedAt.clear();
+  grantFramesFor = null;
   myPersonId.set(null);
   myGrants.set(new Map());
   myGrantInfo.set(new Map());

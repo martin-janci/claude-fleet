@@ -203,4 +203,22 @@ describe('the multi-start toast (M10.1)', () => {
     // No cross-org failure: no action.
     expect(multiStartToast(args, { key: 'B-2', started: [], failed: [r.failed![1]] }, label)?.action).toBeUndefined();
   });
+
+  it('"Start anyway" is no fresh choice: it offers no start rule (review w35-2)', async () => {
+    const r: MultiStart = {
+      key: 'B-2',
+      started: [],
+      failed: [{ project_id: 1, code: 'E_FORBIDDEN', message: 'B-2 belongs to organisation 2', cross_org: true }],
+    };
+    const args = { reference: 'B-2', project_ids: [1], host_alias: 'h' };
+    const t = multiStartToast(args, r, label)!;
+    invoked.mockReset();
+    invoked.mockResolvedValue({ ok: true, value: { key: 'B-2', started: [session('h', 'b-2', { id: 80, project_id: 1 })] } });
+    const { push } = await import('./toasts');
+    push(t);
+    runToastAction(get(toasts).at(-1)!.id);
+    await vi.waitFor(() => expect(invoked.mock.calls.some((c) => c[0] === 'start_work_multi')).toBe(true));
+    await new Promise((res) => setTimeout(res, 0));
+    expect(invoked.mock.calls.filter((c) => c[0] === 'start_rules')).toHaveLength(0);
+  });
 });

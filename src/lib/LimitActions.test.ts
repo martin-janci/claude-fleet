@@ -121,6 +121,15 @@ describe('LimitActions', () => {
     expect(screen.queryByTestId('limit-switch')).toBeNull();
   });
 
+  it('a wait can be taken back, and the switches come back (review w49-4)', async () => {
+    const sess = session('mac', 'a');
+    render(LimitActions, { props: { sess, resetsAt: RESET_WEEK, accountName: name } });
+    await fireEvent.click(screen.getByTestId('limit-wait'));
+    await fireEvent.click(screen.getByTestId('limit-unwait'));
+    expect(get(waitingOut).has(sess.id)).toBe(false);
+    expect(screen.getByTestId('limit-switch')).toBeTruthy();
+  });
+
   it('a wait for a reset that has passed does not hide a later limit', () => {
     const sess = session('mac', 'a');
     const real = Math.floor(Date.now() / 1000);
@@ -160,7 +169,9 @@ describe('moveToHeadroom', () => {
       ],
       restart,
     );
-    expect(r).toEqual({ moved: 1, stayed: 1, nowhere: 1, failed: 1 });
+    expect(r).toMatchObject({ moved: 1, stayed: 1, nowhere: 1, failed: 1 });
+    // The failed row is named with why (review w35-5).
+    expect(r.failures.map((f) => [f.row.tmux_name, f.why])).toEqual([['bad', 'no']]);
     expect(restart).toHaveBeenCalledWith('mac', 'a', 'spare');
   });
 });
@@ -188,7 +199,7 @@ describe('the account a row bills', () => {
     invoke.mockImplementation(async (cmd: string) => (cmd === 'check_account_headroom' ? byProfile : null));
     const restart = vi.fn(async (): Promise<Result<unknown>> => ({ ok: true, value: null }));
     const r = await moveToHeadroom([{ host_alias: 'mac', tmux_name: 'a', account_uuid: 'acc-work' }], restart);
-    expect(r).toEqual({ moved: 1, stayed: 0, nowhere: 0, failed: 0 });
+    expect(r).toMatchObject({ moved: 1, stayed: 0, nowhere: 0, failed: 0 });
     expect(restart).toHaveBeenCalledWith('mac', 'a', 'spare');
   });
 });
@@ -220,7 +231,7 @@ describe('moveToAccount', () => {
       'acc-spare',
       restart,
     );
-    expect(r).toEqual({ moved: 1, stayed: 1, nowhere: 1, failed: 0 });
+    expect(r).toMatchObject({ moved: 1, stayed: 1, nowhere: 1, failed: 0 });
     expect(restart).toHaveBeenCalledTimes(1);
     expect(restart).toHaveBeenCalledWith('mac', 'a', 'spare');
   });

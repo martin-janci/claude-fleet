@@ -170,6 +170,133 @@ pub fn list(store: &Mutex<Store>, scope: &ViewScope, args: &PrsArgs) -> Result<P
     Ok(PrList { items, total })
 }
 
+/// How often the orphan refresh runs, at most (review w06-17).
+const ORPHAN_REFRESH_EVERY_SECS: i64 = 600;
+/// A PR row unchanged this long, with no live session on it, is re-read.
+const ORPHAN_STALE_SECS: i64 = 1800;
+/// Most PRs one refresh reads: each is a `gh` call on a host.
+const ORPHANS_PER_PASS: usize = 5;
+const ORPHAN_VIEW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// The fields the refresh reads: the probe's own parser takes them.
+const ORPHAN_FIELDS: &str = "url,state,isDraft,mergeStateStatus,headRefOid,reviewDecision,\
+                             statusCheckRollup,mergedAt,title,headRefName";
+
+static ORPHANS_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ORPHANS_LAST: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// When each orphaned PR was last read, so an unchanged row (whose
+/// `updated_at` stays old) is not re-read every pass.
+fn orphans_checked() -> &'static Mutex<std::collections::HashMap<String, i64>> {
+    static CHECKED: std::sync::OnceLock<Mutex<std::collections::HashMap<String, i64>>> =
+        std::sync::OnceLock::new();
+    CHECKED.get_or_init(Default::default)
+}
+
+/// The reconcile tick's hook: at most every [`ORPHAN_REFRESH_EVERY_SECS`],
+/// detached and single-flight, [`refresh_orphans`].
+pub fn maybe_refresh_orphans(
+    store: &std::sync::Arc<Mutex<Store>>,
+    ssh: &std::sync::Arc<crate::ssh::SshClient>,
+) {
+    use std::sync::atomic::Ordering;
+    let now = crate::store::now_unix();
+    if now - ORPHANS_LAST.load(Ordering::Acquire) < ORPHAN_REFRESH_EVERY_SECS {
+        return;
+    }
+    if ORPHANS_RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    ORPHANS_LAST.store(now, Ordering::Release);
+    let store = std::sync::Arc::clone(store);
+    let ssh = std::sync::Arc::clone(ssh);
+    crate::rt::spawn(async move {
+        let _flight = crate::rt::ClearOnDrop::of_static(&ORPHANS_RUNNING);
+        let n = refresh_orphans(&store, &*ssh, now).await;
+        if n > 0 {
+            tracing::info!("[prs] {n} orphaned pull request(s) refreshed");
+        }
+    });
+}
+
+/// Review w06-17: a PR row is refreshed by reconcile only while a live
+/// session sits on its branch, so a session killed before the merge left
+/// Work › Pull requests on "Open · CI running" for good and `pr_merged`
+/// never fired. Re-read up to [`ORPHANS_PER_PASS`] open PRs nothing has
+/// refreshed for [`ORPHAN_STALE_SECS`] with `gh pr view <url>` on the host
+/// that last saw each, and write what changed. Answers how many changed. A
+/// host that is down or a `gh` that fails costs one try per stale period.
+pub async fn refresh_orphans(
+    store: &Mutex<Store>,
+    ssh: &dyn crate::ssh::SshExec,
+    now: i64,
+) -> usize {
+    let candidates = match lock(store).map_err(|e| e.to_string()).and_then(|s| {
+        s.orphan_open_pull_requests(now - ORPHAN_STALE_SECS, 50)
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!("[prs] orphaned pull requests: {e}");
+            return 0;
+        }
+    };
+    let picks: Vec<(String, String)> = {
+        let mut checked = orphans_checked().lock().unwrap_or_else(|p| p.into_inner());
+        checked.retain(|_, at| now - *at < ORPHAN_STALE_SECS);
+        let picks: Vec<_> = candidates
+            .into_iter()
+            .filter(|(url, _)| !checked.contains_key(url))
+            .take(ORPHANS_PER_PASS)
+            .collect();
+        for (url, _) in &picks {
+            checked.insert(url.clone(), now);
+        }
+        picks
+    };
+    let mut changed = 0;
+    for (url, host) in picks {
+        if crate::service::pr_shepherd::merge::validate_pr_url(&url).is_err() {
+            continue;
+        }
+        let script = format!(
+            "gh pr view {} --json {ORPHAN_FIELDS}",
+            crate::shell::quote(&url)
+        );
+        let out = match crate::ssh::run_shell(ssh, &host, &script, ORPHAN_VIEW_TIMEOUT).await {
+            Ok(o) if o.status.success() => o,
+            Ok(o) => {
+                tracing::debug!(
+                    "[prs] gh pr view {url} on {host}: {}",
+                    String::from_utf8_lossy(&o.stderr).trim()
+                );
+                continue;
+            }
+            Err(e) => {
+                tracing::debug!("[prs] gh pr view {url} on {host}: {e}");
+                continue;
+            }
+        };
+        let info =
+            crate::service::outcome::pr_info_from_json(&String::from_utf8_lossy(&out.stdout));
+        let (Some(seen), Some(ev)) = (info.pr_url.as_deref(), info.evidence.as_ref()) else {
+            continue;
+        };
+        if seen != url {
+            continue;
+        }
+        let wrote = lock(store).map_err(|e| e.to_string()).and_then(|s| {
+            s.refresh_pull_request(&url, info.ci_status.as_deref(), ev, now)
+                .map_err(|e| e.to_string())
+        });
+        match wrote {
+            Ok(true) => changed += 1,
+            Ok(false) => {}
+            Err(e) => tracing::warn!("[prs] refresh {url}: {e}"),
+        }
+    }
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,6 +322,40 @@ mod tests {
             at,
         )
         .unwrap();
+    }
+
+    /// Review w06-17: an open PR no live session shows is re-read with
+    /// `gh pr view` on the host that saw it, once per stale period.
+    #[tokio::test]
+    async fn an_orphaned_open_pr_is_refreshed_from_github() {
+        use crate::ssh_fake::{FakeSsh, Match, Reply};
+        let st = Mutex::new(Store::open_in_memory().unwrap());
+        seed(&st.lock().unwrap(), 9001, "OPEN", 10, None, 100);
+        seed(&st.lock().unwrap(), 9002, "OPEN", 11, None, 99_000);
+        let fake = FakeSsh::new();
+        fake.on_host(
+            "trn",
+            Match::script_contains("gh pr view"),
+            Reply::ok(
+                r#"{"url":"https://github.com/o/r/pull/9001","state":"MERGED",
+                    "mergedAt":"2026-12-01T10:00:00Z","headRefOid":"abc1234",
+                    "isDraft":false,"statusCheckRollup":[]}"#,
+            ),
+        );
+        let now = 100_000;
+        assert_eq!(refresh_orphans(&st, &fake, now).await, 1);
+        let row = st
+            .lock()
+            .unwrap()
+            .pull_request_by_url("https://github.com/o/r/pull/9001")
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, "MERGED");
+        assert!(row.merged_at.is_some());
+        // The fresh row (9002) was not read; nothing is read twice.
+        assert_eq!(fake.calls().len(), 1);
+        assert_eq!(refresh_orphans(&st, &fake, now + 60).await, 0);
+        assert_eq!(fake.calls().len(), 1);
     }
 
     fn args(state: Option<&str>) -> PrsArgs {

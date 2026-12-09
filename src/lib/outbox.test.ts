@@ -412,6 +412,26 @@ describe('outbox: settling into the transcript', () => {
     expect(h.msgs()).toEqual([]);
   });
 
+  it('a send whose answer was lost settles once the transcript carries it (review w92-1)', async () => {
+    const h = harness({ 1: idle() });
+    h.box.enqueue(A, { kind: 'prompt', text: 'ship it' });
+    await flush();
+    h.sends[0].done({ ok: false, error: { code: 'E_HUB_UNREACHABLE', message: 'lost', details: { connection_lost: true } } });
+    await flush();
+    expect(h.msgs()[0]).toMatchObject({ state: 'failed', mayHaveRun: true });
+    h.box.settle(A.id, conv('earlier'), { quiet: true, turnSeq: 1 });
+    expect(h.msgs()).toHaveLength(1);
+    h.box.settle(A.id, conv('ship it'), { quiet: true, turnSeq: 1 });
+    expect(h.msgs()).toEqual([]);
+    // A plain refusal stays, whatever the transcript says.
+    h.box.enqueue(A, { kind: 'prompt', text: 'again' });
+    await flush();
+    h.sends[1].done(fail('no'));
+    await flush();
+    h.box.settle(A.id, conv('again'), { quiet: true, turnSeq: 1 });
+    expect(h.msgs()).toHaveLength(1);
+  });
+
   it('a repeat of an earlier prompt waits for a NEW turn carrying it', async () => {
     const h = harness({ 1: idle() });
     await sentOne(h, 'continue', 1);

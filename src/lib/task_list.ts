@@ -6,6 +6,14 @@ import type { WorkTask } from './work_view';
 
 export const DONE_WINDOW_SECS = 7 * 86_400;
 
+/** When a task last moved, for the Done window: its sessions' activity, or
+ *  its own last change (a status set by a person, a tracker update). A task
+ *  that never had a session has no activity, so its `updated_at` is what
+ *  says it was marked Done today (review w47-1). */
+export function lastTouchedAt(t: Pick<WorkTask, 'last_activity_at' | 'updated_at'>): number {
+  return Math.max(t.last_activity_at ?? 0, t.updated_at ?? 0);
+}
+
 export interface TaskNode {
   task: WorkTask;
   children: WorkTask[];
@@ -61,7 +69,7 @@ export function groupTasksByStatus(tasks: WorkTask[], nowSecs: number): StatusSe
   for (const t of [...roots].sort(newestFirst)) {
     const s = taskColumnOf(t);
     if (!s) continue;
-    if (s === 'done' && (t.last_activity_at ?? 0) < nowSecs - DONE_WINDOW_SECS) continue;
+    if (s === 'done' && lastTouchedAt(t) < nowSecs - DONE_WINDOW_SECS) continue;
     out[s].push({ task: t, children: [...(kids.get(t.task_id) ?? [])].sort(newestFirst) });
   }
   return out;
@@ -175,7 +183,7 @@ export function groupTasksForBoard(
     }
     if (!lanes.has(own.id)) lanes.set(own.id, own);
     const lane = lanes.get(overrides.get(t.task_id) ?? own.id) ?? lanes.get(own.id)!;
-    if (doneWindow && lane.status === 'done' && !keep.has(t.task_id) && (t.last_activity_at ?? 0) < nowSecs - DONE_WINDOW_SECS) {
+    if (doneWindow && lane.status === 'done' && !keep.has(t.task_id) && lastTouchedAt(t) < nowSecs - DONE_WINDOW_SECS) {
       out.doneHidden++;
       continue;
     }

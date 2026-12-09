@@ -430,7 +430,7 @@ fleet-updater pair <url-or-code>   redeem `fleet-hub pair --mode updater`'s code
 | `FLEET_UPDATER_STATE_DIR` | `/var/lib/fleet-updater` | the state file, the replay guard, failed logs |
 | `FLEET_UPDATER_READY_TIMEOUT_SECS` | `90` | time to become ready |
 | `FLEET_UPDATER_SOAK_SECS` | `120` | time to stay ready |
-| `FLEET_UPDATER_KEEP_BACKUPS` | `3` | `pre-*.db` backups kept in the data volume |
+| `FLEET_UPDATER_KEEP_BACKUPS` | `3` | the updater's own `pre-<version>-*.db` backups kept in the data volume; `pre-migrate-*`, `pre-upgrade-*` and other names are not counted or removed |
 | `FLEET_UPDATER_INTERVAL_SECS` | `21600` | the longest wait between checks |
 | `FLEET_UPDATER_STANDALONE` | off | read the channel instead of a hub |
 | `FLEET_UPDATER_TRACK` / `_MODE` / `_PIN` | `stable` / `notify` / — | the standalone policy |
@@ -582,6 +582,13 @@ same pass itself, on the same schedule, and installs what the hub decides
 (`update.agent.mode` defaults to `automatic`). That covers every macOS agent
 (launchd has no such timer), containers, agents started by hand or by an
 entrypoint loop, and agents installed without `--auto-update`.
+
+The pass runs only where the agent's own user may replace the binary it was
+started as. A system install (`sudo install … /usr/local/bin/fleet-agent`,
+then `sudo fleet-agent install` without `--auto-update`) runs the agent as
+a user who cannot write `/usr/local/bin`, so it logs once that self-update
+is off and leaves the binary alone: install such hosts with `--auto-update`
+(a root timer) or as `--user` to keep them updated.
 
 - **Restart** is the process `exec`ing the new build in place: same pid,
   arguments and environment. The new build resumes the attempt from the

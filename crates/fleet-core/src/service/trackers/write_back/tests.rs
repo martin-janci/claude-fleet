@@ -975,6 +975,52 @@ async fn a_network_error_backs_off_and_the_write_lands_when_due() {
     assert_eq!((w.state.as_str(), w.last_error.as_deref()), ("done", None));
 }
 
+/// w32-1: a 502 during a tracker deploy is an outage, not a refusal: the
+/// PR link backs off and is sent again; a comment that met a 500 may have
+/// landed and is said, not sent twice.
+#[tokio::test]
+async fn a_tracker_5xx_backs_off_and_a_500_comment_is_not_posted_twice() {
+    let f = fx("manual", true);
+    on_pr(&f.s, f.session, PR).unwrap();
+    let t = f.s.require_tracker(f.tracker).unwrap();
+    let store = Mutex::new(f.s);
+    let fake = FakeTransport::new();
+    fake.once(
+        Method::Post,
+        "/remotelink",
+        Ok(Response::new(502, "Bad Gateway")),
+    );
+    let now = crate::store::now_unix() + 1;
+    let r = drain(&t, &cloud(&fake), &store, now).await;
+    assert_eq!((r.sent, r.retrying, r.given_up), (0, 1, 0), "{r:?}");
+    {
+        let s = store.lock().unwrap();
+        let w = &outbox(&s)[0];
+        assert_eq!((w.state.as_str(), w.attempts), ("pending", 1));
+        assert_eq!(w.next_at, now + backoff_secs(0));
+    }
+
+    let (f, comment) = with_comment_post(true);
+    let t = f.s.require_tracker(f.tracker).unwrap();
+    let store = Mutex::new(f.s);
+    let fake = FakeTransport::new();
+    fake.once(
+        Method::Post,
+        "/rest/api/3/issue/ABC-1/comment",
+        Ok(Response::new(500, "oops")),
+    );
+    let r = drain(&t, &cloud(&fake), &store, now).await;
+    assert_eq!((r.sent, r.retrying, r.given_up), (0, 0, 1), "{r:?}");
+    let s = store.lock().unwrap();
+    let post = s
+        .get_comment(comment)
+        .unwrap()
+        .unwrap()
+        .tracker_post
+        .unwrap();
+    assert!(post.error.unwrap().contains("check there"));
+}
+
 /// A write that keeps failing gives up at the last allowed attempt, counts
 /// as a failure, and is never sent again.
 #[tokio::test]

@@ -578,6 +578,20 @@ async fn the_owners_trusted_phone_administers_hosts_and_trackers_only() {
             e.message
         );
     }
+    // w19-2: a name with a space or an apostrophe pastes as one argument.
+    let e = super::fleet::owner_device_admin(
+        &client_caller("Martin's Pixel", TokenMode::Full),
+        "adding a host",
+    )
+    .unwrap_err();
+    assert!(
+        e.message.ends_with(&format!(
+            "fleet-hub client trust {}",
+            crate::shell::quote("Martin's Pixel")
+        )),
+        "{}",
+        e.message
+    );
     for t in [
         "add_host",
         "install_agent",
@@ -585,6 +599,8 @@ async fn the_owners_trusted_phone_administers_hosts_and_trackers_only() {
         "set_account_nickname",
         "set_account_projects",
         "check_host",
+        // w19-3: it reads the hub machine's ~/.ssh/config.
+        "discover_hosts",
     ] {
         assert!(guard::access_allows(&phone, t), "{t}");
         assert!(
@@ -754,6 +770,14 @@ async fn register_self_refuses_the_operator_session() {
         .unwrap_err();
     assert!(err.message.contains("E_FORBIDDEN"), "{}", err.message);
     assert_eq!(store.lock().unwrap().get_controller().unwrap(), None);
+    // w97-3: Control itself, following the skill, reads "carry on" rather
+    // than the generic one-controller refusal.
+    let err = t
+        .register_self(Extension(operator()), params())
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("carry on"), "{}", err.message);
+    assert_eq!(store.lock().unwrap().get_controller().unwrap(), None);
 
     crate::service::operator::set_operator_ref(
         &store.lock().unwrap(),
@@ -813,10 +837,16 @@ async fn register_self_is_refused_to_a_second_person() {
     // Bo's session is not the hub owner's: its own agent may not either.
     let agent = host_caller("local", TokenMode::Full);
     assert!(!may_register_controller(&s, &agent, &row).unwrap());
-    // The master and the admin's device may.
+    // The master may; an admin's device may not move it onto another
+    // person's row (review w07-1), nor may Control.
     assert!(may_register_controller(&s, &Caller::master(), &row).unwrap());
     let admin = client_caller("desk", TokenMode::Full);
-    assert!(may_register_controller(&s, &admin, &row).unwrap());
+    assert!(!may_register_controller(&s, &admin, &row).unwrap());
+    let control = client_caller(
+        crate::service::operator::OPERATOR_CLIENT_NAME,
+        TokenMode::Full,
+    );
+    assert!(!may_register_controller(&s, &control, &row).unwrap());
     // The hub owner's session: its agent may.
     let owner = s.personal_owner_id().unwrap().unwrap();
     s.conn_for_test()
@@ -827,7 +857,31 @@ async fn register_self_is_refused_to_a_second_person() {
         .unwrap();
     let row = s.get_session_by_id(sid).unwrap().unwrap();
     assert!(may_register_controller(&s, &agent, &row).unwrap());
+    assert!(may_register_controller(&s, &admin, &row).unwrap());
+    assert!(!may_register_controller(&s, &control, &row).unwrap());
     assert!(!may_register_controller(&s, &caller, &row).unwrap());
+}
+
+/// Review w02-3: the controller record goes with its session, so a later
+/// session of the same name, anyone's, does not inherit it.
+#[test]
+fn deleting_the_controllers_session_clears_the_record() {
+    let s = Store::open_in_memory().unwrap();
+    s.upsert_host("srv").unwrap();
+    let id = s
+        .upsert_session("dev-fleet", "srv", None, None, 1, 1, "running", None)
+        .unwrap();
+    let other = s
+        .upsert_session("other", "srv", None, None, 1, 1, "running", None)
+        .unwrap();
+    s.set_controller("srv", "dev-fleet").unwrap();
+    s.delete_session(other).unwrap();
+    assert!(
+        s.get_controller().unwrap().is_some(),
+        "another row's delete keeps it"
+    );
+    s.delete_session(id).unwrap();
+    assert_eq!(s.get_controller().unwrap(), None);
 }
 
 /// Review w44-1 and w44-2: a caller's audit row lands only on a session the
@@ -11182,6 +11236,27 @@ async fn the_operator_saves_a_mission_for_the_owner_with_their_approval() {
         "{}",
         e.message
     );
+}
+
+/// w97-4: a person's cancel and Control's hold the mission item; a
+/// session's own (a per-host token) and a peer's do not.
+#[test]
+fn a_cancel_holds_the_item_for_a_person_and_for_control_only() {
+    use super::orchestration::cancel_holds_the_item;
+    assert!(cancel_holds_the_item(&Caller::master()));
+    assert!(cancel_holds_the_item(&client_caller(
+        "desk",
+        TokenMode::Full
+    )));
+    assert!(cancel_holds_the_item(&operator()));
+    assert!(!cancel_holds_the_item(&host_caller(
+        "local",
+        TokenMode::Full
+    )));
+    assert!(!cancel_holds_the_item(&client_caller(
+        "peer",
+        TokenMode::Peer
+    )));
 }
 
 fn operator() -> Caller {

@@ -8,7 +8,7 @@ import { tick } from 'svelte';
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 const emitTo = vi.hoisted(() => vi.fn(async () => {}));
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(() => Promise.resolve(() => {})), emitTo }));
-const win = vi.hoisted(() => ({ close: vi.fn(async () => {}), setFocus: vi.fn(async () => {}) }));
+const win = vi.hoisted(() => ({ close: vi.fn(async () => {}), setFocus: vi.fn(async () => {}), setTitle: vi.fn(async () => {}) }));
 vi.mock('@tauri-apps/api/window', () => ({ getCurrentWindow: () => win }));
 vi.mock('@tauri-apps/api/webview', () => ({
   getCurrentWebview: () => ({ label: 'term-1-sh2', onDragDropEvent: async () => () => {} }),
@@ -76,6 +76,25 @@ afterEach(() => {
 });
 
 describe('pop-out terminal window (step 5.4)', () => {
+  it('a failed first list is not "no longer in the fleet", and Try again reads again (review w50-4)', async () => {
+    let fail = true;
+    const base = inv().getMockImplementation() as (cmd: string) => Promise<unknown>;
+    inv().mockImplementation(async (cmd: string) => {
+      if (cmd === 'list_sessions' && fail) throw { code: 'E_HUB_UNREACHABLE', message: 'link dropped' };
+      return base(cmd);
+    });
+    render(TerminalPopout, { popout: { label: 'term-1-agent', sessionId: 1, shell: null } });
+    await settle();
+    expect(screen.queryByTestId('terminal-popout-gone')).toBeNull();
+    expect(screen.getByTestId('terminal-popout-failed')).toBeTruthy();
+    fail = false;
+    await fireEvent.click(screen.getByTestId('terminal-popout-retry'));
+    await settle();
+    expect(screen.queryByTestId('terminal-popout-failed')).toBeNull();
+    // Its title follows the session (review w50-3).
+    expect(win.setTitle).toHaveBeenCalledWith('api');
+  });
+
   it('attaches its shell under the window label, with no strip and no microphone', async () => {
     render(TerminalPopout, { popout: { label: 'term-1-sh2', sessionId: 1, shell: 2 } });
     await settle();

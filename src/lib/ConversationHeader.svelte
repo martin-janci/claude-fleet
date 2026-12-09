@@ -95,6 +95,11 @@
   let findInput: HTMLInputElement | undefined = $state();
   /** ⌘F opens find from the panel, which owns the shortcut; the box it has
    *  to land in lives here. */
+  /** Whether the conversation switcher is open: its Escape is its own. */
+  export function switcherOpen(): boolean {
+    return open;
+  }
+
   export function focusFindInput(): void {
     findInput?.focus();
     findInput?.select();
@@ -151,6 +156,10 @@
   }
   function onMenuKey(e: KeyboardEvent) {
     if (e.key === 'Escape') {
+      // Taken here: the page's Escape (leave Control, close Find) must not
+      // see it too (review w41-3).
+      e.preventDefault();
+      e.stopPropagation();
       open = false;
       button?.focus();
       return;
@@ -198,6 +207,7 @@
   function onTurnsKey(e: KeyboardEvent) {
     if (e.key === 'Escape') {
       e.preventDefault();
+      e.stopPropagation();
       onTurnsToggle();
       turnsButton?.focus();
       return;
@@ -236,6 +246,34 @@
   // entries and what opening one means; the header only renders the
   // disclosure and reports the pick back.
   let bgWrap: HTMLDivElement | undefined = $state();
+  let bgList: HTMLDivElement | undefined = $state();
+  let bgButton: HTMLButtonElement | undefined = $state();
+  // The list's keyboard, as the turns list has it (review w41-4): Escape
+  // closes it and goes back to the button, the arrows walk the entries.
+  function onBackgroundKey(e: KeyboardEvent) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      onBackgroundToggle();
+      bgButton?.focus();
+      return;
+    }
+    const rows = Array.from(bgList?.querySelectorAll<HTMLButtonElement>('button') ?? []);
+    if (rows.length === 0) return;
+    const at = rows.indexOf(document.activeElement as HTMLButtonElement);
+    const to =
+      e.key === 'ArrowDown' ? at + 1
+      : e.key === 'ArrowUp' ? at - 1
+      : e.key === 'Home' ? 0
+      : e.key === 'End' ? rows.length - 1
+      : null;
+    if (to === null) return;
+    e.preventDefault();
+    rows[Math.max(0, Math.min(to, rows.length - 1))]?.focus();
+  }
+  $effect(() => {
+    if (backgroundOpen) bgList?.querySelector('button')?.focus();
+  });
   // The count on the button and the gate on the whole control: the panel's
   // flat list, re-added rather than passed twice.
   const bgCount = $derived(bgGroups.reduce((n, g) => n + g.entries.length, 0));
@@ -366,13 +404,15 @@
           type="button"
           class="btn btn--quiet"
           data-testid="conv-background-button"
+          bind:this={bgButton}
           aria-expanded={backgroundOpen}
-          aria-label="{bgCount} background"
+          aria-label="{bgCount} background task{bgCount === 1 ? '' : 's'}"
           title="Background work"
           onclick={onBackgroundToggle}>{bgCount}<span class="tool-word">{' background'}</span><span class="caret" aria-hidden="true">▾</span></button
         >
         {#if backgroundOpen}
-          <div class="turn-index bg-groups" data-testid="conv-background-list">
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div class="turn-index bg-groups" data-testid="conv-background-list" bind:this={bgList} onkeydown={onBackgroundKey}>
             {#each bgGroups as g (g.title)}
               <div class="bg-group" data-testid="conv-background-group">{g.title}</div>
               <ul aria-label={g.title}>

@@ -1584,7 +1584,6 @@ describe('Sidebar triage (W2 Track D)', () => {
     (mockedInvoke as ReturnType<typeof vi.fn>).mockImplementation(async (cmd: string, raw?: unknown) => {
       if (cmd === 'tidy_apply') return { results: [{ session_id: a.id, action: 'archive', ok: true, outcome: 'archived' }] };
       if (cmd === 'unarchive_session_work') return a;
-      if (cmd === 'tidy_candidates') return { candidates: [] };
       return base(cmd, raw);
     });
     render(Sidebar);

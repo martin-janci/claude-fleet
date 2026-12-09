@@ -213,7 +213,7 @@
   // `crates/fleet-core/pages/`) or one section of one, picked in the nav. ---
   let view = $state(DEFAULT_LEAF);
   let focusKey = $state<string | null>(null);
-  let settingsLoadError: string | null = $state(null);
+  let settingsLoadError: IpcError | null = $state(null);
   // Declarative pages P6: on a paired desktop the pages are the hub's
   // settings, read (and, when the hub's operator trusts this device,
   // written) through it. `off` until they load; a refusal keeps the reason.
@@ -268,11 +268,19 @@
     select(key ? section : (resolveSection(section, $allPages) ?? section), key ?? undefined);
   });
 
+  /** Standalone: the settings and their descriptors. A read that works
+   *  clears the "couldn't load" line; Retry runs it again (review w44-8). */
+  async function loadSettingsPage() {
+    const [fs, ds] = await Promise.all([loadFleetSettings(), loadDescriptors()]);
+    settingsLoadError = !fs.ok ? fs.error : !ds.ok ? ds.error : null;
+  }
+
   async function subscribeSettings() {
     // A write, a proposal or a review: re-read the values and what waits.
     const off = await subscribeToRowEvents({
       onSettingsChanged: () => {
-        void loadFleetSettings();
+        // After a failed first read, a good re-read clears its line (review w44-8).
+        void (settingsLoadError ? loadSettingsPage() : loadFleetSettings());
         void loadProposals();
       },
     });
@@ -342,9 +350,7 @@
     // Settings while mcpStatus() is in flight leaves it unset — and a throw
     // here would also skip resetProjectDrafts() below.
     mcpSettings?.applyStatus(r);
-    const [fs, ds] = await Promise.all([loadFleetSettings(), loadDescriptors(), loadProposals()]);
-    if (!fs.ok) settingsLoadError = errorText(fs.error);
-    else if (!ds.ok) settingsLoadError = errorText(ds.error);
+    await Promise.all([loadSettingsPage(), loadProposals()]);
     resetProjectDrafts();
     await subscribeSettings();
     // Last, and only standalone: on macOS this reads the keychain, which is
@@ -1166,7 +1172,9 @@
           {/if}
         </section>
       {:else}
-        {#if settingsLoadError}<p class="err" role="alert" data-testid="settings-load-error">{settingsLoadError}</p>{/if}
+        {#if settingsLoadError}
+          <LoadError title="Couldn't load the settings" error={settingsLoadError} onretry={() => void loadSettingsPage()} testid="settings-load-error" />
+        {/if}
         {#if !ownsFleet}
           <!-- P6: one line, not a refusal per section. -->
           <p class="hook-desc hub-scope" data-testid="hub-scope-note">

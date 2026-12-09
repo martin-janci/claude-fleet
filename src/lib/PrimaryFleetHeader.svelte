@@ -5,7 +5,7 @@
   // after (FleetSessionGroups). It folds, so a long list here never buries
   // another fleet's sessions; and when another fleet's Machine or
   // Organisation choice hides this list, it says so with the way back.
-  import { fleets, fleetRows, connectionWord } from './fleets';
+  import { fleets, fleetRows, connectionWord, fleetInk } from './fleets';
   import {
     anchor,
     anchorFacetWord,
@@ -46,7 +46,7 @@
 
 {#if primary}
   {@const cw = connectionWord(primary)}
-  <section class="primary-fleet" style="--fleet: {primary.color}" data-testid="primary-fleet-header">
+  <section class="primary-fleet" style="--fleet: {primary.color}; --fleet-ink: {fleetInk(primary.color)}" data-testid="primary-fleet-header">
     <div class="head">
       <button
         type="button"
@@ -107,7 +107,7 @@
     padding: 0 var(--space-1);
     border-radius: var(--radius-xs);
     background: var(--fleet);
-    color: var(--accent-fg);
+    color: var(--fleet-ink);
     font-weight: 600;
   }
   .state,

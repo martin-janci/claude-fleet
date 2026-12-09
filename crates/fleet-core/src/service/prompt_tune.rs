@@ -485,9 +485,17 @@ pub async fn tune_for_routine(
             input.profile.as_deref(),
             crate::store::now_unix(),
         )?;
+        // Booked and modelled by the org the routine's runs are filed under
+        // (the best rule for host and project), not the host's own column
+        // (review w17-5). The visibility check above stays on the host's.
+        let run_org = if input.project_id > 0 {
+            s.org_for_new_session(alias, input.project_id)?
+        } else {
+            org
+        };
         (
-            settings::get_string_for(&s, settings::WORK_HELP_MODEL, org),
-            org,
+            settings::get_string_for(&s, settings::WORK_HELP_MODEL, run_org),
+            run_org,
             project_name(&s, Some(input.project_id).filter(|id| *id > 0)),
         )
     };

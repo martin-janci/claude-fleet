@@ -232,6 +232,9 @@ pub async fn run_link(
     // resume after a restart), and its answer settles the link's state now
     // rather than a long-poll later.
     let mut first = true;
+    // Since when, and why, the link has been failing (w72-2): the first
+    // failure and the recovery are logged at warn/info, a repeat at debug.
+    let mut down: Option<(i64, String)> = None;
     loop {
         let snapshot = read_link(&store, link_id);
         let (own, link, send, rejects) = match snapshot {
@@ -292,6 +295,14 @@ pub async fn run_link(
                     && started.elapsed() < EMPTY_POLL_FLOOR;
                 let settled = settle(&fence, &ssh, &link, &own, &req, resp).await;
                 if matches!(settled, Ok(Settled::Ok | Settled::Short(_))) {
+                    if let Some((since, _)) = down.take() {
+                        tracing::info!(
+                            link_id,
+                            peer = %peer_label(&link),
+                            down_for_secs = now_unix() - since,
+                            "[peer] link working again"
+                        );
+                    }
                     if let Ok(s) = lock(&store) {
                         if let Err(e) =
                             s.record_peer_traffic(link_id, carried, latency_ms, now_unix())
@@ -358,7 +369,19 @@ pub async fn run_link(
                 }
             }
             Err(CallError::Transport(why)) => {
-                tracing::debug!(link_id, error = %why, "[peer] exchange failed; backing off");
+                match &down {
+                    Some((_, last)) if *last == why => {
+                        tracing::debug!(link_id, error = %why, "[peer] exchange failed; backing off");
+                    }
+                    _ => tracing::warn!(
+                        link_id,
+                        peer = %peer_label(&link),
+                        error = %why,
+                        "[peer] link retrying"
+                    ),
+                }
+                let since = down.as_ref().map_or_else(now_unix, |d| d.0);
+                down = Some((since, why.clone()));
                 if !fence.state(LINK_RETRYING, &why) {
                     return LinkExit::Superseded;
                 }
@@ -377,6 +400,14 @@ pub async fn run_link(
             }
         }
     }
+}
+
+/// Who a link is to, for a log line: its URL, else the peer's fleet id.
+fn peer_label(link: &crate::store::PeerLinkRow) -> String {
+    link.url
+        .clone()
+        .or_else(|| link.fleet_id.clone())
+        .unwrap_or_else(|| format!("link {}", link.id))
 }
 
 /// The loop's writes to its own row, fenced on the token it was started

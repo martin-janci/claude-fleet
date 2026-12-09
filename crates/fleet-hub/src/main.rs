@@ -127,7 +127,9 @@ enum Cmd {
         #[command(flatten)]
         opts: HubOptions,
     },
-    /// List or revoke paired client devices. Needs a running hub.
+    /// Manage paired client devices: list, revoke, trust, bind, grant.
+    /// list, revoke, trust and bind need a running hub; bind-person and
+    /// grant do not.
     Client {
         #[command(subcommand)]
         cmd: ClientCmd,
@@ -396,10 +398,11 @@ enum Cmd {
     },
     /// Take a consistent online copy of state.db (read-only; never migrates). Safe while the hub serves.
     Backup {
-        /// Write the copy here (refuses to overwrite) [default: <data dir>/backups/<prefix>-<UTC stamp>.db]
+        /// Write the copy here (refuses to overwrite); a directory takes the
+        /// default file name [default: <data dir>/backups/<prefix>-<UTC stamp>.db]
         #[arg(long)]
         to: Option<std::path::PathBuf>,
-        /// File name prefix for the default path, [A-Za-z0-9._-]+ (fleet-updater uses pre-<version>).
+        /// File name prefix for the default name (also inside a --to directory), [A-Za-z0-9._-]+ (fleet-updater uses pre-<version>).
         #[arg(long, default_value = "manual")]
         prefix: String,
         /// Print {path, schema, bytes} as JSON.
@@ -433,7 +436,10 @@ enum ClientCmd {
     },
     /// Revoke a client's token by name; its next request is refused.
     Revoke { name: String },
-    /// Vouch for a client by name: its prompts reach agents unmarked.
+    /// Vouch for a client by name. Trust is its person's: every full device
+    /// of theirs may then change fleet settings, orgs and devices, add hosts
+    /// and install fleet-agent, add accounts and tracker credentials, and
+    /// approve held calls; their prompts reach agents unmarked.
     Trust { name: String },
     /// Take that back: its prompts are marked as untrusted input again.
     Untrust { name: String },

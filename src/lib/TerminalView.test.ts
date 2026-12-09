@@ -582,13 +582,14 @@ describe('TerminalView PTY death detection (F11/N8)', () => {
         return null;
       }
       if (cmd === 'pty_drain') {
-        // Die once per attach, but only after 12 s of healthy attachment.
+        // Die once per attach, but only after 12 s of healthy attachment:
+        // a live attach draws (tmux's redraw) from the start.
         if (!dead && Date.now() - openedAt >= 12_000) {
           dead = true;
           deaths += 1;
           return drained({ eof: true });
         }
-        return drained();
+        return drained({ data: 'x', bytes: 1 });
       }
       return null;
     });
@@ -647,6 +648,30 @@ describe('TerminalView PTY death detection (F11/N8)', () => {
     expect(screen.queryByTestId('terminal-reconnect-banner')).not.toBeNull();
   });
 
+  it('a ghost row that turns running again gets one more try (review w03-3)', async () => {
+    let alive = false;
+    inv().mockImplementation(async (cmd: string) => {
+      if (cmd === 'pty_drain') return alive ? drained() : drained({ eof: true, exited: true });
+      return null;
+    });
+    render(TerminalView);
+    selectSession(onAlpha);
+    await settle();
+    sessions.set([{ ...onAlpha, status: 'ghost', lost_reason: 'host_rebooted' }, onBeta]);
+    await settle();
+    await vi.advanceTimersByTimeAsync(8000);
+    await settle();
+    expect(calls('pty_open')).toHaveLength(1);
+    expect(screen.queryByTestId('terminal-reconnect-banner')).not.toBeNull();
+    // Auto-restore starts it again.
+    alive = true;
+    sessions.set([{ ...onAlpha, status: 'running' }, onBeta]);
+    await settle();
+    await vi.advanceTimersByTimeAsync(3000);
+    await settle();
+    expect(calls('pty_open')).toHaveLength(2);
+  });
+
   it("a timed-out attach's last words do not refill the budget (review w28-2)", async () => {
     // ssh's ConnectTimeout: nothing for 10 s, then its error together with
     // the reader's exit, then EOF on the next drain.
@@ -674,6 +699,30 @@ describe('TerminalView PTY death detection (F11/N8)', () => {
     await vi.advanceTimersByTimeAsync(90_000);
     await settle();
     // 1 initial attach + MAX_AUTO_RECONNECT (3) tries, then the manual banner.
+    expect(calls('pty_open')).toHaveLength(4);
+    expect(screen.queryByTestId('terminal-reconnect-banner')).not.toBeNull();
+  });
+
+  it('an attach still connecting (silent, alive) past 10 s does not refill the budget (review w03-2)', async () => {
+    // Two addresses of an offline peer: ssh tries for 20 s, printing nothing,
+    // then gives up.
+    let openedAt = Date.now();
+    inv().mockImplementation(async (cmd: string) => {
+      if (cmd === 'pty_open') {
+        openedAt = Date.now();
+        return null;
+      }
+      if (cmd === 'pty_drain') {
+        if (Date.now() - openedAt < 20_000) return drained();
+        return drained({ eof: true, exited: true });
+      }
+      return null;
+    });
+    render(TerminalView);
+    selectSession(onAlpha);
+    await settle();
+    await vi.advanceTimersByTimeAsync(120_000);
+    await settle();
     expect(calls('pty_open')).toHaveLength(4);
     expect(screen.queryByTestId('terminal-reconnect-banner')).not.toBeNull();
   });
@@ -1185,6 +1234,21 @@ describe('TerminalView selection like a text input', () => {
     host.dispatchEvent(new KeyboardEvent('keydown', { key: 'C', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }));
     await settle();
     expect(clipboardWriteText).toHaveBeenCalledWith('cd');
+  });
+
+  it('off the Mac, plain Ctrl+C over a selection copies it and sends no ^C (review w50-1)', async () => {
+    const host = await mountWith('ab cd ef');
+    host.dispatchEvent(mouse('mousedown', { detail: 2, clientX: xOf(4), clientY: yOf(0) }));
+    window.dispatchEvent(mouse('mouseup', { clientX: xOf(4), clientY: yOf(0) }));
+    await settle();
+    host.dispatchEvent(new KeyboardEvent('keydown', { key: 'c', ctrlKey: true, bubbles: true, cancelable: true }));
+    await settle();
+    expect(clipboardWriteText).toHaveBeenCalledWith('cd');
+    expect(written()).not.toContain('\x03');
+    // The selection is gone, so the next Ctrl+C is ^C again.
+    host.dispatchEvent(new KeyboardEvent('keydown', { key: 'c', ctrlKey: true, bubbles: true, cancelable: true }));
+    await settle();
+    expect(written()).toContain('\x03');
   });
 
   it('double-click, then drag into another word, extends by whole words', async () => {

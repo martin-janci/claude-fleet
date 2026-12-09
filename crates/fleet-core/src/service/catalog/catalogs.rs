@@ -56,10 +56,16 @@ pub fn catalog_named(name: &str, store: &Mutex<Store>) -> Result<CatalogRow, Ipc
     })
 }
 
+/// A catalog's config as `catalog_admin {config}` answers it to anyone the
+/// catalog admits: a PAT in the remote's userinfo stays in the store, as in
+/// `list_catalogs` (review w10-1).
 pub fn config_row(row: &CatalogRow) -> CatalogConfigRow {
     CatalogConfigRow {
         repo_path: row.repo_path.clone(),
-        remote_url: row.remote_url.clone(),
+        remote_url: row
+            .remote_url
+            .as_deref()
+            .map(super::repo::redact_url_userinfo),
         head_commit: row.head_commit.clone(),
         last_loaded_at: row.last_loaded_at,
     }
@@ -401,6 +407,11 @@ mod tests {
             .get_catalog_by_name("acme")
             .unwrap()
             .unwrap();
+        // Review w10-1: nor is it in a grantee's `catalog_admin {config}`.
+        assert_eq!(
+            config_row(&row).remote_url.as_deref(),
+            Some("https://***@github.com/acme/catalog.git")
+        );
         assert!(
             row.remote_url.unwrap().contains("ghp_notarealtoken"),
             "the store keeps it"

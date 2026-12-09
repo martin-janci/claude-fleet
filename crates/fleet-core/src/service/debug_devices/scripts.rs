@@ -450,7 +450,38 @@ pub fn check_run_args(target: &Target, args: &[String]) -> Result<(), IpcError> 
     if matches!(target, Target::Adb { .. }) {
         check_adb_rest(verb, &args[1..])?;
     }
+    // Options that name a file on the device's HOST (review w09-1):
+    // devicectl reads its global `--json-output` / `--log-output` after the
+    // subcommand, and `simctl launch` takes `--stdout=` / `--stderr=`. Either
+    // would let `run` write a file on the machine the device is attached to.
+    let host_paths: &[&str] = match target {
+        Target::Adb { .. } => &[],
+        Target::Simulator { .. } => SIMCTL_HOST_PATH_OPTIONS,
+        Target::IosDevice { .. } => DEVICECTL_HOST_PATH_OPTIONS,
+    };
+    if let Some(a) = args[1..].iter().find(|a| names_a_host_path(a, host_paths)) {
+        return bad(format!(
+            "{tool}: {a} writes a file on the device's host; run drives the device, not the \
+             machine it is attached to"
+        ));
+    }
     Ok(())
+}
+
+/// devicectl's global options that write to a path on the host.
+const DEVICECTL_HOST_PATH_OPTIONS: &[&str] = &["--json-output", "--log-output", "-j"];
+/// simctl options that redirect output to a path on the host.
+const SIMCTL_HOST_PATH_OPTIONS: &[&str] = &["--stdout", "--stderr"];
+
+/// `a` is one of `options`, alone or in its `=value` form (or, for a short
+/// option, with the value stuck on: `-j/tmp/x`).
+fn names_a_host_path(a: &str, options: &[&str]) -> bool {
+    options.iter().any(|o| {
+        a == *o
+            || a.strip_prefix(o).is_some_and(|rest| {
+                rest.starts_with('=') || (!o.starts_with("--") && !rest.is_empty())
+            })
+    })
 }
 
 /// A `tcp:<port>` forward spec: the only kind `run` passes on. The others
@@ -995,6 +1026,36 @@ mod tests {
         assert!(ok(&sim, &["spawn", "/bin/sh"]).is_err());
         let long = "x".repeat(MAX_ARG_BYTES + 1);
         assert!(ok(&adb, &["shell", &long]).is_err());
+    }
+
+    /// w09-1: devicectl's global output options and simctl's stdio
+    /// redirects name a file on the device's host.
+    #[test]
+    fn run_args_cannot_write_a_file_on_the_host() {
+        let ios = Target::IosDevice { udid: "U".into() };
+        let sim = Target::Simulator { udid: "S".into() };
+        let ok = |t: &Target, a: &[&str]| {
+            check_run_args(t, &a.iter().map(|s| s.to_string()).collect::<Vec<_>>()).is_ok()
+        };
+        assert!(ok(&ios, &["info", "details"]));
+        assert!(ok(&ios, &["process", "launch", "com.example"]));
+        for bad in [
+            &[
+                "info",
+                "details",
+                "--json-output",
+                "/Users/me/.ssh/authorized_keys",
+            ][..],
+            &["info", "details", "--json-output=/tmp/x"],
+            &["info", "details", "--log-output", "/tmp/x"],
+            &["info", "details", "-j", "/tmp/x"],
+            &["info", "details", "-j/tmp/x"],
+        ] {
+            assert!(!ok(&ios, bad), "{bad:?}");
+        }
+        assert!(ok(&sim, &["launch", "com.example"]));
+        assert!(!ok(&sim, &["launch", "--stdout=/tmp/x", "com.example"]));
+        assert!(!ok(&sim, &["launch", "--stderr", "/tmp/x", "com.example"]));
     }
 
     /// w15-1: adb reads these verbs' arguments itself, and each had a way to

@@ -72,8 +72,8 @@ describe('TicketCard', () => {
     expect(composerDrafts.get(31)).toBe(FENCED);
     expect(get(composerInsert)?.sessionId).toBe(31);
     const cmds = vi.mocked(invoke).mock.calls.map((c) => c[0]);
-    expect(cmds).not.toContain('send_prompt');
-    expect(cmds).not.toContain('send_keys');
+    // Every way a prompt leaves: a send, a queue behind a busy turn, the PTY (w70-5).
+    for (const c of ['send_prompt', 'queue_prompt', 'pty_write']) expect(cmds).not.toContain(c);
   });
 
   it('no composer, no insert: a session without a conversation', async () => {

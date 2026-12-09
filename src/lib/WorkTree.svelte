@@ -84,6 +84,7 @@
     workViewKey,
     workLayout,
     activeWorkViewId,
+    clearWorkFilters,
     normalizeFilters,
     parseSectionKey,
     type GroupSection,
@@ -964,10 +965,7 @@
             class="btn btn--quiet is-bounded"
             type="button"
             data-testid="work-tree-empty-clear"
-            onclick={() => {
-              activeWorkViewId.set(null);
-              workViewFilters.set({});
-            }}>Clear filters</button
+            onclick={clearWorkFilters}>Clear filters</button
           >
         {:else if archivedHidden === 0 && page.trackers.length === 0}
           <!-- Gap plan G3.13 (board Finish, "Work · no tracker connected"). -->

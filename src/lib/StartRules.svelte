@@ -6,6 +6,7 @@
   // active rule can be edited, turned off or deleted; a dismissed one can be
   // added back. The Automation rail item (8.4) mounts this list.
   import { onMount } from 'svelte';
+  import Skeleton from './states/Skeleton.svelte';
   import { projects } from './projects';
   import { hosts } from './hosts';
   import { readErrorText } from './work_view';
@@ -53,8 +54,9 @@
 
   async function reload() {
     const r = await listStartRules();
-    loaded = true;
     if (r.ok) {
+      // Only a read that worked can say there are no rules (review w44-6).
+      loaded = true;
       rules = Array.isArray(r.value) ? r.value : [];
       error = null;
     } else error = readErrorText(r.error);
@@ -214,7 +216,14 @@
     {/if}
   </header>
 
-  {#if error}<p class="err" role="alert" data-testid="start-rules-error">{error}</p>{/if}
+  {#if error}
+    <p class="err" role="alert" data-testid="start-rules-error">
+      {error}
+      {#if !loaded}<button class="btn btn--quiet" type="button" data-testid="start-rules-retry" onclick={() => void reload()}>Retry</button>{/if}
+    </p>
+  {:else if !loaded}
+    <Skeleton rows={2} label="Loading rules" />
+  {/if}
   {#if editing === 0}{@render form()}{/if}
 
   {#if offers.length > 0}

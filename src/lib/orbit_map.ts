@@ -393,7 +393,7 @@ export function orbitModel(args: {
  *  have a run waiting for you or one that failed lately, which the map
  *  shows only as an amber halo and a red spark. */
 export function orbitStageLabel(m: Pick<OrbitModel, 'hosts' | 'running' | 'working'>): string {
-  const base = `${m.running} running and ${m.working} working across ${m.hosts.length} hosts`;
+  const base = `${m.running} running and ${m.working} working across ${m.hosts.length} host${m.hosts.length === 1 ? '' : 's'}`;
   const waits = m.hosts.filter((h) => h.needs).map((h) => h.alias);
   const failed = m.hosts.filter((h) => h.failed).map((h) => h.alias);
   const parts = [base];

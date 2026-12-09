@@ -214,6 +214,13 @@ pub const NOT_ON_THIS_HOST: &str = "not found on this host";
 /// and auto-restore's `restart_operator` brings it back on its own.
 pub(crate) const OPERATOR_SKIP_REASON: &str = "Control restarts on its own (Restart in its panel)";
 
+/// The skip reason for a Control that was moved off this host (review
+/// w82-4): its token was revoked and another Control runs, so resumed by a
+/// bulk Restore it was a second `fleet-operator` whose MCP calls all fail.
+/// An explicit `session_ids` restore still brings it back.
+pub(crate) const SUPERSEDED_OPERATOR_SKIP_REASON: &str =
+    "superseded Control: its token was revoked; Restore it alone to read it, or kill it";
+
 /// Whether `row` is the registered fleet controller — the same test
 /// `guard_not_controller` applies (host + tmux name).
 fn is_controller(controller: Option<&(String, String)>, row: &SessionRow) -> bool {
@@ -257,6 +264,16 @@ fn plan_all_lost(s: &Store, rows: &[SessionRow]) -> Result<Vec<RestorePlanEntry>
             } else if crate::service::operator::is_operator_session(s, &r.host_alias, &r.tmux_name)
             {
                 Some(OPERATOR_SKIP_REASON.to_string())
+            } else if s
+                .count_session_events_since(
+                    r.id,
+                    &[crate::service::auto_restore::EVENT_OPERATOR_MOVED],
+                    0,
+                )
+                .unwrap_or(0)
+                > 0
+            {
+                Some(SUPERSEDED_OPERATOR_SKIP_REASON.to_string())
             } else {
                 // A login whose account spent its daily limit relaunches
                 // nothing until the reset, and one its project now forbids
@@ -413,6 +430,24 @@ fn read_restore_stagger_ms(raw: Option<String>) -> u64 {
         .unwrap_or(3000)
 }
 
+tokio::task_local! {
+    /// Set while auto-restore's batch runs (review w82-1).
+    static AUTOMATIC_RESTORE: bool;
+}
+
+/// The kind a failed row of an AUTOMATIC restore is recorded under (review
+/// w82-1). `session_restore_failed` is a person's Restore failing, which
+/// Control's feed reports as urgent and event routines read as "was not
+/// restored after a reboot"; an automatic attempt that fails (or a flap it
+/// forgives) is auto-restore's own `auto_restore_failed` line's business.
+pub const AUTO_RESTORE_ROW_FAILED: &str = "session_auto_restore_failed";
+
+/// Run `f` (a [`restore_host_sessions`] call) as auto-restore's: a row
+/// that fails is recorded as [`AUTO_RESTORE_ROW_FAILED`].
+pub async fn restore_automatically<F: Future>(f: F) -> F::Output {
+    AUTOMATIC_RESTORE.scope(true, f).await
+}
+
 /// Record one restore attempt's outcome on the session timeline and log it.
 /// Best-effort: an event-write failure is only `warn!`-logged, never
 /// propagated (Task G convention — see `service::sessions::prompt::record_session_event`).
@@ -426,6 +461,9 @@ fn record_restore_outcome(
 ) {
     let (kind, detail): (&str, Option<String>) = match result {
         Ok(_) => ("session_restored", None),
+        Err(e) if AUTOMATIC_RESTORE.try_with(|a| *a).unwrap_or(false) => {
+            (AUTO_RESTORE_ROW_FAILED, Some(e.to_string()))
+        }
         Err(e) => ("session_restore_failed", Some(e.to_string())),
     };
     match lock(store) {
@@ -1286,6 +1324,40 @@ mod tests {
         );
     }
 
+    /// Review w82-1: a row auto-restore's batch fails is recorded as
+    /// `session_auto_restore_failed`, never as a person's
+    /// `session_restore_failed` (urgent in Control's feed).
+    #[tokio::test]
+    async fn an_automatic_batch_records_its_failed_rows_as_its_own() {
+        let mut s = Store::open_in_memory().expect("open");
+        let ids = seed_reachable_lost(&mut s, "h", &["a"]);
+        s.set_setting("restore.stagger_ms", "0").unwrap();
+        let store = Mutex::new(s);
+        restore_automatically(restore_host_sessions_with(
+            run_args("h"),
+            &store,
+            &RestoresInFlight::default(),
+            |_| async { Err(IpcError::new(codes::E_SSH, "flap")) },
+        ))
+        .await
+        .unwrap();
+        let kinds: Vec<String> = lock(&store)
+            .unwrap()
+            .list_session_events(ids[0], 10)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.kind)
+            .collect();
+        assert!(
+            kinds.iter().any(|k| k == AUTO_RESTORE_ROW_FAILED),
+            "{kinds:?}"
+        );
+        assert!(
+            !kinds.iter().any(|k| k == "session_restore_failed"),
+            "{kinds:?}"
+        );
+    }
+
     #[tokio::test]
     async fn unreachable_host_fails_fast() {
         let mut s = Store::open_in_memory().expect("open");
@@ -1932,6 +2004,39 @@ mod tests {
         let op_entry = report.plan.iter().find(|e| e.session_id == op).unwrap();
         assert_eq!(op_entry.action, "skip");
         assert_eq!(op_entry.reason.as_deref(), Some(OPERATOR_SKIP_REASON));
+    }
+
+    /// Review w82-4: a Control moved off this host is superseded; the bulk
+    /// plan skips it, an explicit restore still plans it.
+    #[tokio::test]
+    async fn a_superseded_control_is_skipped_by_the_bulk_plan() {
+        let mut s = Store::open_in_memory().expect("open");
+        let ids = seed_reachable_lost(&mut s, "h", &["fleet-operator", "other"]);
+        let (old, other) = (ids[0], ids[1]);
+        s.insert_session_event(
+            old,
+            crate::service::auto_restore::EVENT_OPERATOR_MOVED,
+            Some("h->spare"),
+        )
+        .unwrap();
+        let rows = s.list_sessions_for_host("h").unwrap();
+        let plan = plan_all_lost(&s, &rows).unwrap();
+        let entry = |id| plan.iter().find(|e| e.session_id == id).unwrap();
+        assert_eq!(entry(old).action, "skip");
+        assert_eq!(
+            entry(old).reason.as_deref(),
+            Some(SUPERSEDED_OPERATOR_SKIP_REASON)
+        );
+        assert_eq!(entry(other).action, "restore");
+        let explicit = plan_restore(
+            &s,
+            &RestoreHostSessionsArgs {
+                session_ids: Some(vec![old]),
+                ..run_args("h")
+            },
+        )
+        .unwrap();
+        assert_eq!(explicit[0].action, "restore", "{explicit:?}");
     }
 
     /// Review w27-3: a row that came back another way is "already back", not

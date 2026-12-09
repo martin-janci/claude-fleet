@@ -48,7 +48,7 @@
     scopeLabelIn,
     toggleFleetGroupFold as toggleFold,
   } from './fleet_filters';
-  import { fleets, fleetRows, PRIMARY } from './fleets';
+  import { fleets, fleetRows, PRIMARY, fleetInk } from './fleets';
   import { push } from './toasts';
   import Button from './kit/Button.svelte';
   import FleetAttachButton from './FleetAttachButton.svelte';
@@ -194,7 +194,7 @@
   {@const view = viewOf(f, rows)}
   {@const list = sorted(rows, view.shown)}
   {@const isFolded = folded.includes(f.id)}
-  <section class="fleet-group" style="--fleet: {f.color}" data-testid="fleet-group-{f.id}">
+  <section class="fleet-group" style="--fleet: {f.color}; --fleet-ink: {fleetInk(f.color)}" data-testid="fleet-group-{f.id}">
     <header class="head">
       <button
         type="button"
@@ -384,7 +384,7 @@
     padding: 0 var(--space-1);
     border-radius: var(--radius-xs);
     background: var(--fleet);
-    color: var(--accent-fg);
+    color: var(--fleet-ink);
     font-weight: 600;
   }
   .state {

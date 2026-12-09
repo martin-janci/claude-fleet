@@ -15,6 +15,14 @@
   }: { session: SessionRow; x: number; y: number; onclose: () => void } = $props();
 
   let root: HTMLElement | undefined = $state();
+  // What had focus when the menu opened (the row or its ⋯): closing gives
+  // it back, so the keyboard stays on the list and a dialog the menu opens
+  // returns there too (review w41-1).
+  const opener = typeof document === 'undefined' ? null : (document.activeElement as HTMLElement | null);
+  function closeTo() {
+    onclose();
+    if (opener?.isConnected && opener !== document.body) opener.focus();
+  }
   const items = $derived($sessionMenuItems(session));
 
   // Kept inside the window: a row near the bottom opens the menu upwards.
@@ -43,15 +51,21 @@
   });
 
   function run(action: SessionActionId | 'details') {
-    onclose();
+    closeTo();
     requestSessionAction(session, action);
   }
 
   function onKey(e: KeyboardEvent) {
-    if (e.key === 'Escape' || e.key === 'Tab') {
+    if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
-      onclose();
+      closeTo();
+      return;
+    }
+    if (e.key === 'Tab') {
+      // Back on the opener, the Tab itself moves on from there.
+      e.stopPropagation();
+      closeTo();
       return;
     }
     if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Home' && e.key !== 'End') return;

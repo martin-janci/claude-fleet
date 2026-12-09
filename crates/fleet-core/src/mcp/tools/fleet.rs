@@ -269,9 +269,27 @@ impl FleetTools {
     }
 
     #[tool(description = "The cached Claude accounts seen across hosts.")]
-    pub(super) async fn list_accounts(&self) -> Result<CallToolResult, McpError> {
+    pub(super) async fn list_accounts(
+        &self,
+        Extension(caller): Extension<Caller>,
+    ) -> Result<CallToolResult, McpError> {
         audit("list_accounts", "");
-        ok_json_compact(&hosts::list_accounts(&self.store).map_err(to_mcp_err)?)
+        let seen = self.accounts_seen_by(&caller)?;
+        let mut rows = hosts::list_accounts(&self.store).map_err(to_mcp_err)?;
+        if let Some(seen) = seen {
+            rows.retain(|a| seen.contains(&a.uuid));
+        }
+        ok_json_compact(&rows)
+    }
+
+    /// [`hosts::accounts_in_scope`] for `caller` (review w88-3).
+    fn accounts_seen_by(
+        &self,
+        caller: &Caller,
+    ) -> Result<Option<std::collections::HashSet<String>>, McpError> {
+        let s = lock(self.reader()).map_err(to_mcp_err)?;
+        let org = caller.org_scope(&s).map_err(to_mcp_err)?;
+        Ok(hosts::accounts_in_scope(&s, &org))
     }
 
     #[tool(description = "Name a Claude account (≤ 32 characters; empty \
@@ -340,12 +358,18 @@ impl FleetTools {
     #[tool(description = "Each Claude account's latest plan usage: 5-hour \
         and weekly utilization with reset times, status, fetched_at. Never \
         fetches.")]
-    pub(super) async fn account_usage(&self) -> Result<CallToolResult, McpError> {
+    pub(super) async fn account_usage(
+        &self,
+        Extension(caller): Extension<Caller>,
+    ) -> Result<CallToolResult, McpError> {
         audit("account_usage", "");
-        ok_json_compact(
-            &crate::service::account_usage_poll::served_account_usage(self.reader())
-                .map_err(to_mcp_err)?,
-        )
+        let seen = self.accounts_seen_by(&caller)?;
+        let mut rows = crate::service::account_usage_poll::served_account_usage(self.reader())
+            .map_err(to_mcp_err)?;
+        if let Some(seen) = seen {
+            rows.retain(|u| seen.contains(&u.account_uuid));
+        }
+        ok_json_compact(&rows)
     }
 
     #[tool(description = "Whether starting or switching a session on \
@@ -357,9 +381,25 @@ impl FleetTools {
         host), E_INVALID.")]
     pub(super) async fn check_account_headroom(
         &self,
+        Extension(caller): Extension<Caller>,
         Parameters(p): Parameters<crate::service::account_limits::CheckAccountHeadroomArgs>,
     ) -> Result<CallToolResult, McpError> {
         audit("check_account_headroom", &p.host_alias);
+        // Another org's host is no host to a fenced caller: its logins,
+        // account uuids and use are that org's (review w88-3).
+        {
+            let s = lock(self.reader()).map_err(to_mcp_err)?;
+            let org = caller.org_scope(&s).map_err(to_mcp_err)?;
+            let host = s
+                .get_host_row(&p.host_alias)
+                .map_err(|e| to_mcp_err(IpcError::from(e)))?;
+            if host.is_some_and(|h| !org.sees_org(h.org_id)) {
+                return Err(to_mcp_err(IpcError::new(
+                    codes::E_NOTFOUND,
+                    format!("no host {} to check the accounts of", p.host_alias),
+                )));
+            }
+        }
         let now = crate::store::now_unix();
         ok_json_compact(
             &crate::service::account_limits::served_check_account_headroom(&p, self.reader(), now)
@@ -774,6 +814,7 @@ impl FleetTools {
         // escape) into the hub's log through it. The validator also returns
         // the trimmed form, which is what gets stored.
         let name = crate::store::validate_client_name(&p.name).map_err(to_mcp_err)?;
+        crate::store::refuse_reserved_client_name(&name).map_err(to_mcp_err)?;
         let mode = p.mode.unwrap_or_else(|| "full".to_string());
         crate::store::validate_client_mode(&mode).map_err(to_mcp_err)?;
         if mode == "peer" && p.trusted {
@@ -1026,10 +1067,13 @@ impl FleetTools {
     }
 
     #[tool(description = "Grant or withdraw trust in a paired client by \
-        name: a trusted client's prompts and messages are delivered without \
-        the untrusted-content marker, like the master's raw=true. Trust a \
-        device you type on, never an agent's token. E_NOTFOUND for an \
-        unknown live name. Master token only.")]
+        name. Trust is its person's: every full device of theirs may change \
+        fleet settings, orgs and devices, add hosts and install fleet-agent, \
+        add accounts and tracker credentials, and approve held calls, and \
+        their prompts and messages are delivered without the \
+        untrusted-content marker, like the master's raw=true. Trust a device \
+        you type on, never an agent's token. E_NOTFOUND for an unknown live \
+        name. Master token only.")]
     pub(super) async fn set_client_trust(
         &self,
         Parameters(p): Parameters<SetClientTrustParams>,
@@ -1960,11 +2004,28 @@ pub(super) fn settings_writer(caller: &Caller, who: &SettingsWho) -> Result<(), 
             "E_FORBIDDEN",
             format!(
                 "this device may read the fleet's settings and propose a change; to change them, \
-                 the hub's operator trusts it: fleet-hub client trust {}",
-                caller.client.as_ref().map_or("<name>", |c| c.name.as_str())
+                 the hub's operator trusts it: {}",
+                trust_command(caller)
             ),
             None,
         )),
+    }
+}
+
+/// The command that trusts `caller`'s device, as a refusal shows it
+/// (review w19-2): the name is shell-quoted when it holds anything but
+/// `[A-Za-z0-9._-]`, so "Martin's Pixel" pastes as one argument and a
+/// plain name reads as before.
+pub(super) fn trust_command(caller: &Caller) -> String {
+    let name = caller.client.as_ref().map_or("<name>", |c| c.name.as_str());
+    let plain = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if plain || name == "<name>" {
+        format!("fleet-hub client trust {name}")
+    } else {
+        format!("fleet-hub client trust {}", crate::shell::quote(name))
     }
 }
 
@@ -1979,8 +2040,8 @@ pub(super) fn org_admin_writer(caller: &Caller) -> Result<(), McpError> {
         "E_FORBIDDEN",
         format!(
             "this device may read the company's orgs, devices and people; to change them, \
-             the hub's operator trusts it (a full device): fleet-hub client trust {}",
-            caller.client.as_ref().map_or("<name>", |c| c.name.as_str())
+             the hub's operator trusts it (a full device): {}",
+            trust_command(caller)
         ),
         None,
     ))
@@ -2036,8 +2097,8 @@ pub(super) fn owner_device_admin(caller: &Caller, what: &str) -> Result<(), McpE
         "E_FORBIDDEN",
         format!(
             "{what} from a device needs the hub's operator to trust it (a full device): \
-             fleet-hub client trust {}",
-            caller.client.as_ref().map_or("<name>", |c| c.name.as_str())
+             {}",
+            trust_command(caller)
         ),
         None,
     ))
@@ -2060,8 +2121,8 @@ pub(super) fn confirm_approver(caller: &Caller) -> Result<(), McpError> {
         "E_FORBIDDEN",
         format!(
             "approving a waiting call needs a trusted full device (this one may deny it): \
-             fleet-hub client trust {}",
-            caller.client.as_ref().map_or("<name>", |c| c.name.as_str())
+             {}",
+            trust_command(caller)
         ),
         None,
     ))

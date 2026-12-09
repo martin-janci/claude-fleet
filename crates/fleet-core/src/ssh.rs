@@ -712,7 +712,13 @@ impl SshClient {
         })?;
         // The remote login shell runs `sh -c '<script>'`, the script reading
         // the piped file from stdin into a temp file beside the target.
-        let remote_cmd = atomic_upload_command(remote_path);
+        let len = file.metadata().map(|m| m.len()).map_err(|e| {
+            IpcError::new(
+                codes::E_UPLOAD,
+                format!("stat {}: {e}", local_path.display()),
+            )
+        })?;
+        let remote_cmd = atomic_upload_command(remote_path, len);
         let mut cmd = self.remote_command(host, &mux_opts, &[&remote_cmd]);
         cmd.stdin(std::process::Stdio::from(file));
         let out = self
@@ -1455,11 +1461,15 @@ async fn run_local_with_stdin(
 /// expected (a transcript, review r18 M5); the temp file is removed when
 /// either step fails. Run as `sh -c '<script>'`, one word for the remote
 /// login shell whatever shell that is; every value is `shell::quote`d.
-pub(crate) fn atomic_upload_command(remote_path: &str) -> String {
+/// The temp file must hold `len` bytes before the rename (review w66-1): a
+/// transfer cut short (ssh killed at its wall clock, a dropped link) ends
+/// `cat` with EOF and status 0, and a truncated file replaced a whole one.
+pub(crate) fn atomic_upload_command(remote_path: &str, len: u64) -> String {
     let script = format!(
         "f={}; t=\"$f.cf-upload.$$\"; \
-         if cat > \"$t\" && mv -f -- \"$t\" \"$f\"; then exit 0; fi; \
-         rm -f -- \"$t\"; exit 1",
+         if cat > \"$t\" && [ \"$(wc -c < \"$t\" | tr -d ' ')\" = {len} ] \
+            && mv -f -- \"$t\" \"$f\"; then exit 0; fi; \
+         rm -f -- \"$t\"; echo \"upload incomplete or failed\" >&2; exit 1",
         crate::shell::quote(remote_path)
     );
     format!("sh -c {}", crate::shell::quote(&script))
@@ -2009,7 +2019,13 @@ impl SshExec for LocalExec {
                 format!("open {}: {e}", local_path.display()),
             )
         })?;
-        let remote_cmd = atomic_upload_command(remote_path);
+        let len = file.metadata().map(|m| m.len()).map_err(|e| {
+            IpcError::new(
+                codes::E_UPLOAD,
+                format!("stat {}: {e}", local_path.display()),
+            )
+        })?;
+        let remote_cmd = atomic_upload_command(remote_path, len);
         let mut cmd = self.command(&[remote_cmd.as_str()]);
         cmd.stdin(std::process::Stdio::from(file));
         let out = self
@@ -2114,6 +2130,42 @@ pub fn control_dir_is_private(dir: &std::path::Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review w66-1: a transfer cut short is not renamed over the target;
+    /// a whole one is.
+    #[test]
+    fn an_upload_lands_only_when_every_byte_came() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("t.jsonl");
+        std::fs::write(&target, "whole old").unwrap();
+        let run = |body: &str, len: u64| {
+            use std::io::Write as _;
+            let cmd = atomic_upload_command(&target.to_string_lossy(), len);
+            let mut child = crate::proc::std_command("sh")
+                .args(["-c", &cmd])
+                .stdin(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(body.as_bytes())
+                .unwrap();
+            child.wait().unwrap().success()
+        };
+        assert!(!run("trunc", 10));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "whole old");
+        assert!(!dir
+            .path()
+            .read_dir()
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains("cf-upload")));
+        assert!(run("0123456789", 10));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "0123456789");
+    }
 
     #[test]
     fn last_line_skips_a_login_banner() {

@@ -8,10 +8,12 @@
 // `fleet_core::service::agents::admin` and `fleet_core::store::Agent*Row`.
 import { derived, writable } from 'svelte/store';
 import { invokeCmd, type Result } from './result';
+import { errorText } from './error_copy';
 import { pollWhileShown } from './window_hidden';
 import type { FormSpec, Values } from './forms/forms';
 import type { Wizard } from './forms/wizards';
 import type { LoopHealth } from './ipc';
+import { formatCostMicros } from './money';
 
 /** `fleet`: an instance of a catalog fleet agent (configurable agents,
  *  step 2); the Agents tab lists them from step 5. */
@@ -287,9 +289,27 @@ export const pendingAgentCount = derived(
   ($a) => Math.max($a?.pending_total ?? 0, $a?.pending.length ?? 0),
 );
 
+/** Codes that mean this hub has no fleet agents at all (as Today's
+ *  `HUB_HAS_NO_TODAY`): only they clear what is shown. */
+const HUB_HAS_NO_AGENTS = ['E_INVALID', 'E_FORBIDDEN', 'E_HUB_PROTOCOL'];
+
+/** Why the last agents read failed, or null; what was read before stays
+ *  shown under it (review w44-4). */
+export const agentsError = writable<string | null>(null);
+
 export async function loadAgents(): Promise<void> {
   const r = await agentsStatus(undefined, 20);
-  agents.set(r.ok ? r.value : null);
+  if (r.ok) {
+    agents.set(r.value);
+    agentsError.set(null);
+  } else if (HUB_HAS_NO_AGENTS.includes(r.error.code)) {
+    agents.set(null);
+    agentsError.set(null);
+  } else {
+    // A link blip says nothing about the approvals that wait: keep them,
+    // with their counts, and say the read failed.
+    agentsError.set(errorText(r.error, { read: true }));
+  }
 }
 
 /** Approve or reject several, one after another, then read the status
@@ -414,9 +434,9 @@ export function ruleLine(
   r: Pick<AgentRule, 'scope' | 'level' | 'host_alias' | 'active' | 'budget_micros' | 'spent_today_micros'>,
 ): string {
   // automation.ts's `money`, kept here: automation imports this module.
-  const usd = (m: number) => `$${(m / 1_000_000).toFixed(2)}`;
+  const usd = formatCostMicros;
   const budget =
-    r.budget_micros != null ? ` · ${usd(r.spent_today_micros ?? 0)} of ${usd(r.budget_micros)} today` : '';
+    r.budget_micros != null ? ` · ${usd(r.spent_today_micros ?? 0)} of ${usd(r.budget_micros)} today (UTC)` : ''; // the hub's UTC day (review w30-4)
   return `${r.scope} at ${r.level} on ${r.host_alias}${r.active ? '' : ' (expired)'}${budget}`;
 }
 

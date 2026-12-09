@@ -341,6 +341,104 @@ impl Store {
         Ok(())
     }
 
+    /// Open PRs whose row has not moved since `stale_before` and that no
+    /// live session shows (review w06-17): reconcile refreshes a PR only
+    /// while a session sits on its branch, so one whose session was killed
+    /// before the merge read "Open" for good. `(url, host_alias)`, the
+    /// stalest first, at most `limit`.
+    pub fn orphan_open_pull_requests(
+        &self,
+        stale_before: i64,
+        limit: u32,
+    ) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT url, host_alias FROM pull_requests p \
+              WHERE state = 'OPEN' AND updated_at < ?1 AND host_alias IS NOT NULL \
+                AND NOT EXISTS (SELECT 1 FROM sessions s \
+                                 WHERE s.pr_url = p.url AND s.lost_at IS NULL) \
+              ORDER BY updated_at, id LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![stale_before, limit], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect()
+    }
+
+    /// Write what a direct `gh pr view` read of an orphaned PR answered
+    /// (review w06-17). Its opener, name, host and project stay as they
+    /// are; its change events go on the opener's timeline while that row
+    /// exists, and nowhere otherwise. Answers whether the row changed.
+    pub fn refresh_pull_request(
+        &self,
+        url: &str,
+        ci_status: Option<&str>,
+        ev: &PrEvidence,
+        now: i64,
+    ) -> Result<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        let Some(before) = tx
+            .query_row(
+                &format!("SELECT {COLS} FROM pull_requests WHERE url = ?1"),
+                params![url],
+                row,
+            )
+            .optional()?
+        else {
+            return Ok(false);
+        };
+        let state = ev.state.as_deref();
+        let merged_at = ev
+            .merged_at
+            .or_else(|| (state == Some("MERGED")).then_some(now));
+        tx.execute(
+            "UPDATE pull_requests SET \
+               title = COALESCE(?2, title), \
+               head_ref = COALESCE(?3, head_ref), \
+               state = COALESCE(?4, state), \
+               draft = ?5, \
+               ci_status = ?6, \
+               review_decision = ?7, \
+               merge_state = ?8, \
+               merged_at = CASE WHEN COALESCE(?4, state) = 'MERGED' \
+                 THEN COALESCE(merged_at, ?9) ELSE NULL END \
+             WHERE url = ?1",
+            params![
+                url,
+                ev.title.as_deref(),
+                ev.head_ref.as_deref(),
+                state,
+                ev.draft,
+                ci_status,
+                ev.review_decision.as_deref(),
+                ev.merge_state.as_deref(),
+                merged_at,
+            ],
+        )?;
+        let after = tx.query_row(
+            &format!("SELECT {COLS} FROM pull_requests WHERE url = ?1"),
+            params![url],
+            row,
+        )?;
+        let mut same = after.clone();
+        same.updated_at = before.updated_at;
+        let changed = same != before;
+        if changed {
+            tx.execute(
+                "UPDATE pull_requests SET updated_at = ?2 WHERE url = ?1",
+                params![url, now],
+            )?;
+            let opener: Option<i64> = match after.session_id {
+                Some(id) => tx
+                    .query_row("SELECT id FROM sessions WHERE id = ?1", [id], |r| r.get(0))
+                    .optional()?,
+                None => None,
+            };
+            if let Some(opener) = opener {
+                Self::write_pr_events_in_tx(&tx, Some(&before), &after, opener, now)?;
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
     /// The pull request at `url`.
     pub fn pull_request_by_url(&self, url: &str) -> Result<Option<PullRequestRow>> {
         self.conn

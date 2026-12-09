@@ -48,6 +48,9 @@
   } = $props();
 
   let form: ReturnType<typeof FormWizard> | undefined = $state();
+  /** A problem no step holds (a field `withChoices` dropped): in the banner,
+   *  or the press would end silently (w59-4). */
+  let unplaced: string | null = $state(null);
   const guard = new CloseGuard(
     () => form?.isDirty() ?? false,
     () => onclose(),
@@ -60,7 +63,7 @@
       <h3>{wizard.spec.title}</h3>
       {#if wizard.spec.intro}<p class="lead">{wizard.spec.intro}</p>{/if}
     </header>
-    <FormBanner {error} testid={errorTestid} />
+    <FormBanner error={error ?? unplaced} testid={errorTestid} />
     <FormWizard
       bind:this={form}
       spec={wizard.spec}
@@ -72,7 +75,9 @@
       serverProblems={problems}
       saveKey={`wizard:${wizard.id}`}
       onsavelater={onclose}
+      onunplaced={(ps) => (unplaced = ps.map((p) => p.problem).join(' '))}
       onsubmit={(v) => {
+        unplaced = null;
         // Pressed: nothing left to finish later (a refusal keeps the
         // answers in the open dialog).
         form?.forgetSaved();

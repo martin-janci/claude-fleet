@@ -129,6 +129,11 @@ pub const TRANSPORT_GRACE_PER_EPISODE: u32 = 3;
 
 /// The event the batch restore writes for each row it failed to recreate.
 const ROW_RESTORE_FAILED: &str = "session_restore_failed";
+/// What an automatic attempt's failed row (and the operator restart's
+/// forgiven flap) writes instead (review w82-1).
+const AUTO_ROW_RESTORE_FAILED: &str = crate::service::sessions::AUTO_RESTORE_ROW_FAILED;
+/// Both: a person's Restore failing counts toward the grace too.
+const ROW_RESTORE_FAILED_KINDS: [&str; 2] = [ROW_RESTORE_FAILED, AUTO_ROW_RESTORE_FAILED];
 
 /// The `lost_reason`s of a whole-host loss.
 pub const MASS_LOSS_REASONS: &[&str] = &["tmux_server_gone", "host_reboot"];
@@ -458,6 +463,11 @@ pub trait AutoRestoreExec: Send + Sync {
     /// Start Control again where it can run (`ensure_operator`, which moves
     /// it off a host that does not answer); answers the new row.
     async fn move_operator(&self) -> Result<SessionRow, IpcError>;
+    /// When this process first saw `alias` fail its probe in the current
+    /// outage; `None` while it has not (review w81-1).
+    fn host_down_since(&self, alias: &str) -> Option<i64> {
+        crate::service::sessions::host_down_since(alias)
+    }
 }
 
 /// Production executor over the real restore, restart and deferred queue.
@@ -473,14 +483,17 @@ impl AutoRestoreExec for RealAutoRestoreExec {
         host: &str,
         ids: Vec<i64>,
     ) -> Result<crate::service::sessions::RestoreReport, IpcError> {
-        crate::service::sessions::restore_host_sessions(
-            crate::service::sessions::RestoreHostSessionsArgs {
-                host_alias: host.to_string(),
-                dry_run: false,
-                session_ids: Some(ids),
-            },
-            &self.store,
-            &self.ssh,
+        // Its failed rows are recorded as auto-restore's (review w82-1).
+        crate::service::sessions::restore_automatically(
+            crate::service::sessions::restore_host_sessions(
+                crate::service::sessions::RestoreHostSessionsArgs {
+                    host_alias: host.to_string(),
+                    dry_run: false,
+                    session_ids: Some(ids),
+                },
+                &self.store,
+                &self.ssh,
+            ),
         )
         .await
     }
@@ -569,15 +582,34 @@ pub fn move_due(st: &Stranded, cfg: &AutoRestoreConfig) -> bool {
 pub fn operator_moved_note(from: &str, to: &str) -> String {
     format!(
         "[fleet] Your host {from} stopped answering, so you were started again on {to}. \
-         Your earlier conversation stays on {from} and comes back with it. What you \
+         Your earlier conversation stays on {from}; it is not resumed, and the person can \
+         open it there. What you \
          were following comes next as your journal (`control_journal`); check it against \
          fleet_status and carry on, and tell the person what moved."
     )
 }
 
+/// PURE: how long a host has been silent, as this process observed it
+/// (review w81-1). Counted from the later of its last answer and the first
+/// failed probe this process saw: a desktop that slept for nine hours saw
+/// nobody silent for nine hours, and a host it has not seen fail yet has
+/// been silent for 0 s. `None` when the host never answered.
+pub fn observed_silence(
+    last_reachable_at: Option<i64>,
+    down_since: Option<i64>,
+    now: i64,
+) -> Option<i64> {
+    let at = last_reachable_at?;
+    Some(now - at.max(down_since.unwrap_or(now)))
+}
+
 /// Read the stranded operator: `None` unless Control lives on a host that
 /// does not answer and another host can take it.
-fn stranded(store: &Mutex<Store>, now: i64) -> Option<Stranded> {
+fn stranded(
+    store: &Mutex<Store>,
+    down_since: &dyn Fn(&str) -> Option<i64>,
+    now: i64,
+) -> Option<Stranded> {
     let st = crate::service::operator::operator_status(store).ok()?;
     if st.blocked.as_deref() != Some("host_down") {
         return None;
@@ -587,8 +619,7 @@ fn stranded(store: &Mutex<Store>, now: i64) -> Option<Stranded> {
     let host = s.get_host_row(&row.host_alias).ok().flatten();
     let silent_for = host
         .filter(|h| !h.hidden)
-        .and_then(|h| h.last_reachable_at)
-        .map(|at| now - at);
+        .and_then(|h| observed_silence(h.last_reachable_at, down_since(&row.host_alias), now));
     let attempts = s
         .count_session_events_since(
             row.id,
@@ -613,7 +644,7 @@ async fn move_stranded_operator(
     now: i64,
     report: &mut RunReport,
 ) {
-    let Some(st) = stranded(store, now) else {
+    let Some(st) = stranded(store, &|a| exec.host_down_since(a), now) else {
         return;
     };
     if !move_due(&st, cfg) {
@@ -881,7 +912,7 @@ fn candidates(s: &Store, cfg: &AutoRestoreConfig, now: i64) -> Option<Vec<Candid
                     attempts,
                     failed_attempts,
                     row_failures: s
-                        .count_session_events_since(r.id, &[ROW_RESTORE_FAILED], lost_at)
+                        .count_session_events_since(r.id, &ROW_RESTORE_FAILED_KINDS, lost_at)
                         .unwrap_or(0),
                     skipped: s
                         .session_event_details_since(r.id, EVENT_SKIPPED, lost_at)
@@ -936,10 +967,13 @@ fn record(store: &Mutex<Store>, session_id: i64, kind: &str, detail: &str) {
 
 /// An error that says "not now" rather than "this attempt failed": another
 /// restore of the host holds its claim, or the host dropped off between the
-/// plan and the call. Neither spends the session's budget; the next tick
-/// tries again.
+/// plan and the call, or a person's Restart or Recreate is relaunching the
+/// same pane (`E_CONFLICT`, review w82-5). None spends the session's
+/// budget; the next tick tries again.
 fn not_now(e: &IpcError) -> bool {
-    e.code == codes::E_INVALID_STATE || e.code == codes::E_HOST_OFFLINE
+    e.code == codes::E_INVALID_STATE
+        || e.code == codes::E_HOST_OFFLINE
+        || e.code == codes::E_CONFLICT
 }
 
 /// [`not_now`] for one row of a batch, by its code. Unlike a whole call's,
@@ -951,7 +985,9 @@ fn not_now(e: &IpcError) -> bool {
 ///   longer resumable), which ends the episode. One that is still eligible
 ///   was refused for its own spec or workspace — a failure, recorded.
 fn row_not_now(store: &Mutex<Store>, code: &str, session_id: i64, row_failures: u32) -> bool {
-    if code == codes::E_HOST_OFFLINE {
+    // Another relaunch holds the pane (review w82-5): it brings the row
+    // back, or the next tick tries again.
+    if code == codes::E_HOST_OFFLINE || code == codes::E_CONFLICT {
         return true;
     }
     if codes::is_transport_failure(code) {
@@ -1074,7 +1110,7 @@ pub async fn run_with(
                             && c.row_failures < TRANSPORT_GRACE_PER_EPISODE =>
                     {
                         tracing::info!(host = %c.host_alias, session = %c.tmux_name, error = %e.message, "[auto-restore] operator restart hit a transport failure; trying again");
-                        record(store, c.session_id, ROW_RESTORE_FAILED, &e.message);
+                        record(store, c.session_id, AUTO_ROW_RESTORE_FAILED, &e.message);
                     }
                     Err(e) => {
                         tracing::warn!(host = %c.host_alias, session = %c.tmux_name, error = %e.message, "[auto-restore] operator restart failed");
@@ -1655,6 +1691,9 @@ mod tests {
         row_fails_with: Option<&'static str>,
         /// `restart_operator` fails with this code.
         operator_fails_with: Option<&'static str>,
+        /// What `host_down_since` answers; `None` here means "seen down
+        /// since long ago" (silence counts from the last answer).
+        down_since: Option<i64>,
     }
 
     #[async_trait]
@@ -1704,6 +1743,9 @@ mod tests {
                 .unwrap()
                 .clone()
                 .ok_or_else(|| IpcError::new(codes::E_INTERNAL, "no row to answer"))
+        }
+        fn host_down_since(&self, _alias: &str) -> Option<i64> {
+            self.down_since.or(Some(0))
         }
     }
 
@@ -1842,19 +1884,27 @@ mod tests {
     #[tokio::test]
     async fn a_busy_or_offline_host_is_not_an_attempt() {
         let now = crate::store::now_unix();
-        let (store, ids) = store_with(&[("a", "host_reboot")], now - MASS_LOSS_GRACE_SECS);
-        let fake = Fake {
-            fail_with: Some(codes::E_INVALID_STATE),
-            ..Default::default()
-        };
-        run_with(&store, &fake, &NoAdvice, &CFG, now).await;
-        assert!(events(&store, ids[0]).is_empty());
+        for code in [codes::E_INVALID_STATE, codes::E_CONFLICT] {
+            let (store, ids) = store_with(&[("a", "host_reboot")], now - MASS_LOSS_GRACE_SECS);
+            let fake = Fake {
+                fail_with: Some(code),
+                ..Default::default()
+            };
+            run_with(&store, &fake, &NoAdvice, &CFG, now).await;
+            assert!(events(&store, ids[0]).is_empty(), "{code}");
+        }
     }
 
     #[tokio::test]
     async fn a_host_that_drops_mid_restore_spends_no_budget() {
         let now = crate::store::now_unix();
-        for code in [codes::E_HOST_OFFLINE, codes::E_SSH_TIMEOUT, codes::E_SSH] {
+        // E_CONFLICT: a person's Restart holds the pane (review w82-5).
+        for code in [
+            codes::E_HOST_OFFLINE,
+            codes::E_SSH_TIMEOUT,
+            codes::E_SSH,
+            codes::E_CONFLICT,
+        ] {
             let (store, ids) = store_with(&[("a", "process_died")], now - 120);
             let fake = Fake {
                 row_fails_with: Some(code),
@@ -2268,7 +2318,7 @@ mod tests {
         let flaps = store
             .lock()
             .unwrap()
-            .count_session_events_since(ids[0], &[ROW_RESTORE_FAILED], 0)
+            .count_session_events_since(ids[0], &[AUTO_ROW_RESTORE_FAILED], 0)
             .unwrap();
         assert_eq!(flaps, TRANSPORT_GRACE_PER_EPISODE);
         // Past the grace it is an attempt like any other.
@@ -2455,6 +2505,32 @@ mod tests {
             "{}",
             notes[0].1
         );
+    }
+
+    /// Review w81-1: a desktop that slept nine hours sees its first failed
+    /// probe of Control's host on wake. Nobody saw it silent for nine
+    /// hours, so Control stays where it is until the silence is observed.
+    #[tokio::test]
+    async fn control_is_not_moved_on_the_first_failed_probe_after_a_sleep() {
+        let now = crate::store::now_unix();
+        let (store, _, _) = store_with_control_stranded(9 * 3600, now);
+        let fake = Fake {
+            down_since: Some(now - 20),
+            ..Default::default()
+        };
+        let r = run_with(&store, &fake, &NoAdvice, &CFG, now).await;
+        assert!(!r.operator_moved);
+        assert_eq!(*fake.moved.lock().unwrap(), 0);
+        assert_eq!(observed_silence(Some(now - 9 * 3600), None, now), Some(0));
+        assert_eq!(
+            observed_silence(Some(now - 9 * 3600), Some(now - 400), now),
+            Some(400)
+        );
+        assert_eq!(
+            observed_silence(Some(now - 100), Some(now - 400), now),
+            Some(100)
+        );
+        assert_eq!(observed_silence(None, Some(now - 400), now), None);
     }
 
     #[tokio::test]

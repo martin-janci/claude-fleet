@@ -405,6 +405,7 @@ pub(super) fn worktree_add_script(root: &str, name: &str, base: Option<&str>) ->
          if [ ! -e \"$wt\" ]; then\n\
          {BOUNDED_FETCH_SNIPPET}\
          def=\"$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##')\"\n\
+         if [ -z \"$def\" ]; then for c in main master; do if git show-ref --verify --quiet \"refs/remotes/origin/$c\"; then def=\"$c\"; break; fi; done; fi\n\
          [ -z \"$def\" ] && def=\"$(git rev-parse --abbrev-ref HEAD 2>/dev/null)\"\n\
          [ -n \"$basebr\" ] && fleet_fetch \"$basebr\"\n\
          if [ -n \"$basebr\" ] && git show-ref --verify --quiet \"refs/heads/$basebr\"; then start=\"$basebr\"\n\
@@ -2174,6 +2175,22 @@ pub(super) async fn kill_session_with(
         // so there is nothing to kill. Finish the bookkeeping below instead
         // of failing with "can't find session" and leaving the row stuck.
         Err(e) if crate::tmux::session_already_gone(&e.message) => {
+            // Renamed while this kill ran (review w24-1): the session lives
+            // on under its new name, and the bookkeeping below is by id, so
+            // it would mark the live session killed. Nothing was killed.
+            let renamed = lock(store)?
+                .get_session_by_id(id)?
+                .map(|r| r.tmux_name)
+                .filter(|n| *n != args.name);
+            if let Some(now_named) = renamed {
+                return Err(IpcError::new(
+                    codes::E_CONFLICT,
+                    format!(
+                        "{} was renamed to {now_named} while being killed; nothing was killed",
+                        args.name
+                    ),
+                ));
+            }
             tracing::info!(session_id = id, error = %e.message, "[kill] tmux already gone");
             true
         }

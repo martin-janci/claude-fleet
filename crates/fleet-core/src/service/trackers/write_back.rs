@@ -315,7 +315,8 @@ pub async fn drain(
     {
         Ok(d) => d,
         Err(e) => {
-            tracing::debug!(tracker = t.id, error = %e.message, "[write-back] outbox unreadable");
+            // Nothing goes out for this tracker this pass (w72-6).
+            tracing::warn!(tracker = t.id, error = %e.message, "[write-back] outbox unreadable");
             return report;
         }
     };
@@ -469,7 +470,13 @@ pub async fn drain(
                 // may be at the tracker already; sent again it would be
                 // there twice. Said, not retried: the person checks there.
                 let once = w.op == WRITE_OP_CREATE_ITEM || w.op == WRITE_OP_COMMENT;
-                let msg = if once && e.maybe_delivered() {
+                // w32-1: a 5xx is a tracker outage, not a refusal. A 502 or
+                // 503 came from a proxy in front that never handed the
+                // request on, so it is sent again; after a 500 or 504 a
+                // create or a comment may have landed and is said, not sent.
+                let server = e.server_status();
+                let server_maybe_landed = once && matches!(server, Some(s) if s != 502 && s != 503);
+                let msg = if once && (e.maybe_delivered() || server_maybe_landed) {
                     format!(
                         "{msg}: it may have been {} at the tracker; check there before you {} again",
                         if comment { "posted" } else { "created" },
@@ -481,6 +488,8 @@ pub async fn drain(
                 // A refusal no retry can fix gives up now; anything that
                 // may heal (a credential, the network) backs off.
                 let next = match e {
+                    _ if server_maybe_landed => None,
+                    _ if server.is_some() => Some(now + backoff_secs(w.attempts)),
                     TrackerError::Forbidden(_)
                     | TrackerError::NotFound
                     | TrackerError::Invalid(_) => None,

@@ -793,7 +793,7 @@
         disabled={checking || checkBlocked !== null}
         title={checkBlocked ?? ''}
         data-testid="detail-run-checks"
-        onclick={runChecks}>{checking ? 'checking…' : 'Run checks'}</button
+        onclick={runChecks}>{checking ? 'Checking…' : 'Run checks'}</button
       >
     </div>
     <ul class="checklist">
@@ -843,7 +843,7 @@
             ? `${host.alias} is offline: re-provision it once it answers`
             : 'Write fleet’s hooks, skills and CLAUDE.md block to this host again')}
         data-testid="detail-reprovision"
-        onclick={reprovision}>{provisioning ? 're-provisioning…' : 'Re-provision this host'}</button
+        onclick={reprovision}>{provisioning ? 'Re-provisioning…' : 'Re-provision this host'}</button
       >
       {#if onnewsession}
         <button
@@ -964,7 +964,7 @@
             disabled={discoverBusy}
             data-testid="discover-lost"
             onclick={onDiscoverClick}
-            >{discoverBusy ? 'searching…' : 'Find lost conversations…'}</button
+            >{discoverBusy ? 'Searching…' : 'Find lost conversations…'}</button
           >
         {/if}
       </div>
@@ -1039,7 +1039,7 @@
                     data-testid="discover-resume"
                     disabled={resumingId === c.claude_session_id}
                     onclick={() => onResumeCandidate(c)}
-                    >{resumingId === c.claude_session_id ? 'resuming…' : 'Resume'}</button
+                    >{resumingId === c.claude_session_id ? 'Resuming…' : 'Resume'}</button
                   >
                   {#if resumeErrors[c.claude_session_id]}
                     <p class="error" data-testid="discover-item-error">{resumeErrors[c.claude_session_id]}</p>

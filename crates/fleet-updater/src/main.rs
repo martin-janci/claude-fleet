@@ -80,20 +80,38 @@ async fn hub_container(docker: &EngineDocker) -> String {
         None => None,
     };
     if let Some(project) = project {
+        // Not a `docker compose run fleet-hub …` one-off, which carries the
+        // same project and service labels (w77-2); a running container
+        // before an exited one.
         let labels = [
             format!("com.docker.compose.project={project}"),
             format!("com.docker.compose.service={service}"),
+            "com.docker.compose.oneoff=False".to_string(),
         ];
         if let Ok(list) = docker.list_containers(&labels).await {
-            if let Some(name) = list
-                .first()
-                .and_then(|c| c.get("Names")?.as_array()?.first()?.as_str())
-            {
-                return name.trim_start_matches('/').to_string();
+            if let Some(name) = pick_hub_container(&list) {
+                log!("the hub container is {name}");
+                return name;
             }
         }
     }
     "fleet-hub".into()
+}
+
+/// The container to treat as the hub out of a compose service's list: the
+/// first running one, else the first listed (Docker lists newest first).
+fn pick_hub_container(list: &[serde_json::Value]) -> Option<String> {
+    let name = |c: &serde_json::Value| {
+        c.get("Names")?
+            .as_array()?
+            .first()?
+            .as_str()
+            .map(|n| n.trim_start_matches('/').to_string())
+    };
+    list.iter()
+        .find(|c| c.get("State").and_then(|s| s.as_str()) == Some("running"))
+        .and_then(name)
+        .or_else(|| list.first().and_then(name))
 }
 
 fn usage() -> ExitCode {
@@ -132,6 +150,13 @@ async fn main() -> ExitCode {
         }
     }
     let cmd = cmd.unwrap_or_else(|| "run".into());
+    // Only `run` finishes a pass on stop. Installed for every command, the
+    // listener left `pair`, `status`, `clear` and `once` deaf to Ctrl-C and
+    // SIGTERM (w97-5); before anything else here, so `run`'s first pass
+    // already has it (w22-2).
+    if cmd == "run" {
+        listen_for_stop();
+    }
     let result = match pair_code {
         Some(code) => pair(&code).await,
         None => real_main(&cmd, standalone).await,
@@ -358,6 +383,8 @@ async fn run<R: Runtime>(
         if o != Outcome::Nothing {
             log!("{o:?}; next pass in {} s", wait.as_secs());
         }
+        // `shutdown` below resolves at once for a stop asked during the
+        // pass, so it ends here rather than after `wait`.
         tokio::select! {
             poked = common::sleep_or_poked(&trigger, wait) => {
                 if poked {
@@ -426,19 +453,41 @@ async fn pair(arg: &str) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-async fn shutdown() {
-    use tokio::signal::unix::{signal, SignalKind};
-    match signal(SignalKind::terminate()) {
-        Ok(mut term) => {
-            tokio::select! {
-                _ = term.recv() => {}
-                _ = tokio::signal::ctrl_c() => {}
+/// The stop signal, listened for ONCE from the start (review w22-2). A
+/// listener made per `select!` was not there during the first pass (so
+/// SIGTERM killed an install mid-way) and was dropped during every later
+/// pass (so the signal was swallowed and the stop waited for SIGKILL). Now
+/// a pass in flight finishes, and the loop stops right after it.
+static STOP: std::sync::OnceLock<tokio::sync::watch::Receiver<bool>> = std::sync::OnceLock::new();
+
+fn listen_for_stop() {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    if STOP.set(rx).is_err() {
+        return;
+    }
+    tokio::spawn(async move {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = term.recv() => {}
+                    _ = tokio::signal::ctrl_c() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
             }
         }
-        Err(_) => {
-            let _ = tokio::signal::ctrl_c().await;
-        }
-    }
+        let _ = tx.send(true);
+    });
+}
+
+/// Resolves once a stop was asked for, at once when it already was.
+async fn shutdown() {
+    let Some(mut rx) = STOP.get().cloned() else {
+        return std::future::pending().await;
+    };
+    let _ = rx.wait_for(|stop| *stop).await;
 }
 
 #[cfg(test)]
@@ -463,5 +512,25 @@ mod tests {
         assert!(token(d.path()).unwrap_err().contains("fleet-updater pair"));
         std::fs::write(d.path().join(TOKEN_FILE), "tok\n").unwrap();
         assert_eq!(token(d.path()).unwrap(), "tok");
+    }
+}
+
+#[cfg(test)]
+mod hub_container_tests {
+    use super::pick_hub_container;
+
+    /// w77-2: a running hub wins over an exited container listed first.
+    #[test]
+    fn a_running_container_is_picked_over_an_exited_one() {
+        let list = vec![
+            serde_json::json!({ "Names": ["/fleet-hub-old"], "State": "exited" }),
+            serde_json::json!({ "Names": ["/fleet-hub-1"], "State": "running" }),
+        ];
+        assert_eq!(pick_hub_container(&list).as_deref(), Some("fleet-hub-1"));
+        assert_eq!(
+            pick_hub_container(&list[..1]).as_deref(),
+            Some("fleet-hub-old")
+        );
+        assert_eq!(pick_hub_container(&[]), None);
     }
 }

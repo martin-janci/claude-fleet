@@ -236,14 +236,26 @@ export function keyToBytes(ev: KeyLike, opts: KeyOpts): string | null {
   // behind it. A composition that is printable ASCII is therefore text and
   // goes out as-is; only a non-ASCII one (∫ å ¡) is a Meta chord, which keeps
   // Option+b/f/d word-jumping on US layouts.
+  //
+  // Review w79-4: a non-ASCII composition is Meta only on the keys a
+  // terminal reads as Meta chords (word motions and edits, readline's
+  // yank/last-argument); anything else (€ ° „ – …) is the person's text.
   if (ev.altKey) {
     if (opts.isMac && isPrintableAscii(key)) return key;
     const base = opts.isMac ? baseChar(ev) : key;
+    if (opts.isMac && (base === null || !MAC_META_KEYS.has(base.toLowerCase()))) return key;
     return base === null ? null : '\x1b' + base;
   }
 
   return key;
 }
+
+/** The Option chords a Mac sends as Meta when its layout composes a
+ *  non-ASCII glyph there (review w79-4): readline/zsh word motions and
+ *  delete-word, yank / last argument, and digits (a numeric argument).
+ *  Not the case changes and transpose (u l c t, review w99-6): Polish Pro
+ *  composes ć and ł on Option+C and Option+L, letters people type daily. */
+const MAC_META_KEYS = new Set(['b', 'f', 'd', 'y', '.', '<', '>', '_', ...'0123456789']);
 
 /** True when `el` is a text-entry control — a keystroke there belongs to the
  *  field, not to a global shortcut. */

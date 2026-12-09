@@ -8,6 +8,7 @@ import { writable, type Readable, derived } from 'svelte/store';
 import { invokeCmd, type Result } from '../result';
 import { fleetSettings, type FleetSettings } from '../fleet_settings';
 import type { ResourceType } from './resources';
+import { formatCostMicros } from '../money';
 
 // ── the page DSL, as `crates/fleet-core/src/pages/model.rs` serialises it ──
 
@@ -570,10 +571,8 @@ export function formatCell(ty: ColType, v: unknown, now = Math.floor(Date.now() 
     return `${Math.floor(d / 86_400)} d ago`;
   }
   switch (ty) {
-    case 'usd_micros': {
-      const usd = Number(v) / 1_000_000;
-      return `$${usd >= 100 ? usd.toFixed(0) : usd.toFixed(2)}`;
-    }
+    case 'usd_micros':
+      return formatCostMicros(Number(v));
     case 'tokens': {
       const n = Number(v);
       if (!Number.isFinite(n)) return '—';

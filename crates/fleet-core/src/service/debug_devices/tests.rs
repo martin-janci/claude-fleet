@@ -529,3 +529,23 @@ async fn a_scan_inventories_what_runs_and_keeps_a_known_stopped_simulator() {
         .iter()
         .any(|d| d.dev_key == "SIM-2"));
 }
+
+/// w09-2: the source host's word for the app's file name is one plain
+/// component, never a path on the device's host.
+#[test]
+fn an_installs_app_name_from_another_host_is_one_plain_component() {
+    assert_eq!(checked_app_name("b", "app.apk").unwrap(), "app.apk");
+    assert_eq!(checked_app_name("b", "My App.app\r").unwrap(), "My App.app");
+    for bad in [
+        "../x",
+        "../../Users/me/other.apk",
+        "a/b.apk",
+        ".hidden",
+        "",
+        "-x.apk",
+        "..",
+    ] {
+        let e = checked_app_name("b", bad).unwrap_err();
+        assert_eq!(e.code, codes::E_PARSE, "{bad:?}");
+    }
+}

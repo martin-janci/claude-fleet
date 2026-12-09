@@ -16,7 +16,7 @@
   import { selectSessionExplicitly } from '../selection';
   import { goTo } from '../destination';
   import { fleetSettings, SETTING_KEYS, settingInt } from '../fleet_settings';
-  import { loopEvery, loopLine, loopStalled, money, startOfToday } from '../automation';
+  import { loopEvery, loopLine, loopStalled, money } from '../automation';
   import { durationWords } from '../missions';
   import { runsWord } from '../routine_sessions';
   import { listRuns, type RunRow } from '../runs';
@@ -54,6 +54,8 @@
     startedByWords,
     cronParts,
     deviceZone,
+    routineClockLabel,
+    routineDayStart,
     routineInputOf,
     deleteRoutine,
     eventFilterWords,
@@ -441,6 +443,15 @@
   const loopState = (l: LoopHealth): OfState =>
     l.result === 'error' ? 'failed' : paused && l.pausable ? 'idle' : loopStalled(l, nowSec) ? 'failed' : 'done';
 
+  /** A cron routine's time in the list, with its clock when that is not
+   *  this device's (review w30-3). */
+  function cronMeta(r: RoutineRow): string {
+    const at = cronParts(r.cron).at;
+    if (!at) return '';
+    const clock = routineClockLabel(r);
+    return clock ? `${at} ${clock}` : at;
+  }
+
   const routineItems = $derived(
     list.map((r): Item => {
       const last = lastRuns.get(r.id);
@@ -449,7 +460,7 @@
         kind: 'routine',
         id: r.id,
         title: r.name,
-        meta: r.enabled ? (r.trigger === 'cron' ? (cronParts(r.cron).at ?? '') : '') : 'Paused',
+        meta: r.enabled ? (r.trigger === 'cron' ? cronMeta(r) : '') : 'Paused',
         line: routineLine(r, last, nowSec),
         state: routineDot(r, last),
       };
@@ -650,7 +661,7 @@
       </div>
     {:else if detail}
       {@const r = detail.routine}
-      {@const today = spentSince(detail.runs, startOfToday(nowSec * 1000))}
+      {@const today = spentSince(detail.runs, routineDayStart(r, nowSec * 1000))}
       {@const avg = averageRun(detail.runs)}
       <div class="main">
         <header class="head">
@@ -798,7 +809,7 @@
           </section>
         {:else if tab === 'definition'}
           <dl class="of-kv" data-testid="routine-definition">
-            <dt>When</dt><dd>{[triggerWords(r), eventFilterWords(r)].filter(Boolean).join(' · ')}{r.trigger === 'cron' && r.time_zone ? ` · ${r.time_zone}` : ''}</dd>
+            <dt>When</dt><dd>{[triggerWords(r), eventFilterWords(r)].filter(Boolean).join(' · ')}{r.trigger === 'cron' && (r.time_zone || routineClockLabel(r)) ? ` · ${r.time_zone ?? routineClockLabel(r)}` : ''}</dd>
             <dt>Host</dt><dd>{hostWords(r)}</dd>
             <dt>Project</dt><dd>{projectName($projects, r.project_id)}</dd>
             <dt>Account</dt><dd>{r.profile ?? "the host's own"}</dd>
@@ -948,7 +959,7 @@
   .sub-line { grid-column: 2 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
   .why { margin-left: auto; }
   .why summary { cursor: pointer; }
-  .ai { display: inline-flex; align-items: center; gap: 4px; font-size: var(--text-2xs); line-height: 16px; font-weight: 500; color: var(--accent); padding: 0 6px; border-radius: var(--radius-sm); background: var(--accent-soft); }
+  .ai { display: inline-flex; align-items: center; gap: 4px; font-size: var(--text-2xs); line-height: 16px; font-weight: 500; color: var(--fg); padding: 0 6px; border-radius: var(--radius-sm); background: var(--accent-soft); } /* review w42-1 */
   .ai::before { content: '✦'; font-size: var(--text-2xs); }
   .prompt { white-space: pre-wrap; margin: 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--bg-pane); color: var(--fg-2); line-height: 18px; }
   .note { margin: 0; font-size: var(--text-xs); color: var(--fg-muted); }

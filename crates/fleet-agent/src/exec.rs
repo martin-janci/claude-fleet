@@ -272,6 +272,9 @@ pub fn resolve_path(home: &Path, path: &str) -> PathBuf {
     }
 }
 
+/// Numbers each upload's temp file, so concurrent uploads never share one.
+static UPLOAD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Write `bytes` to `path` with exactly `mode`, creating parent directories.
 ///
 /// The mode is applied to the open file BEFORE a byte is written, so an
@@ -281,8 +284,10 @@ pub fn resolve_path(home: &Path, path: &str) -> PathBuf {
 /// `0600`: the hub uploads its bearer token that way and depends on it.
 ///
 /// Only the permission bits are honoured; setuid, setgid and sticky from the
-/// wire are dropped. Like `cat > path`, an existing file is rewritten in
-/// place (a symlink is followed), not replaced.
+/// wire are dropped. The bytes go to a temp file beside the target, which is
+/// then renamed over it (review w06-14): an agent killed mid-write leaves
+/// the old file whole, never a truncated one. A symlinked target is
+/// followed: the file it points at is replaced.
 pub fn write_upload(path: &Path, mode: u32, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     let mode = mode & 0o777;
@@ -291,22 +296,45 @@ pub fn write_upload(path: &Path, mode: u32, bytes: &[u8]) -> std::io::Result<()>
             std::fs::create_dir_all(parent)?;
         }
     }
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let mut open = std::fs::OpenOptions::new();
-    open.write(true).create(true);
+    open.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         open.mode(mode);
     }
-    let mut file = open.open(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    // A name of its own per call (w97-2): uploads run concurrently, and two
+    // to one path must never share (or unlink) each other's temp file. One
+    // left behind by a killed agent with a reused pid is stepped over, not
+    // removed.
+    let (tmp, mut file) = loop {
+        let n = UPLOAD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = target.with_file_name(format!(".{name}.fleet-up-{}-{n}", std::process::id()));
+        match open.open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let written = (|| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, &target)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    file.set_len(0)?;
-    file.write_all(bytes)?;
-    file.sync_all()
+    written
 }
 
 /// The ids this agent has already been sent, oldest forgotten first.
@@ -717,13 +745,13 @@ mod tests {
                 .unwrap_or_else(|| panic!("write_upload no longer does `{needle}`"))
         };
         assert!(
-            at("open.mode(mode)") < at(".open(path)"),
+            at("open.mode(mode)") < at(".open(&tmp)"),
             "the mode goes to the open call"
         );
         let chmod = at("file.set_permissions(");
         assert!(
-            chmod < at("file.set_len(0)"),
-            "narrowed before it is truncated"
+            chmod < at("std::fs::rename(&tmp"),
+            "narrowed before it replaces the target"
         );
         assert!(
             chmod < at("file.write_all(bytes)"),
@@ -761,6 +789,54 @@ mod tests {
             "truncated, not overlaid"
         );
         assert_eq!(mode_of(&path), 0o600);
+    }
+
+    /// Review w06-14: a write that fails leaves the old file whole and no
+    /// temp file behind; a symlinked target is followed.
+    #[test]
+    fn a_failed_upload_leaves_the_old_file_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::write(&real, b"x").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        write_upload(&link, 0o600, b"via link").unwrap();
+        assert_eq!(std::fs::read(&real).unwrap(), b"via link");
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        let sub = dir.path().join("ro");
+        std::fs::create_dir(&sub).unwrap();
+        let path = sub.join("f");
+        std::fs::write(&path, b"old body").unwrap();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let failed = write_upload(&path, 0o600, b"new");
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if failed.is_ok() {
+            return; // running as root: the directory's mode binds nothing
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"old body");
+        assert_eq!(std::fs::read_dir(&sub).unwrap().count(), 1);
+    }
+
+    /// w97-2: concurrent uploads to one path each write a temp file of
+    /// their own, so every one lands whole and none is left behind.
+    #[test]
+    fn concurrent_uploads_to_one_path_never_share_a_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let bodies: Vec<Vec<u8>> = (0..8u8).map(|i| vec![b'a' + i; 64 * 1024]).collect();
+        std::thread::scope(|s| {
+            for body in &bodies {
+                let path = &path;
+                s.spawn(move || write_upload(path, 0o600, body).unwrap());
+            }
+        });
+        let landed = std::fs::read(&path).unwrap();
+        assert!(bodies.contains(&landed), "one upload's bytes, whole");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

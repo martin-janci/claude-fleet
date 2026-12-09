@@ -1339,11 +1339,14 @@ impl Store {
     }
 
     /// Keep at most [`MISSION_EVENT_CAP`] rows: the oldest fold into the
-    /// mission's one `digest` row, which counts them by kind.
+    /// mission's one `digest` row, which counts them by kind. A row with a
+    /// `decision_id` is a command's once-only marker (a grant's access check
+    /// among them), not history: it is never folded, or the command runs
+    /// again (review w27-3).
     fn fold_mission_events(&self, id: i64) -> Result<(), IpcError> {
         let n: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM orchestration_events \
-             WHERE orchestration_project_id = ?1 AND kind <> 'digest'",
+             WHERE orchestration_project_id = ?1 AND kind <> 'digest' AND decision_id IS NULL",
             [id],
             |r| r.get(0),
         )?;
@@ -1353,7 +1356,7 @@ impl Store {
         }
         let mut stmt = self.conn.prepare(
             "SELECT id, kind, at FROM orchestration_events \
-             WHERE orchestration_project_id = ?1 AND kind <> 'digest' \
+             WHERE orchestration_project_id = ?1 AND kind <> 'digest' AND decision_id IS NULL \
              ORDER BY at, id LIMIT ?2",
         )?;
         let oldest = stmt

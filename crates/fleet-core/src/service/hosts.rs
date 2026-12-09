@@ -194,6 +194,38 @@ pub fn list_accounts(store: &Mutex<Store>) -> Result<Vec<crate::store::AccountRo
     s.list_accounts().map_err(IpcError::from)
 }
 
+/// The Claude accounts an org-fenced caller sees: those a host in its
+/// scope is logged in to, by its own login or a profile. `None` for an
+/// unfenced caller, who sees every account. A device bound to one company
+/// never reads another company's billing emails, plans or usage (review
+/// w88-3), as `suggest_placement` never weighs another org's logins.
+pub fn accounts_in_scope(
+    s: &Store,
+    scope: &crate::service::orgs::OrgScope,
+) -> Option<std::collections::HashSet<String>> {
+    // This is the org boundary, not a privacy fence: accounts are the
+    // logins of hosts, and a host belongs to an org, never to a person, so
+    // an unfenced caller (a person's own device included) sees them all, as
+    // it sees every host.
+    if matches!(scope, crate::service::orgs::OrgScope::All) {
+        return None;
+    }
+    Some(
+        crate::service::health::hosts_in_scope(s, scope)
+            .into_iter()
+            .flat_map(|h| {
+                let profiles: Vec<String> = h
+                    .claude_profiles
+                    .iter()
+                    .flatten()
+                    .filter_map(|p| p.account_uuid.clone())
+                    .collect();
+                h.account_uuid.into_iter().chain(profiles)
+            })
+            .collect(),
+    )
+}
+
 #[derive(Serialize, Deserialize, rmcp::schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars", rename = "AddHostParams")]
 pub struct AddHostArgs {
@@ -824,18 +856,17 @@ async fn probe_with_token(
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let failure = crate::ssh_diag::classify(host, out.status.code(), &stderr);
-        let summary = failure
-            .as_ref()
-            .map(|f| format!("{}; ", f.kind.summary()))
-            .unwrap_or_default();
-        let err = IpcError::new(
-            codes::E_PROBE,
-            format!(
-                "ssh {host}: {summary}exited {:?}: {}",
-                out.status.code(),
-                stderr.trim()
-            ),
-        );
+        // ssh's own failure reads as its kind and ssh's last line (w33-4);
+        // the probe script's own failure keeps its stderr.
+        let what =
+            crate::ssh_diag::failure_line(out.status.code(), &stderr).unwrap_or_else(|| match out
+                .status
+                .code()
+            {
+                Some(c) => format!("exit {c}: {}", stderr.trim()),
+                None => format!("killed by a signal: {}", stderr.trim()),
+            });
+        let err = IpcError::new(codes::E_PROBE, format!("ssh {host}: {what}"));
         return Err(match failure {
             Some(f) => err.with_details(serde_json::json!({ "ssh_failure": f })),
             None => err,
@@ -2217,7 +2248,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, "E_PROBE");
         assert!(
-            err.message.contains("exited Some(255)") && err.message.contains("connect to host"),
+            err.message.contains("connect to host") && !err.message.contains("Some("),
             "ssh's own diagnostic must survive: {}",
             err.message
         );

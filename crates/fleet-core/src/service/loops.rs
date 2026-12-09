@@ -218,6 +218,15 @@ impl Registry {
                 st.result = Some(RESULT_OK);
             }
             Outcome::Error(e) => {
+                // A failed pass is logged where it is recorded (w72-4): some
+                // loops (routines, account switch) report it nowhere else.
+                // A repeat of the same failure stays at debug.
+                let new = st.result != Some(RESULT_ERROR) || st.last_error.as_deref() != Some(&e);
+                if new {
+                    tracing::warn!(loop_name = spec.name, error = %e, "[loops] pass failed");
+                } else {
+                    tracing::debug!(loop_name = spec.name, error = %e, "[loops] pass failed again");
+                }
                 st.runs += 1;
                 st.failures += 1;
                 st.result = Some(RESULT_ERROR);

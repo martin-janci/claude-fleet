@@ -112,11 +112,19 @@ pub fn label_of(state: AccountState) -> Option<&'static str> {
 
 /// The account Control's session `row` runs under, from the store at `now`.
 pub fn account_of(s: &Store, row: &SessionRow, now: i64) -> Option<OperatorAccount> {
-    let profile = s.session_launch(row.id).ok().and_then(|(_, _, p)| p);
+    let (model, _, profile) = s.session_launch(row.id).unwrap_or((None, None, None));
     let host = s.get_host_row(&row.host_alias).ok().flatten()?;
-    let login = account_limits::login_account(s, &row.host_alias, profile.as_deref(), now)
-        .ok()
-        .flatten();
+    // The model Control runs on counts (review w15-1): on Opus, the weekly
+    // Opus window is a limit like the account's own.
+    let login = account_limits::login_account_on(
+        s,
+        &row.host_alias,
+        profile.as_deref(),
+        model.as_deref(),
+        now,
+    )
+    .ok()
+    .flatten();
     let account_uuid = login
         .as_ref()
         .map(|l| l.login.account_uuid.clone())
@@ -206,23 +214,43 @@ pub fn pick_birth_profile(
 /// The login a Control born on `host` now takes ([`pick_birth_profile`]):
 /// the previous operator row's when it was on the same host.
 pub fn birth_profile(s: &Store, host: &str, now: i64) -> Option<String> {
-    let previous = crate::service::operator::operator_ref(s)
+    let previous_row = crate::service::operator::operator_ref(s)
         .filter(|r| r.host_alias == host)
-        .and_then(|r| s.get_session(&r.tmux_name, &r.host_alias).ok().flatten())
+        .and_then(|r| s.get_session(&r.tmux_name, &r.host_alias).ok().flatten());
+    let previous = previous_row
+        .as_ref()
         .map(|row| s.session_launch(row.id).ok().and_then(|(_, _, p)| p));
     let want = Want {
         hosts: Some(vec![host.to_string()]),
+        model: previous_row
+            .as_ref()
+            .and_then(|row| s.session_launch(row.id).ok())
+            .and_then(|(m, _, _)| m),
         ..Default::default()
     };
+    // Judged as the start will be: under Control's own project, whose org
+    // forbids are the ones `new_session` applies (review w16-2).
     let placement = crate::service::placement::suggest_with(
         s,
-        None,
+        operator_project_id(s, previous_row.as_ref()),
         &want,
         crate::service::hub::local_host_enabled(),
         now,
     )
     .ok()?;
     pick_birth_profile(host, previous.as_ref().map(|p| p.as_deref()), &placement)
+}
+
+/// The project Control's session starts under (`fleet/operator`): `row`'s,
+/// else the stored system project, else none yet.
+fn operator_project_id(s: &Store, row: Option<&SessionRow>) -> Option<i64> {
+    row.and_then(|r| r.project_id).or_else(|| {
+        s.list_projects().ok()?.into_iter().find_map(|p| {
+            (p.owner == crate::service::operator::OPERATOR_OWNER
+                && p.repo == crate::service::operator::OPERATOR_REPO)
+                .then_some(p.id)
+        })
+    })
 }
 
 /// PURE: the note Control gets after a switch.
@@ -363,10 +391,20 @@ fn plan(s: &Store, now: i64) -> Option<Planned> {
         not_account: (account.state == AccountState::Limit)
             .then(|| account.account_uuid.clone())
             .flatten(),
+        // The model's own window counts for the target too (review w15-1).
+        model: s.session_launch(row.id).ok().and_then(|(m, _, _)| m),
         ..Default::default()
     };
     let local = crate::service::hub::local_host_enabled();
-    let placement = crate::service::placement::suggest_with(s, None, &want, local, now).ok()?;
+    // Under Control's own project, as the restart is (review w16-2).
+    let placement = crate::service::placement::suggest_with(
+        s,
+        operator_project_id(s, Some(&row)),
+        &want,
+        local,
+        now,
+    )
+    .ok()?;
     let hosts = s.list_hosts().ok()?;
     let switch = plan_switch(
         &row.host_alias,

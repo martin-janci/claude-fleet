@@ -70,6 +70,7 @@ fn token_minter(caller: &Caller) -> Result<Minter, IpcError> {
     {
         return Ok(Minter::OwnerDevice {
             person: caller.person(),
+            device: caller.client.as_ref().map(|c| c.id),
         });
     }
     Err(IpcError::new(

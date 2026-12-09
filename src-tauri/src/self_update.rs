@@ -148,8 +148,14 @@ impl SequenceStore for FileSequences {
         let e = m.entry(track).or_insert(0);
         if sequence > *e {
             *e = sequence;
+            // Beside it, then renamed (review w13-6): a crash mid-write must
+            // not leave a truncated file that reads as "nothing seen" and
+            // lets an older signed listing be replayed.
+            let tmp = self.path.with_extension("json.tmp");
             if let Ok(b) = serde_json::to_vec(&*m) {
-                let _ = std::fs::write(&self.path, b);
+                if std::fs::write(&tmp, b).is_ok() {
+                    let _ = std::fs::rename(&tmp, &self.path);
+                }
             }
         }
     }
@@ -618,8 +624,12 @@ async fn serve_once(body: String) -> Result<url::Url, IpcError> {
     serve_loopback_once(body.into_bytes(), "application/json", "update.json", 30).await
 }
 
-/// One response on a fresh loopback port: the first connection from this
-/// machine within `wait_secs` gets `body`, and the listener is gone.
+/// One response on a fresh loopback port, at an unguessable path: the
+/// first request within `wait_secs` that names `/<secret>/<name>` gets
+/// `body`, and the listener is gone. Any other local process can connect to
+/// a loopback port (every peer there passes `is_loopback`), so a request
+/// for any other path is answered `404` and does not spend the one answer
+/// (review w08-4).
 async fn serve_loopback_once(
     body: Vec<u8>,
     content_type: &'static str,
@@ -634,16 +644,38 @@ async fn serve_loopback_once(
         .local_addr()
         .map_err(|e| IpcError::new(codes::E_INTERNAL, e.to_string()))?
         .port();
+    // 32 hex characters of a fresh token: the path is the capability.
+    let secret: String = fleet_core::mcp::generate_token().chars().take(32).collect();
+    let path = format!("/{secret}/{name}");
+    let want = path.clone();
     tokio::spawn(async move {
-        let accept =
-            tokio::time::timeout(std::time::Duration::from_secs(wait_secs), listener.accept());
-        if let Ok(Ok((mut conn, peer))) = accept.await {
-            // Only this process asks; anything else on the machine is refused.
-            if !peer.ip().is_loopback() {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
+        loop {
+            let Ok(Ok((mut conn, _peer))) =
+                tokio::time::timeout_at(deadline, listener.accept()).await
+            else {
                 return;
-            }
+            };
             let mut buf = [0u8; 4096];
-            let _ = conn.read(&mut buf).await;
+            let n = tokio::time::timeout_at(deadline, conn.read(&mut buf))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..n]);
+            let asked = head
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1));
+            if asked != Some(want.as_str()) {
+                let _ = conn
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                let _ = conn.shutdown().await;
+                continue;
+            }
             let head = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
@@ -651,9 +683,10 @@ async fn serve_loopback_once(
             let _ = conn.write_all(head.as_bytes()).await;
             let _ = conn.write_all(&body).await;
             let _ = conn.shutdown().await;
+            return;
         }
     });
-    format!("http://127.0.0.1:{port}/{name}")
+    format!("http://127.0.0.1:{port}{path}")
         .parse()
         .map_err(|e| IpcError::new(codes::E_INTERNAL, format!("{e}")))
 }
@@ -661,6 +694,33 @@ async fn serve_loopback_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review w08-4: a local process that guesses the port but not the path
+    /// gets a 404 and does not take the one answer; the real URL still gets
+    /// the body.
+    #[tokio::test]
+    async fn the_loopback_answer_goes_only_to_its_secret_path() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let url = serve_loopback_once(b"hello".to_vec(), "text/plain", "update.json", 5)
+            .await
+            .unwrap();
+        let port = url.port().unwrap();
+        let get = |path: String| async move {
+            let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            c.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut out = String::new();
+            c.read_to_string(&mut out).await.unwrap();
+            out
+        };
+        assert!(get("/update.json".into()).await.starts_with("HTTP/1.1 404"));
+        let ok = get(url.path().to_string()).await;
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        assert!(ok.ends_with("hello"), "{ok}");
+    }
 
     /// A hub that takes reports, or (while `down`) refuses them.
     struct FakeHub {
@@ -761,7 +821,7 @@ mod tests {
             .await
             .unwrap();
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        s.write_all(b"GET /update.json HTTP/1.1\r\nHost: x\r\n\r\n")
+        s.write_all(format!("GET {} HTTP/1.1\r\nHost: x\r\n\r\n", url.path()).as_bytes())
             .await
             .unwrap();
         let mut out = String::new();
@@ -782,12 +842,12 @@ mod tests {
     async fn a_mirrored_bundle_is_served_to_the_plugin_byte_for_byte() {
         let bundle: Vec<u8> = (0..=255u8).cycle().take(70_000).collect();
         let url = serve_bytes_once(bundle.clone()).await.unwrap();
-        assert_eq!(url.path(), "/bundle");
+        assert!(url.path().ends_with("/bundle"), "{url}");
         let mut s = tokio::net::TcpStream::connect(("127.0.0.1", url.port().unwrap()))
             .await
             .unwrap();
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        s.write_all(b"GET /bundle HTTP/1.1\r\nHost: x\r\n\r\n")
+        s.write_all(format!("GET {} HTTP/1.1\r\nHost: x\r\n\r\n", url.path()).as_bytes())
             .await
             .unwrap();
         let mut out = Vec::new();

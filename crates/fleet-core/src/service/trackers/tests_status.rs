@@ -110,6 +110,28 @@ fn jira_takes_the_named_transition_else_the_first_of_the_category() {
     assert!(matches!(e, TrackerError::Unsupported(m) if m.contains("allows no move")));
 }
 
+/// w39-4: the plain Done lane (no name) prefers a completed-sounding
+/// target over "Won't Do" or "Cancelled" in the same category.
+#[test]
+fn jira_done_without_a_name_prefers_a_completed_target() {
+    let t = json!({ "transitions": [
+        { "id": "41", "name": "Cancel", "to": { "name": "Won't Do",
+            "statusCategory": { "key": "done" } } },
+        { "id": "42", "name": "Finish", "to": { "name": "Done",
+            "statusCategory": { "key": "done" } } },
+    ]});
+    assert_eq!(pick_transition(&t, "ABC-1", "done", None).unwrap(), "42");
+    assert_eq!(
+        pick_transition(&t, "ABC-1", "done", Some("Won't Do")).unwrap(),
+        "41"
+    );
+    let only = json!({ "transitions": [
+        { "id": "41", "name": "Cancel", "to": { "name": "Cancelled",
+            "statusCategory": { "key": "done" } } },
+    ]});
+    assert_eq!(pick_transition(&only, "ABC-1", "done", None).unwrap(), "41");
+}
+
 fn cloud(f: &FakeTransport) -> JiraCloud {
     JiraCloud::new(
         "https://acme.atlassian.net",
@@ -388,6 +410,27 @@ async fn github_closes_for_done_and_reopens_for_anything_else() {
     let reopen = f.requests()[1].json_body().unwrap();
     assert!(reopen["query"].as_str().unwrap().contains("reopenIssue"));
     assert_eq!(reopen["variables"], json!({ "id": "I_abc" }));
+}
+
+/// w39-5: GitHub's duplicate reason needs the original issue; a drop on
+/// that column is refused before anything is sent, not closed as completed.
+#[tokio::test]
+async fn github_refuses_closing_as_duplicate_from_a_drop() {
+    let f = FakeTransport::new();
+    let e = github(&f)
+        .write(&mv(
+            "acme/api#7",
+            Some("I_abc"),
+            "done",
+            Some("Closed as duplicate"),
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(e, TrackerError::Unsupported(ref m) if m.contains("duplicate")),
+        "{e:?}"
+    );
+    assert!(f.requests().is_empty(), "nothing sent");
 }
 
 #[tokio::test]

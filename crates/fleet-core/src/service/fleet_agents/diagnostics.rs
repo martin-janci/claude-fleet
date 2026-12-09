@@ -835,8 +835,11 @@ pub fn timeline(s: &Store, args: &Value, now: i64) -> Result<Value, String> {
         .and_then(Value::as_str)
         .filter(|h| !h.is_empty());
     let mut items: Vec<(i64, Value)> = Vec::new();
+    // A source cut at its own cap before the window was read whole (w73-5):
+    // the answer then says there is more, even when what is left fits.
+    let mut cut_short = false;
     if sources.iter().any(|s| s == "runs") {
-        let (runs, _) = s
+        let (runs, runs_total) = s
             .runs_list(&RunsFilter {
                 since: Some(since),
                 until: Some(until),
@@ -851,6 +854,7 @@ pub fn timeline(s: &Store, args: &Value, now: i64) -> Result<Value, String> {
                 reach: RunsReach::All,
             })
             .map_err(|e| e.to_string())?;
+        cut_short |= runs_total > runs.len() as i64;
         for r in runs {
             if host.is_some_and(|h| r.host.as_deref() != Some(h)) {
                 continue;
@@ -880,6 +884,7 @@ pub fn timeline(s: &Store, args: &Value, now: i64) -> Result<Value, String> {
         let events = s
             .session_events_between(since, until, NOTABLE_SESSION_EVENTS, 2_000)
             .map_err(|e| e.to_string())?;
+        cut_short |= events.len() >= 2_000;
         for e in events {
             if host.is_some_and(|h| e.host_alias != h) {
                 continue;
@@ -911,6 +916,7 @@ pub fn timeline(s: &Store, args: &Value, now: i64) -> Result<Value, String> {
     items.sort_by_key(|i| std::cmp::Reverse(i.0));
     let total = items.len();
     let (items, more) = bounded(items.into_iter().map(|(_, v)| v).collect(), want);
+    let more = more || cut_short;
     Ok(json!({
         "window": { "since": since, "until": until },
         "total": total,
@@ -924,6 +930,22 @@ pub fn timeline(s: &Store, args: &Value, now: i64) -> Result<Value, String> {
 /// `fleet`: the hub, its hosts and the update picture, now.
 pub fn fleet(store: &Mutex<Store>, src: &Sources<'_>, now: i64) -> Result<Value, String> {
     use crate::service::health;
+    // The hub-level signals the desktop and phone flag from `fleet_health`
+    // (w73-1): the run has no other way to see a failing loop, Pause all,
+    // a full disk or a stale backup, a down peer link or a failing tracker.
+    let signals = {
+        let s = lock(store).map_err(|e| e.to_string())?;
+        let h = health::health_for(&s, &health::HealthView::Fleet, Default::default());
+        json!({
+            "loops": h.loops,
+            "automation_paused": h.automation_paused,
+            "storage": h.storage,
+            "peer_links": { "down": h.peer_links_down, "total": h.peer_links_total },
+            "trackers": h.trackers,
+            "decide": h.decide,
+            "org_budgets": h.org_budgets,
+        })
+    };
     let hosts = {
         let s = lock(store).map_err(|e| e.to_string())?;
         let rows = s.list_hosts().map_err(|e| e.to_string())?;
@@ -987,6 +1009,7 @@ pub fn fleet(store: &Mutex<Store>, src: &Sources<'_>, now: i64) -> Result<Value,
         "hub": { "version": src.version, "file_log": src.log_dir.is_some() },
         "hosts": hosts,
         "update": update,
+        "health": signals,
     }))
 }
 
@@ -1048,18 +1071,35 @@ pub fn host_log_script(args: &Value, since: i64, until: i64) -> Result<String, S
                  else echo 'no journalctl on this host'; fi"
             )
         }
+        // An unreadable kernel log says so (w73-4): "0 lines" from a log
+        // this user cannot read is not "no OOM". A Mac has no kernel OOM
+        // killer to read; its unified log names jetsam's kills.
         "oom" => format!(
-            "if {journal}; then {{ journalctl --no-pager -q -k -o short-iso {window} 2>/dev/null; \
-             journalctl --no-pager -q -o short-iso -u systemd-oomd {window} 2>/dev/null; }}; \
-             else dmesg -T 2>/dev/null; fi | grep -iE {pat} | tail -n {n}; \
-             echo \"-- oom lines: $(if {journal}; then journalctl --no-pager -q -k {window} 2>/dev/null; else dmesg 2>/dev/null; fi | grep -ciE {pat})\"",
-            pat = quote(OOM_PATTERN)
+            "if [ \"$(uname -s)\" = Darwin ]; then \
+             log show --last {mins}m --style compact --predicate 'eventMessage CONTAINS \"jetsam\" OR eventMessage CONTAINS \"memorystatus\"' 2>&1 | tail -n {n}; \
+             echo '-- macOS: the unified log (jetsam, memorystatus) for the window'; \
+             elif {journal}; then \
+             if [ -z \"$(journalctl --no-pager -q -k -n 1 2>/dev/null)\" ]; then \
+             echo '-- the kernel log is not readable by this user (needs the adm or systemd-journal group): no answer about OOM'; \
+             else {{ journalctl --no-pager -q -k -o short-iso {window} 2>/dev/null; \
+             journalctl --no-pager -q -o short-iso -u systemd-oomd {window} 2>/dev/null; }} | grep -iE {pat} | tail -n {n}; \
+             echo \"-- oom lines: $(journalctl --no-pager -q -k {window} 2>/dev/null | grep -ciE {pat})\"; fi; \
+             elif dmesg >/dev/null 2>&1; then dmesg -T 2>/dev/null | grep -iE {pat} | tail -n {n}; \
+             echo \"-- oom lines: $(dmesg 2>/dev/null | grep -ciE {pat}) (dmesg: the whole ring buffer, not the window)\"; \
+             else echo '-- dmesg is not readable by this user (kernel.dmesg_restrict): no answer about OOM'; fi",
+            pat = quote(OOM_PATTERN),
+            mins = ((until - since).max(60) + 59) / 60,
         ),
+        // Every install layout (w73-3): a user unit, a system unit, launchd's
+        // log on a Mac, the nohup fallback's file.
         "agent" => format!(
-            "if {journal} && systemctl --user cat fleet-agent.service >/dev/null 2>&1; then \
+            "f=\"${{XDG_CONFIG_HOME:-$HOME/.config}}/fleet-agent/agent.log\"; \
+             if {journal} && systemctl --user cat fleet-agent.service >/dev/null 2>&1; then \
              journalctl --user -u fleet-agent --no-pager -q -o short-iso-precise {window} -n {n} 2>&1; \
-             else f=\"${{XDG_CONFIG_HOME:-$HOME/.config}}/fleet-agent/agent.log\"; \
-             if [ -f \"$f\" ]; then tail -n {n} \"$f\"; else echo 'no fleet-agent log on this host'; fi; fi"
+             elif {journal} && systemctl cat fleet-agent.service >/dev/null 2>&1; then \
+             journalctl -u fleet-agent --no-pager -q -o short-iso-precise {window} -n {n} 2>&1; \
+             elif [ -f \"$HOME/Library/Logs/fleet-agent.log\" ]; then tail -n {n} \"$HOME/Library/Logs/fleet-agent.log\"; \
+             elif [ -f \"$f\" ]; then tail -n {n} \"$f\"; else echo 'no fleet-agent log on this host'; fi"
         ),
         "docker" => {
             let c = name("container")?.ok_or("docker needs container")?;
@@ -1251,6 +1291,17 @@ pub async fn session(
             "status": row.status,
             "created_at": row.created_at,
             "last_activity_at": row.last_activity_at,
+            // What a debugger needs beyond the lifecycle (w73-2).
+            "claude_status": row.claude_status,
+            "stuck_kind": row.stuck_kind,
+            "stuck_since": row.stuck_since,
+            "lost_at": row.lost_at,
+            "lost_reason": row.lost_reason,
+            "account_uuid": row.account_uuid,
+            "context_pct": row.context_pct,
+            "last_turn_at": row.last_turn_at,
+            "idle_since": row.idle_since,
+            "current_activity": row.current_activity,
         },
         "events": events,
         "pane": pane,

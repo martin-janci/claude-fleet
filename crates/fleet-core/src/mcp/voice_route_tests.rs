@@ -811,3 +811,28 @@ async fn turning_voice_off_ends_an_open_source_socket_at_the_next_ping() {
     )
     .await;
 }
+
+/// Review w08-1: a device lowered to readonly keeps no microphone socket it
+/// already holds; the next ping ends it, as a revoke does.
+#[tokio::test]
+async fn a_device_made_readonly_loses_its_source_socket_at_the_next_ping() {
+    let h = hub(true).await;
+    let mut ws = dial(&h, PHONE).await.expect("the upgrade");
+    let sid = h.session_id;
+    eventually(PATIENCE, "the socket never claimed the session", || {
+        registry().owner(sid).as_deref() == Some("client:phone")
+    })
+    .await;
+    let closed = crate::rt::spawn(async move { close_frame(&mut ws).await });
+    h.store
+        .lock()
+        .unwrap()
+        .set_client_mode("phone", "readonly")
+        .unwrap();
+    let frame = closed.await.unwrap();
+    assert_eq!(u16::from(frame.code), 4003);
+    eventually(PATIENCE, "a readonly device kept the microphone", || {
+        registry().owner(sid).is_none()
+    })
+    .await;
+}

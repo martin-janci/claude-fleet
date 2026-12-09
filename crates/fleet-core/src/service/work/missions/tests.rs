@@ -286,6 +286,49 @@ fn a_change_keeps_the_org_and_honours_the_version() {
     assert_eq!(save(&args, &st, &me).unwrap_err().code, codes::E_CONFLICT);
 }
 
+/// w29-1: a change that names one policy key keeps every other key the
+/// mission had (MissionPolicy's struct-level default must not reset them).
+#[test]
+fn a_partial_policy_change_keeps_the_other_keys() {
+    let st = store();
+    let (ana, _) = people(&st);
+    let me = person(&st, None, ana);
+    let m = save(
+        &save_args(MissionInput {
+            name: Some("m".into()),
+            goal: Some("g".into()),
+            policy: Some(serde_json::json!({
+                "max_parallel": 4,
+                "max_tasks": 200,
+                "wake_every_secs": 1800,
+                "execution": "lane",
+            })),
+            ..Default::default()
+        }),
+        &st,
+        &me,
+    )
+    .unwrap();
+    assert_eq!(m.policy.max_parallel, 4);
+    let mut args = save_args(MissionInput {
+        policy: Some(serde_json::json!({ "planner_host": "hostb" })),
+        ..Default::default()
+    });
+    args.mission_id = Some(m.id);
+    let changed = save(&args, &st, &me).unwrap();
+    assert_eq!(changed.policy.planner_host.as_deref(), Some("hostb"));
+    assert_eq!(changed.policy.max_parallel, 4);
+    assert_eq!(changed.policy.max_tasks, 200);
+    assert_eq!(changed.policy.wake_every_secs, Some(1800));
+    assert_eq!(changed.policy.execution, "lane");
+    let mut args = save_args(MissionInput {
+        policy: Some(serde_json::json!("lane")),
+        ..Default::default()
+    });
+    args.mission_id = Some(m.id);
+    assert_eq!(save(&args, &st, &me).unwrap_err().code, codes::E_INVALID);
+}
+
 /// A live, running work session on `item` with its own worktree on `host`.
 fn live_session(s: &Store, host: &str, name: &str, item: i64) -> i64 {
     s.upsert_host(host).unwrap();

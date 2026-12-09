@@ -799,6 +799,24 @@ async fn a_stale_run_stays_open_while_its_session_works() {
         Some("it was still at its turn after 24 hours; its turn was stopped")
     );
     assert_eq!(stopped(), 3);
+
+    // 4. Review w85-1: at a permission prompt past 6 h. The run fails on
+    //    its own code, its question stays open (no Escape), no retry.
+    let t4 = at + 3600;
+    let (run, sid) = start(t4).await;
+    let at = t4 + RUN_STALE_SECS + 1;
+    seen(sid, "blocked", None, at);
+    tick_once(&f.deps, at).await;
+    let failed = state(run);
+    assert_eq!(failed.state, "failed", "{failed:?}");
+    assert_eq!(failed.error_code.as_deref(), Some(fix::E_RUN_WAITING));
+    assert_eq!(stopped(), 3, "its question is not declined");
+    let r = lock(&f.store).unwrap().get_routine(r.id).unwrap().unwrap();
+    let fx = fix::fix(&r, &failed).unwrap();
+    assert_eq!(
+        (fx.label.as_str(), fx.action.as_str()),
+        ("Answer its question", "session")
+    );
 }
 
 /// w06-8: a finished run's session is closed after twelve hours idle, but
@@ -4289,7 +4307,25 @@ async fn a_retry_held_at_a_limit_says_so_once_and_when_a_newer_run_drops_it() {
             .count()
     };
     assert_eq!(waits(&f), 1, "{:?}", verdicts(&f, r.id));
-    let next = run_now(&f.deps, &ana, r.id, OCT8 + 60).await.unwrap();
+    // Review w85-6: a fire skipped at the same limit ran nothing, so the
+    // retry still waits.
+    let skipped = run_now(&f.deps, &ana, r.id, OCT8 + 60).await.unwrap();
+    assert_eq!(skipped.state, "skipped", "{skipped:?}");
+    assert!(
+        !verdicts(&f, r.id).iter().any(|(k, _)| k == "dropped"),
+        "{:?}",
+        verdicts(&f, r.id)
+    );
+    // The limit lifts and a run that runs drops it.
+    crate::service::account_limits::seed_usage(
+        &lock(&f.store).unwrap(),
+        "mac",
+        Some("work"),
+        "work",
+        10.0,
+        OCT8 + 70,
+    );
+    let next = run_now(&f.deps, &ana, r.id, OCT8 + 80).await.unwrap();
     let v = verdicts(&f, r.id);
     let dropped = format!(
         "retry of run #{} dropped: run #{} ran since",
@@ -4298,6 +4334,62 @@ async fn a_retry_held_at_a_limit_says_so_once_and_when_a_newer_run_drops_it() {
     assert!(
         v.iter().any(|(k, why)| k == "dropped" && *why == dropped),
         "{v:?}"
+    );
+}
+
+/// Review w85-6: a skipped fire (the same limit skips the next cron fire)
+/// ran nothing, so it neither drops the held retry nor says it did.
+#[tokio::test]
+async fn a_skipped_fire_does_not_drop_a_held_retry() {
+    let f = fx();
+    let mut i = input(&f);
+    i.retry_once = Some(true);
+    let r = new_routine(&f, i);
+    let ana = person(&f.store, None, f.ana);
+    let run = run_now(&f.deps, &ana, r.id, OCT8).await.unwrap();
+    // Over the line: the retry waits for the limit to lift.
+    crate::service::account_limits::seed_usage(
+        &lock(&f.store).unwrap(),
+        "mac",
+        Some("work"),
+        "work",
+        93.0,
+        OCT8,
+    );
+    lock(&f.store)
+        .unwrap()
+        .insert_session_event(
+            run.session_id.unwrap(),
+            "stop_failure",
+            Some("rate_limit (429)"),
+        )
+        .unwrap();
+    tick_once(&f.deps, OCT8 + 20).await;
+    let s = lock(&f.store).unwrap();
+    assert_eq!(s.get_routine_run(run.id).unwrap().unwrap().state, "failed");
+    let cur = s.get_routine(r.id).unwrap().unwrap();
+    super::record_skip(
+        &s,
+        &cur,
+        "cron",
+        None,
+        None,
+        "its login is past the line",
+        OCT8 + 40,
+    )
+    .unwrap();
+    let due: Vec<i64> = s
+        .routine_runs_to_retry(0, 0)
+        .unwrap()
+        .iter()
+        .map(|x| x.id)
+        .collect();
+    assert_eq!(due, vec![run.id]);
+    drop(s);
+    assert!(
+        !verdicts(&f, r.id).iter().any(|(k, _)| k == "dropped"),
+        "{:?}",
+        verdicts(&f, r.id)
     );
 }
 
@@ -5589,4 +5681,34 @@ async fn a_failed_runs_idle_session_is_closed_after_a_day() {
         .unwrap()
         .tmux_name;
     assert_eq!(closed, vec![name], "the oldest goes; the three newest stay");
+}
+
+/// Review w30-2: a change that leaves out the zone and the offset keeps the
+/// routine's own; `time_zone: ""` clears the zone.
+#[test]
+fn a_change_without_the_zone_keeps_it() {
+    let f = fx();
+    let ana = person(&f.store, None, f.ana);
+    let r = new_routine(
+        &f,
+        RoutineInput {
+            time_zone: Some("Europe/Bratislava".into()),
+            utc_offset_min: Some(60),
+            ..input(&f)
+        },
+    );
+    let renamed = RoutineInput {
+        name: "Renamed".into(),
+        ..input(&f)
+    };
+    let saved = save(&f.store, &ana, Some(r.id), &renamed).unwrap();
+    assert_eq!(saved.time_zone.as_deref(), Some("Europe/Bratislava"));
+    assert_eq!(saved.utc_offset_min, 60);
+    let cleared = RoutineInput {
+        time_zone: Some(String::new()),
+        ..renamed
+    };
+    let saved = save(&f.store, &ana, Some(r.id), &cleared).unwrap();
+    assert_eq!(saved.time_zone, None);
+    assert_eq!(saved.utc_offset_min, 60);
 }

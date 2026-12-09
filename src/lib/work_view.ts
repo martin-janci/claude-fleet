@@ -1750,6 +1750,16 @@ const isViewId = (v: unknown): v is number | null => v === null || (typeof v ===
 export const activeWorkViewId = writable<number | null>(readPref('work.view_id', null, isViewId));
 activeWorkViewId.subscribe((v) => writePref('work.view_id', v));
 
+/** Clear the Work view's filters (review w12-8, w47-4): Group by, Sort and
+ *  the Archived switch arrange what is shown rather than narrow it, and
+ *  stay; the saved view the filters came from is let go. The one Clear
+ *  for the filter bar and every "No tasks match" empty state. */
+export function clearWorkFilters(): void {
+  const { group_by, sort, archived } = normalizeFilters(get(workViewFilters));
+  activeWorkViewId.set(null);
+  workViewFilters.set(normalizeFilters({ group_by, sort, ...(archived !== undefined ? { archived } : {}) }));
+}
+
 /** The key per-view state is kept under. */
 export const workViewKey: Readable<string> = derived(activeWorkViewId, (id) => (id == null ? 'custom' : `view:${id}`));
 

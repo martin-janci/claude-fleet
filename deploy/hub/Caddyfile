@@ -11,7 +11,15 @@
     # largest legitimate body (`set_clipboard` caps its content at 64 KiB;
     # `send_prompt` with a pasted patch is the other big one). Without it the
     # hub reads whatever a client sends before its own limits apply.
-    request_body {
+    # The MCP mounts take more: a task attachment crosses as base64 in one
+    # `work_link { attach }` call, and the hub itself caps those bodies at
+    # ~23.4 MiB (`MCP_BODY_MAX`; a fleet-core test holds this line to it).
+    @mcp path /mcp /mcp/*
+    request_body @mcp {
+        max_size 24MiB
+    }
+    @not_mcp not path /mcp /mcp/*
+    request_body @not_mcp {
         max_size 2MB
     }
 

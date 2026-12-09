@@ -216,10 +216,10 @@ describe('PromptComposer', () => {
     await fireEvent.click(screen.getByTestId('composer-send'));
     // Wait a tick or two for the parallel awaits to resolve.
     for (let i = 0; i < 12; i++) await tick();
+    // Three sends after a dozen ticks is the parallel proof: a sequential
+    // composer would have sent one, each mock send sleeping 50 ms. A
+    // wall-clock span on top only added GC-pause failures (review w68-8).
     expect(callTimes).toHaveLength(3);
-    // All three should have fired within a small window of each other (parallel).
-    const span = Math.max(...callTimes) - Math.min(...callTimes);
-    expect(span).toBeLessThan(20);
   });
 
   it('states why send is blocked, in text, not only in a tooltip', async () => {
