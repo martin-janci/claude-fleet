@@ -83,9 +83,9 @@ Scope says where a value lives: *fleet* is one value for the whole fleet, kept o
 | `autofix.auto_safe` | `true` | on / off | fleet | Apply fixes marked safe without asking, then tell you: refreshing fleet's files on a host, and re-adding or repairing fleet's entry in a host's ~/.claude.json (written with that host's own fleet token). Replacing a token, signing in and typing into sessions always wait for you. |
 | `autofix.max_attempts` | `3` | 0–10, `0` = never | fleet | How many times fleet tries to fix one problem by itself in 24 hours (a problem that keeps coming back counts as one) before it waits for you. |
 | `autofix.detector.operator_unbound` | `true` | on / off | fleet | Notice when Control's token belongs to nobody, which leaves it unable to see any session. |
-| `autofix.detector.host` | `true` | on / off | fleet | Notice hosts with out-of-date fleet files, silent hooks, or an old agent or Claude Code. |
+| `autofix.detector.host` | `true` | on / off | fleet | Notice hosts with out-of-date fleet files, silent hooks, or an old agent or Claude Code, and hosts fleet cannot reach: it says why (the agent, DNS, a timeout, SSH, a VPN that looks down) and restarts a disconnected agent over SSH. |
 | `autofix.detector.host_mcp_entry` | `true` | on / off | fleet | Every 10 minutes, read the fleet entry in each host's ~/.claude.json (its token is hashed on the host and never sent) and notice one that is missing, points elsewhere or carries the wrong token. |
-| `autofix.detector.stuck` | `true` | on / off | fleet | Notice sessions stuck on a reconnect, a trust or sign-in prompt, a Press Enter wait or out of memory, and offer the fix. |
+| `autofix.detector.stuck` | `true` | on / off | fleet | Notice sessions stuck on a reconnect, a trust or sign-in prompt, a Press Enter wait or out of memory, and offer the fix. A session at the sign-in menu is resumed under another signed-in login of its own account on that host. |
 
 ## Recovery
 

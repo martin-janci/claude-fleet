@@ -475,7 +475,15 @@ bullet for the area you are about to change.
   (keystrokes through `playbooks::press_enter_on`, re-checked under the
   guard; never the controller; the folder-trust dialog through
   `playbooks::accept_trust_on`, which reads the pane and confirms only with
-  the cursor on the yes row). `service/autofix/api.rs` is the one shape
+  the cursor on the yes row; `stuck.auth_menu` resumes the session under
+  another signed-in login on its host through `restart_session { profile }`,
+  by itself only onto a login of the session's own account) and
+  `host_unreachable` (`host_unreachable.rs`: why the last probe failed, read
+  from `hosts.last_probe_error*` with `ssh_diag`'s wording, and whether the
+  host's address is a private one, so a timeout or a name that stops
+  resolving reads as a VPN that is down; its one fix restarts a disconnected
+  agent's service through `SshClient::run_over_ssh`, the only call that goes
+  past an agent host's transport; it follows `autofix.detector.host`). `service/autofix/api.rs` is the one shape
   the tool and the desktop commands (`autofix_findings`, `autofix_apply`,
   `autofix_dismiss`, routed to `autofix`) return. Surfaces: `FixCard.svelte`
   (Needs you's "Problems & fixes", the `fix` chat block via

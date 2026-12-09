@@ -553,6 +553,29 @@ impl SshClient {
             .await
     }
 
+    /// [`run_bounded`](Self::run_bounded) over SSH even for a host whose
+    /// transport is the agent: the one way to a host whose agent is not
+    /// connected (autofix's agent restart, `FixPlan::RestartAgent`). Never
+    /// for `local`, which has no ssh destination.
+    pub async fn run_over_ssh(
+        &self,
+        host: &str,
+        args: &[&str],
+        connect_timeout: Duration,
+        wall_clock: Duration,
+    ) -> Result<Output, IpcError> {
+        if host == crate::service::projects::LOCAL_HOST {
+            return Err(IpcError::new(
+                codes::E_INVALID,
+                "the local host is not reached over ssh",
+            ));
+        }
+        let mux_opts = self.prepare(host, connect_timeout).await;
+        let build = || self.remote_command(host, &mux_opts, args);
+        self.run_with_mux_retry(host, build, wall_clock, None, "E_SSH", None)
+            .await
+    }
+
     /// `run_bounded` with stdout and stderr each capped at `max_output`
     /// bytes. Output past the cap is read and discarded (so the child never
     /// blocks on a full pipe) rather than buffered, so a compromised host or

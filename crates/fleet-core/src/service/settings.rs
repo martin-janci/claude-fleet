@@ -1213,7 +1213,7 @@ pub const SPECS: &[Spec] = &[
         "true",
         Kind::Bool,
         "Check hosts",
-        "Notice hosts with out-of-date fleet files, silent hooks, or an old agent or Claude Code.",
+        "Notice hosts with out-of-date fleet files, silent hooks, or an old agent or Claude Code, and hosts fleet cannot reach: it says why (the agent, DNS, a timeout, SSH, a VPN that looks down) and restarts a disconnected agent over SSH.",
     ),
     Spec::new(
         AUTOFIX_DETECTOR_MCP_ENTRY,
@@ -1227,7 +1227,7 @@ pub const SPECS: &[Spec] = &[
         "true",
         Kind::Bool,
         "Check stuck sessions",
-        "Notice sessions stuck on a reconnect, a trust or sign-in prompt, a Press Enter wait or out of memory, and offer the fix.",
+        "Notice sessions stuck on a reconnect, a trust or sign-in prompt, a Press Enter wait or out of memory, and offer the fix. A session at the sign-in menu is resumed under another signed-in login of its own account on that host.",
     ),
     Spec::new(
         RECOVERY_AUTO_RESTORE,
