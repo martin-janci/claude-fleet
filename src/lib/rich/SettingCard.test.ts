@@ -106,7 +106,18 @@ describe('setting card', () => {
     pending = [proposal({ id: 15, key: 'work.auto_tidy', value: 'true', before: 'false', current: 'false' })];
     show({ proposal: 15 });
     await fireEvent.click(await screen.findByTestId('rich-setting-apply'));
-    expect(screen.getByTestId('confirm-dialog').textContent).toContain('safe-kill finished sessions');
+    expect((await screen.findByTestId('confirm-dialog')).textContent).toContain('safe-kill finished sessions');
+  });
+
+  it('Apply reads the proposal again, so a value changed elsewhere since shows (review w46-5)', async () => {
+    pending = [proposal({ id: 17 })];
+    show({ proposal: 17 });
+    const apply = await screen.findByTestId('rich-setting-apply');
+    expect(screen.queryByTestId('rich-setting-moved')).toBeNull();
+    pending = [proposal({ id: 17, current: '30' })];
+    await fireEvent.click(apply);
+    await screen.findByTestId('rich-setting-confirm');
+    expect(screen.getByTestId('rich-setting-moved').textContent).toContain('it was 14 days');
   });
 
   it('says when the value moved since it was proposed', async () => {

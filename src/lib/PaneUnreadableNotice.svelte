@@ -10,7 +10,7 @@
 <script lang="ts">
   import Banner from './kit/Banner.svelte';
   import { onTimelineEvent } from './live_events';
-  import { paneUnreadable, sessionHistory, type SessionEvent } from './timeline';
+  import { PANE_READ_KINDS, paneUnreadable, sessionHistory, type SessionEvent } from './timeline';
   import type { SessionRow } from './sessions';
 
   let { session }: { session: Pick<SessionRow, 'id' | 'claude_status'> } = $props();
@@ -26,7 +26,10 @@
     let alive = true;
     events = [];
     const off = onTimelineEvent(id, (e) => {
-      events = [...events.filter((x) => x.id !== e.id), e];
+      // Only the kinds J8 reads, and only the newest few: a session left
+      // selected all day would otherwise hold (and rescan) every push (w63-4).
+      if (!PANE_READ_KINDS.has(e.kind)) return;
+      events = [...events.filter((x) => x.id !== e.id), e].slice(-READ);
     });
     void sessionHistory(id, READ).then((r) => {
       if (!alive || !r.ok || !Array.isArray(r.value)) return;

@@ -130,6 +130,19 @@ describe('Needs you folds and search (G3.10)', () => {
     expect(fleetLine(fleetFolds([], opts))).toBe('Nothing running');
   });
 
+  it('every state lands in a fold, and a wait that is not mine is no Needs you row (review w93)', () => {
+    const more = [
+      session('mac', 'unread', { claude_status: 'idle', started_at: now - 90_000, last_viewed_at: now - 90_000, last_stop_at: now - 80_000, last_activity_at: now - 80_000 }),
+      session('mac', 'gone', { status: 'ghost', claude_status: 'idle', last_activity_at: now - 500 }),
+      session('mac', 'theirs', { claude_status: 'blocked' }),
+    ];
+    const f = fleetFolds([...rows, ...more], opts, '', since, { mine: (s) => s.tmux_name !== 'theirs' });
+    expect(f.needs.map((s) => s.tmux_name)).toEqual(['asking']);
+    expect(f.done.map((s) => s.tmux_name)).toEqual(['unread']);
+    expect(f.paused.map((s) => s.tmux_name)).toEqual(['gone']);
+    expect(fleetLine(f)).toContain('1 done · 1 paused');
+  });
+
   it('the search narrows every fold by name, host or prompt', () => {
     expect(fleetFolds(rows, opts, 'TRN', since).running.map((s) => s.tmux_name)).toEqual(['busy-too']);
     const f = fleetFolds(rows, opts, 'ship', since);
@@ -163,6 +176,8 @@ describe('Tasks view sections (G3.10)', () => {
     expect(by.up_next.map((x) => x.task_id)).toEqual(['item:3']);
     expect(by.done_week.map((x) => x.task_id)).toEqual(['item:4']);
     expect(taskSection(tasks[4], now)).toBeNull();
+    // A task with no session, marked Done now, counts by its own change (w47-1).
+    expect(taskSection(t('item:7', { stage: 'done', last_activity_at: null, updated_at: now - 60 }), now)).toBe('done_week');
     // Claude: only tasks an agent session is on now.
     const claude = tasksBySection(tasks, { mine: false, claude: true }, now);
     expect(Object.values(claude).flat().map((x) => x.task_id)).toEqual(['item:2']);

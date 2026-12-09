@@ -35,7 +35,7 @@ import { withAttachments, tooLong } from './attach_prompt';
 import { recordAttachments } from './library';
 import { carriedCount, normalizePrompt, rememberDraft, takeTray, type Conversation } from './conversation';
 import { awayRow, fleetBlocked, fleetRows, keyTarget, onFleetForgotten } from './fleets';
-import { errorText } from './error_copy';
+import { errorText, mayHaveGoneThrough } from './error_copy';
 
 export type OutboxState = 'waiting' | 'sending' | 'sent' | 'queued' | 'received' | 'failed';
 
@@ -90,6 +90,9 @@ export interface OutboxMessage {
   turnSeqAtSend: number | null;
   /** Claude took it (a submit receipt landed), possibly before the send returned. */
   acked: boolean;
+  /** The failed send's answer was lost: it may have gone in anyway. The
+   *  transcript settles it once it carries the text (review w92-1). */
+  mayHaveRun?: boolean;
 }
 
 export interface OutboxDeps {
@@ -366,7 +369,13 @@ export function createOutbox(deps: OutboxDeps) {
     if (!r.ok) {
       // A refused body (too long, a control character) is refused again on
       // Retry: Edit is the way out (w09-6).
-      patch(sid, id, { state: 'failed', error: errorText(r.error), retryable: r.error.code !== 'E_VALIDATE', acked: false });
+      patch(sid, id, {
+        state: 'failed',
+        error: errorText(r.error),
+        retryable: r.error.code !== 'E_VALIDATE',
+        acked: false,
+        mayHaveRun: mayHaveGoneThrough(r.error),
+      });
       return;
     }
     stamp += 1;
@@ -426,6 +435,10 @@ export function createOutbox(deps: OutboxDeps) {
   function settle(sid: number, conv: Conversation, at: { quiet: boolean; turnSeq: number }) {
     const msgs = list(sid);
     const keep = msgs.filter((m) => {
+      // A send whose answer was lost, which the conversation now carries:
+      // it went in, so it is no failure and holds nothing behind it
+      // (review w92-1).
+      if (m.kind === 'prompt' && m.state === 'failed' && m.mayHaveRun) return !(carriedCount(conv, outboxBody(m)) > m.seen);
       if (m.kind !== 'prompt' || !['sent', 'queued', 'received'].includes(m.state)) return true;
       if (carriedCount(conv, outboxBody(m)) > m.seen) return false;
       if (!at.quiet || m.turnSeqAtSend === null) return true;
@@ -438,7 +451,7 @@ export function createOutbox(deps: OutboxDeps) {
   function retry(sid: number, id: string) {
     const m = find(sid, id);
     if (!m || m.state !== 'failed' || !m.retryable) return;
-    patch(sid, id, { state: 'waiting', error: null });
+    patch(sid, id, { state: 'waiting', error: null, mayHaveRun: false });
     pump(sid);
   }
 

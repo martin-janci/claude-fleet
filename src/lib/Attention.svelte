@@ -60,7 +60,15 @@
   } from './notify';
   import { fleetSettings } from './fleet_settings';
   import { attentionFacts, attentionFactsFrom } from './attention_facts';
-  import { fleetRows, fleetRowWaitsOnMe, fleets, openFleetSession } from './fleets';
+  import { fleetFilter, filterShows, fleetRows, fleetRowWaitsOnMe, fleets, openFleetSession, PRIMARY } from './fleets';
+
+  /** Open the Inbox on what rang: a fleet filter that hides that fleet is
+   *  lifted first, or the click lands on a list without it (review w90-2). */
+  function openInboxFor(fid: string | null) {
+    const filter = get(fleetFilter);
+    if (filter !== 'all' && (fid === null || !filterShows(filter, fid, get(fleets)))) fleetFilter.set('all');
+    sidebarView.set('inbox');
+  }
   import { hosts } from './hosts';
   import { accountUsage } from './account_usage_store';
   import { accountByUuid, accountLabel } from './accounts';
@@ -70,12 +78,16 @@
   import { selectSessionExplicitly } from './selection';
   import { sidebarView } from './work_view';
   import { waitsOnMeOf } from './access';
+  import { settingsOpen } from './app_views';
 
   /** Open a session of this window's fleet from a toast or a notification:
    *  the live row, if it is still there (review w11-4, w11-12). */
   function openRow(id: number) {
     const row = get(sessions).find((r) => r.id === id);
-    if (row) selectSessionExplicitly(row);
+    if (!row) return;
+    // Settings covers the session pane: close it, so the click shows the row (w58-3).
+    settingsOpen.set(false);
+    selectSessionExplicitly(row);
   }
 
   /** What quiet hours held back from the Desktop column (review w11-12). */
@@ -102,17 +114,25 @@
     if (!get(notifyStuckOs)) return;
     if (typeof document !== 'undefined' && document.hasFocus()) return;
     const { title, body } = quietSummary(out.count, out.names);
-    showOsNotification(title, body, 'quiet-summary', () => sidebarView.set('inbox'));
+    showOsNotification(title, body, 'quiet-summary', () => openInboxFor(null));
   }
 
   /** Latest announcement for the live region (screen readers read changes). */
   let announcement = $state('');
+  /** The polite region: a session that comes to need you, fails, finishes
+   *  or is blocked, said while the window has focus too (w42-3). */
+  let politeNews = $state('');
+  /** `text`, changed from `was` when they read the same, so a repeated
+   *  sentence is still a DOM change a screen reader speaks (w42-4). */
+  function fresh(text: string, was: string): string {
+    return text !== '' && text === was.replace(/\u00a0$/, '') && !was.endsWith('\u00a0') ? `${text}\u00a0` : text;
+  }
   let prev: Map<number, StuckKind> | null = null;
 
   function announce(rows: SessionRow[]) {
     const friendly = get(showFriendlyNames);
     const messages = rows.map((r) => stuckMessage(r, friendly));
-    announcement = messages.join('. ');
+    announcement = fresh(messages.join('. '), announcement);
     if (get(notifyStuckToast)) {
       rows.forEach((r, i) =>
         push({
@@ -126,15 +146,16 @@
       );
     }
     // A stuck session is Blocked in the hub's notifications matrix (11.9):
-    // the desktop column and quiet hours decide the OS notification.
-    for (let i = 0; i < rows.length; i++) {
+    // the desktop column and quiet hours decide the OS notification. Like
+    // every other matrix post, only while the window is away (w58-2).
+    const away = typeof document !== 'undefined' && !document.hasFocus();
+    for (let i = 0; i < rows.length && away; i++) {
       const id = rows[i].id;
       desktop('blocked', 'Orbit Fleet: session stuck', messages[i], `stuck-${id}`, () => openRow(id), {
         name: friendly && rows[i].friendly_name ? rows[i].friendly_name! : rows[i].tmux_name,
         waiting: () => (prev?.has(id) ? 1 : 0),
       });
     }
-    const away = typeof document !== 'undefined' && !document.hasFocus();
     if (away && notificationAllowed('sound', 'blocked', get(fleetSettings))) playChime();
   }
 
@@ -188,6 +209,8 @@
   }
   /** Failed routine runs already announced or known. */
   const seenRuns = new Set<number>();
+  /** Runs this window may have posted an OS notification for. */
+  const postedRuns = new Set<number>();
   /** Runs that failed before the app opened are in the Inbox, not news. */
   const openedAt = Math.floor(Date.now() / 1000);
 
@@ -237,11 +260,13 @@
       withdraw(before, prevStates, (state, id) => `${state}-${id}`);
       const friendly = get(showFriendlyNames);
       let chimed = false;
+      const spoken: string[] = [];
       const { single, causes } = coalesceByCause(newlyNotifiable(before, rows, opts, beforeOwn ?? undefined), rows, opts);
       for (const { row, state } of single) {
         const name = friendly && row.friendly_name ? row.friendly_name : row.tmux_name;
         const id = row.id;
         const waiting = () => (prevStates && notifyStateOf(prevStates.get(id) ?? 'idle') === state ? 1 : 0);
+        spoken.push(`${name} ${TITLES[state]}`);
         chimed =
           notifyMatrix(state, `${name} ${TITLES[state]}`, row.host_alias, `${state}-${id}`, !chimed, () => openRow(id), {
             name,
@@ -262,15 +287,25 @@
         const names = held.map((r) => (friendly && r.friendly_name ? r.friendly_name : r.tmux_name));
         const body = names.length > 3 ? `${names.slice(0, 3).join(', ')} and ${names.length - 3} more` : names.join(', ');
         const title = causeTitle(cause, held.length, accountName);
+        spoken.push(title);
         chimed =
-          notifyMatrix('blocked', title, body, `blocked-${cause.key}`, !chimed, () => sidebarView.set('inbox'), {
+          notifyMatrix('blocked', title, body, `blocked-${cause.key}`, !chimed, () => openInboxFor(PRIMARY), {
             name: title,
             waiting: () => causeCounts.get(cause.key) ?? 0,
           }) || chimed;
       }
+      if (spoken.length > 0) politeNews = fresh(spoken.join('. '), politeNews);
     });
     const unsubRuns = failing.subscribe((list) => {
       let chimed = false;
+      // A run that left `failing` (retried, fixed, dismissed): take its
+      // notification down, as a stuck row's is (w58-4).
+      const failingNow = new Set(list.map((f) => f.run.id));
+      for (const id of postedRuns) {
+        if (failingNow.has(id)) continue;
+        postedRuns.delete(id);
+        closeOsNotification(`routine-${id}`);
+      }
       for (const f of list) {
         if (seenRuns.has(f.run.id)) continue;
         seenRuns.add(f.run.id);
@@ -281,6 +316,7 @@
         const title = `Routine ${f.routine.name} failed`;
         // A failed routine is listed in the Inbox, with its Fix and Retry.
         const runId = f.run.id;
+        postedRuns.add(runId);
         chimed =
           notifyMatrix('routine_failed', title, f.run.reason ?? '', `routine-${runId}`, !chimed, () => sidebarView.set('inbox'), {
             name: `Routine ${f.routine.name}`,
@@ -329,7 +365,7 @@
           if (up.has(cause.key)) continue;
           const title = causeTitle(cause, held.length, accountName);
           chimed =
-            notifyMatrix('blocked', title, label, `blocked-${fid}-${cause.key}`, !chimed, () => sidebarView.set('inbox'), {
+            notifyMatrix('blocked', title, label, `blocked-${fid}-${cause.key}`, !chimed, () => openInboxFor(fid), {
               name: `${title} (${label})`,
               waiting: () => (fleetCauses.get(fid)?.has(cause.key) ? held.length : 0),
             }) || chimed;
@@ -358,9 +394,15 @@
           }
         }
       }
-      // A fleet that is gone (or not watched now) forgets its baseline.
+      // A fleet that is gone (or not watched now) forgets its baseline, and
+      // takes its notifications down: nothing would withdraw them later, and
+      // a click would open whatever session has that id on the next hub to
+      // take the slot (review w90-5).
       for (const fid of [...fleetPrev.keys()]) {
         if (!watched.has(fid)) {
+          withdraw(fleetPrev.get(fid)!, new Map(), (st, id) => `${st}-${fid}-${id}`);
+          for (const id of fleetStuckPrev.get(fid)?.keys() ?? []) closeOsNotification(`stuck-${fid}-${id}`);
+          for (const key of fleetCauses.get(fid) ?? []) closeOsNotification(`blocked-${fid}-${key}`);
           fleetPrev.delete(fid);
           fleetOwnPrev.delete(fid);
           fleetStuckPrev.delete(fid);
@@ -383,6 +425,7 @@
 <!-- Assertive: a stuck session is the one thing the operator must not miss.
      Visually hidden; the sidebar chip + toast carry the visual signal. -->
 <div class="sr-only" role="alert" aria-live="assertive" data-testid="stuck-announcer">{announcement}</div>
+<div class="sr-only" role="status" aria-live="polite" data-testid="attention-announcer">{politeNews}</div>
 
 <style>
   .sr-only {

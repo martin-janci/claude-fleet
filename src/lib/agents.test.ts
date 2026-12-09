@@ -9,7 +9,9 @@ import {
   actionOutcome,
   actionTitle,
   agents,
+  agentsError,
   agentState,
+  loadAgents,
   groupActions,
   answerAgentAction,
   jobLine,
@@ -176,7 +178,7 @@ describe('agents (design step 5)', () => {
     expect(ruleLine(rule())).toBe('gh:o/r at propose on mercury');
     expect(ruleLine(rule({ active: false }))).toBe('gh:o/r at propose on mercury (expired)');
     expect(ruleLine(rule({ budget_micros: 25_000_000, spent_today_micros: 3_200_000 }))).toBe(
-      'gh:o/r at propose on mercury · $3.20 of $25.00 today',
+      'gh:o/r at propose on mercury · $3.20 of $25.00 today (UTC)',
     );
     expect(jobLine(job())).toBe('gh:o/r#4 · done · request changes');
     expect(jobLine(job({ state: 'skipped', error: 'draft', result: null }))).toBe('gh:o/r#4 · skipped: draft');
@@ -291,5 +293,27 @@ describe('groupActions', () => {
     const x = a(1, 'mcp_call', { binding: 'jira', tool: 'jira_update_issue' });
     expect(actionTitle(x)).toBe('Call jira.jira_update_issue');
     expect(actionTitle(x, { title: 'Jira: update issue PD-1 (status)' })).toBe('Jira: update issue PD-1 (status)');
+  });
+});
+
+describe('loadAgents keeps what it knew on a failed read (review w44-4)', () => {
+  it('a link blip keeps the pending approvals and says the read failed', async () => {
+    const known = { rules: [], pending: [], pending_total: 2, jobs: [], recent: [] } as unknown as AgentsStatus;
+    agents.set(known);
+    invoke.mockReset();
+    invoke.mockRejectedValueOnce({ code: 'E_HUB_UNREACHABLE', message: 'link dropped' });
+    await loadAgents();
+    expect(get(agents)).toBe(known);
+    expect(get(pendingAgentCount)).toBe(2);
+    expect(get(agentsError)).not.toBeNull();
+  });
+
+  it('a hub without agents clears them', async () => {
+    agents.set({ rules: [], pending: [], pending_total: 2, jobs: [], recent: [] } as unknown as AgentsStatus);
+    invoke.mockReset();
+    invoke.mockRejectedValueOnce({ code: 'E_INVALID', message: 'unknown tool' });
+    await loadAgents();
+    expect(get(agents)).toBeNull();
+    expect(get(agentsError)).toBeNull();
   });
 });

@@ -223,7 +223,7 @@
         {:else if lintError}
           <p class="error">{lintError}</p>
         {:else if lintReport}
-          <p class="lint-summary">{lintReport.errors.length} errors, {lintReport.warnings.length} warnings</p>
+          <p class="lint-summary">{lintReport.errors.length} error{lintReport.errors.length === 1 ? '' : 's'}, {lintReport.warnings.length} warning{lintReport.warnings.length === 1 ? '' : 's'}</p>
           {#each lintReport.errors as f, i (i)}<p class="lint-error" data-testid={`asset-lint-error-${i}`}>{f.field}: {f.message}</p>{/each}
           {#each lintReport.warnings as f, i (i)}<p class="lint-warn" data-testid={`asset-lint-warning-${i}`}>{f.field}: {f.message}</p>{/each}
         {/if}

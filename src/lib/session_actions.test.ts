@@ -120,6 +120,17 @@ describe('the row menu', () => {
     expect(screen.getByTestId('row-menu-details')).toBeTruthy();
   });
 
+  it('Escape gives focus back to what opened the menu (review w41-1)', async () => {
+    render(SessionRowItem, { props: rowProps(work) });
+    const open = screen.getByTestId('row-menu-open');
+    open.focus();
+    await fireEvent.click(open);
+    expect(screen.getByTestId('session-row-menu')).toBeTruthy();
+    await fireEvent.keyDown(screen.getByTestId('session-row-menu'), { key: 'Escape' });
+    expect(screen.queryByTestId('session-row-menu')).toBeNull();
+    expect(document.activeElement).toBe(open);
+  });
+
   it('an item opens the session and Details runs the action through its own confirm', async () => {
     render(SessionRowItem, { props: rowProps(work) });
     await fireEvent.click(screen.getByTestId('row-menu-open'));

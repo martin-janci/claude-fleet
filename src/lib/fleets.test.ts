@@ -142,6 +142,19 @@ describe('fleet rows', () => {
     expect(get(fleetRows).get('company')?.sessions.get(1)?.tmux_name).toBe('other');
   });
 
+  it('a kill that landed while the hub\'s reconcile failed drops the row (review w90-6)', async () => {
+    _setFleetsForTest([fleet(PRIMARY), fleet('company')]);
+    onFleetEvent({ fleet: 'company', name: 'session:updated', payload: session(1) });
+    inv.mockRejectedValueOnce({ code: 'E_SSH', message: 'reconcile failed', details: { kill_landed: true } });
+    const r = await fleetKillSession('company', session(1));
+    expect(r.ok).toBe(true);
+    expect(get(fleetRows).get('company')?.sessions.has(1)).toBe(false);
+    inv.mockRejectedValueOnce({ code: 'E_SSH', message: 'no route' });
+    onFleetEvent({ fleet: 'company', name: 'session:created', payload: session(2) });
+    expect((await fleetKillSession('company', session(2))).ok).toBe(false);
+    expect(get(fleetRows).get('company')?.sessions.has(2)).toBe(true);
+  });
+
   it("a kill's own answer and its frame together still let a new session take the id", async () => {
     _setFleetsForTest([fleet(PRIMARY), fleet('company')]);
     onFleetEvent({ fleet: 'company', name: 'session:updated', payload: session(1) });
@@ -651,6 +664,10 @@ describe('review w01: multi-hub gaps', () => {
     const ts = readFileSync('src/lib/fleets.ts', 'utf8');
     const block = /const ROW_EVENTS = new Map<string, RowPart>\(\[(.*?)\]\);/s.exec(ts)![1];
     const kept = new Set([...block.matchAll(/\['([a-z_]+):/g)].map((m) => m[1]));
+    // And every hub event `onFleetEvent` handles by name: a handler for a
+    // kind the stream filters out never fires (review w90-1). `hub:*` and
+    // `fleets:*` are the bridge's own.
+    for (const m of ts.matchAll(/e\.name === '([a-z_]+):/g)) if (m[1] !== 'hub' && m[1] !== 'fleets') kept.add(m[1]);
     expect(kept.size).toBeGreaterThan(0);
     expect([...kept].sort()).toEqual([...kinds].sort());
   });
@@ -677,5 +694,17 @@ describe('review w01: multi-hub gaps', () => {
     expect([...FLEET_PALETTE]).toEqual([...m![1].matchAll(/"([^"]+)"/g)].map((x) => x[1]));
     expect(nextFleetColor([fleet(PRIMARY)])).toBe('#e8833a');
     expect(nextFleetColor([fleet(PRIMARY), fleet('company', { color: '#E8833A' })])).toBe('#3fb27f');
+  });
+});
+
+describe('fleetInk (w60-5)', () => {
+  it('reads at 4.5:1 or better on every palette colour', async () => {
+    const { fleetInk, hexLuminance, FLEET_PALETTE } = await import('./fleets');
+    for (const c of FLEET_PALETTE) {
+      const a = hexLuminance(c)!;
+      const b = hexLuminance(fleetInk(c))!;
+      const ratio = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+      expect(ratio, c).toBeGreaterThanOrEqual(4.5);
+    }
   });
 });

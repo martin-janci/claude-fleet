@@ -30,6 +30,18 @@ export function tmuxNameTooLongText(name: string): string {
   return `session name is ${new TextEncoder().encode(name).length} bytes; the limit is ${TMUX_NAME_MAX}`;
 }
 
+/** Add account's sign-in panes (`tmux::LOGIN_SESSION_PREFIX`): every list
+ *  leaves them out, so the hub refuses a session named so (review w37-6). */
+export const LOGIN_SESSION_PREFIX = 'fleet-login--';
+
+/** The hub's refusal of a tmux session name, before the call, or null. */
+export function tmuxNameRefused(name: string): string | null {
+  if (tmuxNameTooLong(name)) return tmuxNameTooLongText(name);
+  if (name.startsWith(LOGIN_SESSION_PREFIX))
+    return `session name must not start with ${LOGIN_SESSION_PREFIX}; that prefix names a sign-in pane`;
+  return null;
+}
+
 export const ADJECTIVES: readonly string[] = words.adjectives;
 export const NOUNS: readonly string[] = words.nouns;
 export const SEPARATOR = '-';

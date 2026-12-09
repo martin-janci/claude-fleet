@@ -12,6 +12,7 @@
   always keeps its room.
 -->
 <script lang="ts">
+  import { settingsOpen } from './app_views';
   import type { Snippet } from 'svelte';
   import ConversationPanel from './ConversationPanel.svelte';
   import StatusDot from './kit/StatusDot.svelte';
@@ -112,7 +113,7 @@
     {#if session.last_prompt}<p class="prompt">{promptPreview(session.last_prompt, 160)}</p>{/if}
   </div>
   <div class="conv">
-    <ConversationPanel {session} visible={true} advanceOnAnswer={false} />
+    <ConversationPanel {session} visible={!$settingsOpen} advanceOnAnswer={false} />
   </div>
 </div>
 

@@ -137,3 +137,14 @@ describe('the tmux name limit', () => {
     expect(tmuxNameTooLongText(name)).toBe('session name is 241 bytes; the limit is 240');
   });
 });
+
+// Review w37-6: a sign-in pane's prefix is the hub's, as in validate.rs.
+describe('a sign-in pane prefix', () => {
+  it('is refused before the call, as the hub refuses it', async () => {
+    const { tmuxNameRefused } = await import('./names');
+    expect(tmuxNameRefused('fleet-login--work')).toContain('names a sign-in pane');
+    expect(tmuxNameRefused('fleet-login-work')).toBeNull();
+    expect(tmuxNameRefused('blue-sirius')).toBeNull();
+    expect(tmuxNameRefused('a'.repeat(241))).toContain('limit is 240');
+  });
+});

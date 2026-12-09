@@ -26,6 +26,8 @@ import type { WorkTreeFacets, WorkTreeFilters } from './work_view';
 import type { SearchHit } from './search_api';
 import { rowMatches, sessionFilterRow, type FilterRow } from './sidebar_index';
 import type { Mission } from './missions';
+import type { FleetInfo, FleetRows } from './fleets';
+import { isLostRow } from './lost_fold';
 
 /** A cached tracker ticket or own task and the section it is listed under. */
 export interface SwitcherTicket {
@@ -57,6 +59,8 @@ export interface SwitcherEntry {
   /** Everything a query token may hit. */
   fields: string[];
   session?: SessionRow;
+  /** Sessions: the extra fleet the row belongs to (review w90-4). */
+  fleet?: string;
   project?: ProjectTreeRow;
   host?: HostRow;
   /** Assets: the workspace selection key to open. */
@@ -344,6 +348,35 @@ function worktreeLabel(s: SessionRow, p: ProjectTreeRow | undefined): string | n
   if (!p) return s.worktree_key;
   const wt = p.worktrees.find((w) => w.id === s.worktree_id);
   return wt?.branch ?? wt?.name ?? s.worktree_key;
+}
+
+/** The extra fleets' sessions, each labelled with its fleet and keyed by
+ *  it, so ⌘K reaches another fleet's work as the sidebar does (review
+ *  w90-4). `extras` is what the fleet filter shows (`visibleExtraFleets`);
+ *  a lost row is the sidebar's fold, not a place to jump to. */
+export function fleetSessionEntries(extras: readonly { fleet: FleetInfo; rows: FleetRows }[]): SwitcherEntry[] {
+  const out: SwitcherEntry[] = [];
+  for (const { fleet, rows } of extras) {
+    const byId = new Map(rows.projects.map((p) => [p.project.id, p]));
+    for (const s of rows.sessions.values()) {
+      if (isLostRow(s)) continue;
+      const p = s.project_id == null ? undefined : byId.get(s.project_id);
+      const projectName = p ? `${p.project.owner}/${p.project.repo}` : null;
+      const branch = worktreeLabel(s, p);
+      const label = s.friendly_name || s.tmux_name;
+      out.push({
+        kind: 'session',
+        key: `session:${fleet.id}:${s.id}`,
+        label,
+        description: [fleet.label, projectName, s.host_alias, branch].filter((x): x is string => !!x).join(' · '),
+        meta: statusLabel(s),
+        fields: [label, ...sessionSearchFields(s, projectName), p?.project.repo ?? '', branch ?? '', fleet.label, statusLabel(s)].filter(Boolean),
+        session: s,
+        fleet: fleet.id,
+      });
+    }
+  }
+  return out;
 }
 
 export function buildEntries(

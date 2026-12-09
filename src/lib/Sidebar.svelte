@@ -712,12 +712,16 @@
   );
   async function bulkMoveAccount(accountUuid: string | null) {
     const r = await moveToAccount(bulkMoveTargets, accountUuid, restartSession);
-    clearSelected();
+    // What failed stays selected, to retry, and the first is named with why
+    // (review w35-5).
+    if (r.failures.length > 0) selectedIds = new Set(r.failures.map((f) => f.row.id));
+    else clearSelected();
+    const first = r.failures[0];
     const parts = [
       r.moved > 0 ? `Switched ${r.moved} session${r.moved === 1 ? '' : 's'}` : 'Nothing switched',
       r.stayed > 0 ? `${r.stayed} ${accountUuid === null ? 'still under the line' : 'already there'}` : '',
       r.nowhere > 0 ? `${r.nowhere} with ${accountUuid === null ? 'no other login that has room' : 'no login on that account'}` : '',
-      r.failed > 0 ? `${r.failed} failed` : '',
+      first ? `${r.failed} failed (${first.row.tmux_name}: ${first.why})` : '',
     ].filter(Boolean);
     push({ message: parts.join(' · '), kind: r.failed > 0 ? 'error' : r.moved > 0 ? 'success' : 'info' });
   }
@@ -737,18 +741,28 @@
     bulkKillOpen = false;
     const targets = bulkKillTargets;
     clearSelected();
-    const results = await Promise.allSettled(
+    const failed: { sess: SessionRow; why: string }[] = [];
+    await Promise.allSettled(
       targets.map(async (sess) => {
         const r = await killSession(sess.host_alias, sess.tmux_name);
         if (!r.ok) {
-          pushError(r.error, `Kill ${sess.tmux_name} failed`);
+          failed.push({ sess, why: errorText(r.error) });
           return;
         }
         const cur = $selectedSession;
         if (cur && sameSession(cur, sess)) selectSession(null);
       }),
     );
-    void results;
+    // One toast for the batch, and what failed stays selected to retry, as
+    // Clean up does (review w35-4).
+    if (failed.length === 0) return;
+    selectedIds = new Set(failed.map((f) => f.sess.id));
+    const killed = targets.length - failed.length;
+    const first = failed[0];
+    push({
+      kind: 'error',
+      message: `${killed > 0 ? `Killed ${killed}` : 'Nothing killed'} · ${failed.length} failed (${first.sess.tmux_name}: ${first.why})`,
+    });
   }
   // Projects intentionally collapsed by the user. Anything not in this set
   // is open by default — most users have one or two projects and want to
@@ -2726,7 +2740,8 @@
     vertical-align: middle;
   }
   .work-dot.dot-progress {
-    background: var(--accent);
+    /* A status, so a status colour; the accent is for action (w60-4). */
+    background: var(--status-working);
   }
   .work-dot.dot-done {
     background: var(--status-done);

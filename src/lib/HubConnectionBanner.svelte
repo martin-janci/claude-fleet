@@ -19,6 +19,7 @@
     lostSince,
     SIGNAL_LOST_AFTER_MS,
   } from './hub_connection';
+  import { checkForUpdate, desktopUpdate, installUpdate } from './updates';
   import Loader from './Loader.svelte';
   import Banner from './kit/Banner.svelte';
   import Button from './kit/Button.svelte';
@@ -53,6 +54,21 @@
   const left = $derived(Math.max(0, Math.ceil((deadline - now) / 1000)));
   // The ticking `now` above turns the well into Signal lost on time.
   const signalLost = $derived(lost !== null && $lostSince !== null && now - $lostSince >= SIGNAL_LOST_AFTER_MS);
+
+  // Review w89-2: "Update this app" gets a way to do it.
+  const canInstall = $derived(
+    $desktopUpdate?.status === 'update_available' && $desktopUpdate.install === 'in_place',
+  );
+  let checking = $state(false);
+  async function updateApp() {
+    if (canInstall) {
+      void installUpdate();
+      return;
+    }
+    checking = true;
+    await checkForUpdate(true);
+    checking = false;
+  }
 
   async function retry() {
     pressed = true;
@@ -94,6 +110,10 @@
       {#snippet action()}
         {#if retrying}
           <Button size="sm" disabled={pressed} testid="hub-retry-now" onclick={() => void retry()}>Retry now</Button>
+        {:else if c.state === 'hub_too_new'}
+          <Button size="sm" disabled={checking} testid="hub-update-app" onclick={() => void updateApp()}
+            >{canInstall ? 'Update now' : checking ? 'Checking…' : 'Check for updates'}</Button
+          >
         {/if}
       {/snippet}
     </Banner>

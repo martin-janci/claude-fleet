@@ -167,3 +167,12 @@ describe('deriveSteps', () => {
     expect(allRequiredComplete(steps)).toBe(true);
   });
 });
+
+describe('welcomeHostCount (w59-1)', () => {
+  it('leaves out local and hidden hosts', async () => {
+    const { welcomeHostCount } = await import('./onboarding');
+    expect(welcomeHostCount([{ alias: 'local' }])).toBe(0);
+    expect(welcomeHostCount([{ alias: 'local' }, { alias: 'box', hidden: true }])).toBe(0);
+    expect(welcomeHostCount([{ alias: 'local' }, { alias: 'box' }])).toBe(1);
+  });
+});

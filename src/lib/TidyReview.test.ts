@@ -269,7 +269,7 @@ describe('TidyReview', () => {
     await tick();
     await fireEvent.click(screen.getByTestId('tidy-apply'));
     await waitFor(() => expect(get(toasts)).toHaveLength(1));
-    expect(get(toasts)[0].message).toBe('Tidied 2; 1 failed: the tree is dirty');
+    expect(get(toasts)[0].message).toBe('Tidied 1 · asked 1 to finish first; 1 failed: the tree is dirty');
     expect(get(toasts)[0].sub).toBe('frees about 2.1 GB');
   });
 
@@ -282,6 +282,22 @@ describe('TidyReview', () => {
     await waitFor(() => expect(get(toasts)).toHaveLength(1));
     expect(get(toasts)[0].message).toBe('Tidied 1 session');
     expect(get(toasts)[0].sub).toBeUndefined();
+  });
+
+  it('a session only asked to finish is not counted as tidied (review w56-4)', async () => {
+    candidates = [cand(1)];
+    const base = vi.mocked(invoke).getMockImplementation()!;
+    vi.mocked(invoke).mockImplementation(async (cmd: string, a?: unknown) =>
+      cmd === 'tidy_apply'
+        ? { results: [{ session_id: 1, action: 'safe_kill', ok: true, outcome: 'safe_kill_requested' }] }
+        : base(cmd, a as never),
+    );
+    await mount();
+    await fireEvent.click(await screen.findByTestId('tidy-pill'));
+    await tick();
+    await fireEvent.click(screen.getByTestId('tidy-apply'));
+    await waitFor(() => expect(get(toasts)).toHaveLength(1));
+    expect(get(toasts)[0].message).toBe('Tidied 0 sessions · asked 1 to finish first');
   });
 
   it('a per-row choice changes the action sent', async () => {

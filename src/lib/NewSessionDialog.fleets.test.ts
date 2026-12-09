@@ -21,6 +21,7 @@ import {
   _resetFleetsForTest,
   _setFleetRowsForTest,
   _setFleetsForTest,
+  rememberFleetFor,
   type FleetInfo,
 } from './fleets';
 import { fleetInfo } from './fleets_fixture';
@@ -63,6 +64,21 @@ function seedCompany() {
 }
 
 describe('New session on an extra fleet', () => {
+  // Review w90-3: the usual fleet offline does not slide the start onto
+  // this window's fleet, nor rewrite the memory.
+  it('says the usual fleet is offline and waits for a say-so before starting here', async () => {
+    seedCompany();
+    _setFleetsForTest([fleet(PRIMARY), fleet('papayapos', { connection: { state: 'offline', attempt: 1, retry_in_secs: 5, reason: 'x' } as never })]);
+    rememberFleetFor('PapayaPOS', 'pos', 'papayapos');
+    render(NewSessionDialog, { props: { project, onCreate: () => {}, onCancel: () => {} } });
+    await tick();
+    expect(screen.getByTestId('new-session-usual-fleet-down').textContent).toContain('offline');
+    expect((screen.getByTestId('create-btn') as HTMLButtonElement).disabled).toBe(true);
+    await fireEvent.click(screen.getByTestId('new-session-start-here'));
+    await tick();
+    expect((screen.getByTestId('create-btn') as HTMLButtonElement).disabled).toBe(false);
+  });
+
   it('shows no fleet row while there is no extra fleet', async () => {
     _setFleetsForTest([fleet(PRIMARY)]);
     render(NewSessionDialog, { props: { project, onCreate: () => {}, onCancel: () => {} } });

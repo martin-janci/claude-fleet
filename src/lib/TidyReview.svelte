@@ -291,7 +291,7 @@
     const r = await applyTidy([item]);
     busy = false;
     if (!r.ok) {
-      pushError(r.error, action === 'keep' ? 'Keep failed' : 'Safe kill failed');
+      pushError(r.error, action === 'keep' ? 'Keep failed' : 'Clean up failed');
       return;
     }
     const res = r.value.results[0];
@@ -299,10 +299,18 @@
       push({ kind: 'error', message: `${rowName(c)}: ${res.error ?? action}` });
       return;
     }
+    // A dirty tree is not removed yet: Claude is asked to commit and push,
+    // and the session keeps running until it has (review w56-4).
+    const asked = res?.outcome === 'safe_kill_requested';
     push({
       kind: 'info',
-      message: action === 'keep' ? `Kept ${rowName(c)} for ${KEEP_DAYS} days` : `Cleaned up ${rowName(c)}`,
-      sub: freedLine(r.value.results),
+      message:
+        action === 'keep'
+          ? `Kept ${rowName(c)} for ${KEEP_DAYS} days`
+          : asked
+            ? `Asked Claude to commit and push ${rowName(c)}; it closes once that's done`
+            : `Cleaned up ${rowName(c)}`,
+      sub: asked ? undefined : freedLine(r.value.results),
     });
   }
 
@@ -330,17 +338,20 @@
       return;
     }
     const failed = r.value.results.filter((x) => !x.ok);
-    const done = r.value.results.length - failed.length;
+    // Asked to finish first is not tidied yet (review w56-4).
+    const asked = r.value.results.filter((x) => x.ok && x.outcome === 'safe_kill_requested').length;
+    const done = r.value.results.length - failed.length - asked;
+    const askedWords = asked > 0 ? ` · asked ${asked} to finish first` : '';
     if (failed.length > 0) {
       push({
         kind: 'error',
-        message: `Tidied ${done}; ${failed.length} failed: ${failed
+        message: `Tidied ${done}${askedWords}; ${failed.length} failed: ${failed
           .map((f) => f.error ?? f.action)
           .join('; ')}`,
         sub: freedLine(r.value.results),
       });
     } else {
-      push({ kind: 'info', message: `Tidied ${done} session${done === 1 ? '' : 's'}`, sub: freedLine(r.value.results) });
+      push({ kind: 'info', message: `Tidied ${done} session${done === 1 ? '' : 's'}${askedWords}`, sub: freedLine(r.value.results) });
     }
     closeSheet();
   }

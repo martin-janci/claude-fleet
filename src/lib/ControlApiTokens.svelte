@@ -54,8 +54,8 @@
         mode: t.scope,
         used: t.last_used_at ?? undefined,
         created: t.created_at,
-        hosts: t.hosts,
-        expires: t.expires_at,
+        hosts: t.hosts ?? null,
+        expires: t.expires_at ?? null,
       }),
     ),
     ...[...$hostTokens.values()].map(
@@ -166,7 +166,7 @@
             <td class="name">
               {row.name}
               <span class="kind">· {row.kind === 'host' ? 'per-host' : row.kind === 'device' ? 'device' : 'named'}</span>
-              {#if row.kind === 'named' && (row.hosts || row.expires !== null)}
+              {#if row.kind === 'named' && (row.hosts || row.expires != null)}
                 <span class="rotated" data-testid={`token-limits-${row.key}`}
                   >{[row.hosts ? `only ${row.hosts.join(', ')}` : '', expiryLabel(row.expires, now())].filter(Boolean).join(' · ')}</span
                 >

@@ -41,7 +41,7 @@
   import { requestAssetsView, requestHostsView } from './app_views';
   import { catalog } from './assets';
   import { selectedSession, selectSessionExplicitly } from './selection';
-  import { selectedFleetSession } from './fleets';
+  import { openFleetSession, selectedFleetSession, visibleExtraFleets } from './fleets';
   import { requestNewSession } from './new_session_request';
   import { detectMac } from './terminal_keys';
   import {
@@ -71,6 +71,7 @@
     foundEntries,
     missionEntries,
     routineEntries,
+    fleetSessionEntries,
   } from './quick_switcher';
   import { missionList, loadMissionList } from './mission_room';
   import { switcherRoutines, loadSwitcherRoutines } from './routines';
@@ -317,6 +318,7 @@
     scopeEntries(
       [
         ...buildEntries($sessions, $projects, $hosts),
+        ...fleetSessionEntries($visibleExtraFleets),
         ...assetEntries($catalog),
         ...commandEntries(),
         ...commandRows(paletteCommands({ selected: paletteSelected, sessionView: $sessionView }), isMac),
@@ -844,6 +846,11 @@
         push({ kind: 'info', message: 'That session is lost. Recreate it from the sidebar.' });
         return;
       }
+      if (e.fleet) {
+        openFleetSession(e.fleet, e.session.id);
+        hide();
+        return;
+      }
       selectSessionExplicitly(e.session);
       hide();
     } else if (e.kind === 'project' && e.project) {
@@ -1292,7 +1299,7 @@
     padding: 0.15rem 0.5rem;
     border-radius: var(--radius-sm);
     background: var(--accent-soft);
-    color: var(--accent);
+    color: var(--fg); /* review w42-1 */
     white-space: nowrap;
   }
   .listwrap {

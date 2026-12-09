@@ -21,7 +21,18 @@
   }
 </script>
 
-<button class="mic" class:on data-testid="mic-toggle" disabled={!voiceSupported(transport)} {title} onclick={toggle}>
+<!-- A stable name and its state for assistive tech; the title keeps the
+     reason or the error (review w41-9). -->
+<button
+  class="mic"
+  class:on
+  data-testid="mic-toggle"
+  disabled={!voiceSupported(transport)}
+  aria-label="Microphone for /voice"
+  aria-pressed={on}
+  {title}
+  onclick={toggle}
+>
   <Icon name="mic" size={14} />{#if mine && $voiceState.state === 'capturing'}<span class="live" data-testid="mic-live"></span>{/if}
 </button>
 {#if mine && $voiceState.state === 'capturing'}

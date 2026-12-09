@@ -537,6 +537,12 @@ function scheduleGrantRefresh(): void {
 
 /** Test seam: forget who we are, the way a fresh launch has not asked yet. */
 export function resetAccessForTests(): void {
+  // The module's frame state too, or a test's 300 ms re-read fires inside
+  // the next test (w70-4).
+  if (refreshTimer !== null) clearTimeout(refreshTimer);
+  refreshTimer = null;
+  grantTouchedAt.clear();
+  grantFramesFor = null;
   myPersonId.set(null);
   myGrants.set(new Map());
   myGrantInfo.set(new Map());

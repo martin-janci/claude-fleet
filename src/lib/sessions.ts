@@ -371,13 +371,7 @@ export function formatTokens(n: number | null | undefined): string {
 }
 
 /** Estimated cost from micro-USD: "$0.00", "<$0.01", "$1.23", "$1,234". */
-export function formatCostMicros(micros: number | null | undefined): string {
-  if (micros == null || !Number.isFinite(micros) || micros <= 0) return '$0.00';
-  const usd = micros / 1_000_000;
-  if (usd < 0.01) return '<$0.01';
-  if (usd < 100) return `$${usd.toFixed(2)}`;
-  return `$${Math.round(usd).toLocaleString('en-US')}`;
-}
+export { formatCostMicros } from './money';
 
 // Monotonic guard: a payload carrying a lower row_version than the row we
 // hold is a stale snapshot (a command return value that raced a newer

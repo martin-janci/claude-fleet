@@ -15,6 +15,7 @@ import { acceptWorkProposals, createMission, setMissionItem, undoWorkAccept } fr
 import type { SessionRow } from './sessions';
 import type { OfState } from './kit/status';
 import { errorText } from './error_copy';
+import { createListLoad } from './list_load';
 
 export type HandoffKind = 'session' | 'mission' | 'task' | 'tree';
 
@@ -76,6 +77,9 @@ export const ACCEPT_UNDO_SECS = 600;
 export const HANDOFFS_SHOWN = 20;
 
 export const handoffs = writable<ControlHandoff[]>([]);
+/** How the receipts' read stands, so an empty column says "couldn't load"
+ *  rather than "no threads yet" when the read failed (review w44-7). */
+export const handoffsLoad = createListLoad();
 
 export function listHandoffs(limit = HANDOFFS_SHOWN): Promise<Result<ControlHandoff[]>> {
   return invokeCmd<ControlHandoff[]>('control_handoffs', { limit });
@@ -85,7 +89,7 @@ export function listHandoffs(limit = HANDOFFS_SHOWN): Promise<Result<ControlHand
 export async function refreshHandoffs(): Promise<void> {
   // Only the newest read lands (review w27-10).
   const mine = ++handoffsGen;
-  const r = await listHandoffs();
+  const r = await handoffsLoad.track(listHandoffs());
   if (mine !== handoffsGen) return;
   if (r.ok && Array.isArray(r.value)) handoffs.set(r.value);
 }

@@ -792,8 +792,11 @@ export const fleetBlocked = derived(fleetsStore, ($fleets) => (fleet: string | n
 
 export async function fleetKillSession(fleet: string, s: SessionRow): Promise<Result<number>> {
   const r = await fleetCmd<number>('kill_session', fleet, { args: { host_alias: s.host_alias, name: s.tmux_name } });
-  if (r.ok) patchRows(fleet, (rows) => dropSession(fleet, rows, s.id), ['sessions']);
-  return r;
+  // The kill went through and only the hub's reconcile after it failed: the
+  // session is gone, as the primary's `killSession` reads it (review w90-6).
+  const landed = !r.ok && (r.error.details as { kill_landed?: unknown } | null | undefined)?.kill_landed === true;
+  if (r.ok || landed) patchRows(fleet, (rows) => dropSession(fleet, rows, s.id), ['sessions']);
+  return landed ? { ok: true, value: s.id } : r;
 }
 
 export async function fleetRenameSession(fleet: string, s: SessionRow, name: string): Promise<Result<SessionRow>> {
@@ -1233,6 +1236,29 @@ export function fleetTrouble(f: Pick<FleetInfo, 'connection' | 'unavailable' | '
 /** The fleet colours, mirroring `backend::fleets::PALETTE` (`fleets.test.ts`
  *  holds the two together). The first is the primary's. */
 export const FLEET_PALETTE = ['#5b8def', '#e8833a', '#3fb27f', '#c95fd1', '#d4b13c', '#e05a6d'] as const;
+
+/** Text for a label filled with a fleet's colour: white or dark ink, by
+ *  which reads better on it (WCAG ratio). `--accent-fg` is solved against
+ *  the accent, not the fleet colour, and was 2:1 on some (review w60-5). */
+export function fleetInk(color: string): string {
+  const y = hexLuminance(color);
+  if (y == null) return 'var(--fg)';
+  const inkY = hexLuminance(FLEET_INK) ?? 0;
+  return 1.05 / (y + 0.05) >= (y + 0.05) / (inkY + 0.05) ? '#ffffff' : FLEET_INK;
+}
+export const FLEET_INK = '#0b0f17';
+
+/** WCAG relative luminance of a `#rrggbb` colour; null for anything else. */
+export function hexLuminance(color: string): number | null {
+  const m = /^#?([0-9a-f]{6})$/i.exec(color.trim());
+  if (!m) return null;
+  const n = parseInt(m[1], 16);
+  const lin = (c: number) => {
+    const v = c / 255;
+    return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * lin((n >> 16) & 255) + 0.7152 * lin((n >> 8) & 255) + 0.0722 * lin(n & 255);
+}
 
 /** The colour the backend gives a fleet added without one
  *  (`backend::fleets::next_color`): the first extra colour no extra fleet

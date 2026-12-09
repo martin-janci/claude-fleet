@@ -246,7 +246,8 @@ describe('HostDetail: fleet-agent install (4.9)', () => {
       expect(inv.mock.calls.some((c) => c[0] === 'install_agent')).toBe(false);
       await fireEvent.click(btn);
       expect(inv.mock.calls.find((c) => c[0] === 'install_agent')?.[1]).toEqual({
-        args: { alias: 'mercury', version: '0.5.4' },
+        // The hub picks its own build (review w89-4).
+        args: { alias: 'mercury' },
       });
       await waitFor(() => expect(screen.getByTestId('detail-agent-install-step').textContent).toContain('Reading which build fits'));
       jobs = [{ ...jobs[0], step: 'download' }];

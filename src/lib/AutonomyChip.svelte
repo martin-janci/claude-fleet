@@ -135,7 +135,8 @@
           class="btn btn--quiet"
           data-testid="autonomy-settings"
           onclick={() => {
-            open = false;
+            // On the chip first, so Settings gives focus back there (review w41-6).
+            closeToChip();
             openSettingsAt('control-api');
           }}>Detailed settings</button
         >

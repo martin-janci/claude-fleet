@@ -587,6 +587,30 @@ fn a_paired_devices_unknown_tool_refusal_reads_as_an_older_hub() {
     }
 }
 
+/// A paired client meets an older hub's missing tool at the policy gate, as
+/// `E_FORBIDDEN "<tool> is not a client-callable tool"` (support.rs
+/// `enforce_mode`): it is the same "hub is older" as rmcp's unknown tool
+/// (review w89-1). Any other refusal stays what it is.
+#[test]
+fn a_policy_gate_refusal_of_an_unknown_tool_reads_as_an_older_hub() {
+    let fake = Fake::answering(Ok(tool_error(
+        "E_FORBIDDEN",
+        "list_sessions is not a client-callable tool (client:3 refused)",
+        Value::Null,
+    )));
+    let err = block_on(backend(&fake).list_sessions(false)).expect_err("an error");
+    assert_eq!(err.code, codes::E_HUB_PROTOCOL);
+    assert!(err.message.contains("tool not found"), "{}", err.message);
+
+    let fake = Fake::answering(Ok(tool_error(
+        "E_FORBIDDEN",
+        "list_sessions is a fleet-admin tool: master token only (client:3 refused)",
+        Value::Null,
+    )));
+    let err = block_on(backend(&fake).list_sessions(false)).expect_err("an error");
+    assert_eq!(err.code, codes::E_FORBIDDEN);
+}
+
 // --- the wire-contract gate --------------------------------------------------
 //
 // The event bridge refuses to APPLY a row from a hub whose wire contract is

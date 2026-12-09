@@ -10,6 +10,7 @@ import { listen } from '@tauri-apps/api/event';
 import { invokeCmd, type Result } from './result';
 import { subscribeToRowEvents } from './events';
 import { errorText } from './error_copy';
+import { hubConnection } from './hub_connection';
 
 /** Mirror of `self_update::DesktopUpdate`. */
 export interface DesktopUpdate {
@@ -171,6 +172,15 @@ export function startUpdateChecks(firstDelayMs = 15_000): () => void {
       }, 2_000);
     },
   }).catch(() => null);
+  // The hub moved past this app's contract: every call is refused, and the
+  // stream that would carry `update:decision` stops, so look for the update
+  // now rather than at the next interval. Once per verdict (review w89-2).
+  let tooNew = false;
+  const unwatchHub = hubConnection.subscribe((c) => {
+    const now = c.state === 'hub_too_new';
+    if (now && !tooNew && !stopped) void checkForUpdate(true);
+    tooNew = now;
+  });
   const started = Date.now();
   let failures = 0;
   const run = async () => {
@@ -198,6 +208,7 @@ export function startUpdateChecks(firstDelayMs = 15_000): () => void {
     stopped = true;
     if (timer) clearTimeout(timer);
     if (nudged) clearTimeout(nudged);
+    unwatchHub();
     void unlisten.then((f) => f());
     void unsubscribe.then((u) => (typeof u === 'function' ? u() : undefined));
   };

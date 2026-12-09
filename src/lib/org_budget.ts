@@ -6,6 +6,7 @@
 // budget", which opens Settings → Organisations. Fleet only warns: no
 // session is stopped. Absent for a caller that does not see every session.
 import { writable } from 'svelte/store';
+import { formatCostMicros } from './money';
 
 /** `service::org_spend::OrgBudgetAlert`. */
 export interface OrgBudgetAlert {
@@ -30,7 +31,7 @@ export interface OrgBudgetItem {
   page: typeof ORGS_PAGE;
 }
 
-const usd = (micros: number) => `$${(micros / 1_000_000).toFixed(2)}`;
+const usd = formatCostMicros;
 
 /** One item per org and period over budget. */
 export function orgBudgetItems(alerts: OrgBudgetAlert[] | null | undefined): OrgBudgetItem[] {

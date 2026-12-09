@@ -11,6 +11,7 @@
   // and label (`fleet_profiles.ts`).
   import { fleets, fleetFilter, multiFleet, connectionWord, fleetNeedsCount } from './fleets';
   import { radiogroupKeys } from './radiogroup_keys';
+  import { primaryNeedsCount } from './inbox';
   import { loadProfile, loadProfiles, profileLines } from './fleet_profiles';
 
   // Read each fleet's profile once the switcher shows and again when the set
@@ -52,6 +53,7 @@
     >
     {#each $fleets as f (f.id)}
       {@const cw = connectionWord(f)}
+      {@const needs = f.primary ? $primaryNeedsCount : ($fleetNeedsCount.get(f.id) ?? 0)}
       <button
         type="button"
         role="radio"
@@ -69,11 +71,9 @@
           >{/if}
         <!-- Review w19-8: the words are text, not an aria-label on a role-less span. -->
         <span class="dot {cw.tone}" aria-hidden="true"></span><span class="sr-only" data-testid="fleet-state-{f.id}">{cw.word}</span>
-        {#if ($fleetNeedsCount.get(f.id) ?? 0) > 0}
+        {#if needs > 0}
           <span class="needs" data-testid="fleet-needs-count-{f.id}"
-            ><span aria-hidden="true">{$fleetNeedsCount.get(f.id)}</span><span class="sr-only"
-              >, {$fleetNeedsCount.get(f.id)} need you</span
-            ></span
+            ><span aria-hidden="true">{needs}</span><span class="sr-only">, {needs} need you</span></span
           >
         {/if}
       </button>

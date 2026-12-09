@@ -164,6 +164,8 @@
     timed_out: 'The wait timed out after the limit.',
     session_gone: 'The session disappeared while fleet was waiting for it to finish.',
     refused: 'The source finished, but the move itself was refused.',
+    // Until the timeline's record of the partial move is read (review w91-1).
+    partial: 'The move ran, but did not finish: both sessions are still running. The session timeline has the record.',
     // Written by the startup sweep and by a waiter that stopped without
     // ending its wait — in local mode too, where there is no hub.
     hub_restarted: 'The wait was interrupted (the app or the hub restarted).',

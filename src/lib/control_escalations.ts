@@ -66,6 +66,28 @@ export function escalationKey(s: SessionRow, bucket: TriageBucket): string {
   return asked ? `${key}:${asked}` : key;
 }
 
+/** A waiting card's key before what it asks is known: the Notification
+ *  hook marks the row blocked a probe before `pending_input` lands. */
+function waitingBaseKey(s: SessionRow): string {
+  return `${s.id}:waiting:${s.turn_seq}`;
+}
+
+/** PURE: the Later entries to carry forward (review w04-3): a waiting card
+ *  put off before what it asks was known comes back keyed by what it asks,
+ *  and that is the same card. Each pair is `[base, key]`: `key` takes the
+ *  Later and `base` gives it up, so a second, different ask of the same
+ *  turn still shows. */
+export function laterCarries(rows: readonly SessionRow[], later: ReadonlySet<string>): [string, string][] {
+  const out: [string, string][] = [];
+  for (const s of rows) {
+    const base = waitingBaseKey(s);
+    if (!later.has(base)) continue;
+    const key = escalationKey(s, 'waiting');
+    if (key !== base && !later.has(key)) out.push([base, key]);
+  }
+  return out;
+}
+
 /** A short stable hash (FNV-1a) of what a session asks; '' for nothing. */
 function shortHash(text: string): string {
   if (!text) return '';
@@ -274,6 +296,9 @@ export function escalations(
     }
     const key = escalationKey(s, bucket);
     if (later.has(key)) continue;
+    // Put off before what it asks was known: the same card (review w04-3);
+    // `laterCarries` moves the Later onto its key.
+    if (bucket === 'waiting' && key !== waitingBaseKey(s) && later.has(waitingBaseKey(s))) continue;
     const p = s.pending_input;
     const detail = bucket === 'waiting' && p ? (p.detail ?? p.question ?? null) : null;
     out.push({ key, session: s, bucket, line: `${displayName(s, true)} ${why}`, detail });
@@ -308,6 +333,13 @@ let laterEntries: LaterEntry[] = pruneLater(readPref<LaterEntry[]>(LATER_PREF, [
 
 /** Cards put off with Later, kept across restarts (prefs). */
 export const laterEscalations = writable<ReadonlySet<string>>(new Set(laterEntries.map(([k]) => k)));
+
+/** Move a Later from `base` to `key` (`laterCarries`). */
+export function carryLater(base: string, key: string): void {
+  laterEntries = pruneLater([...laterEntries.filter(([k]) => k !== key && k !== base), [key, nowSecs()]], nowSecs());
+  writePref(LATER_PREF, laterEntries);
+  laterEscalations.set(new Set(laterEntries.map(([k]) => k)));
+}
 
 export function putOff(key: string): void {
   laterEntries = pruneLater([...laterEntries.filter(([k]) => k !== key), [key, nowSecs()]], nowSecs());
