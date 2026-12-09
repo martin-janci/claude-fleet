@@ -10,7 +10,7 @@
 
 use super::fix::{
     turn_code, E_NO_SESSION, E_PROMPT_NOT_DELIVERED, E_PROMPT_NOT_QUEUED, E_RUN_BUDGET,
-    E_RUN_STALE, E_RUN_TIME_CAP, E_SESSION_LOST, E_SESSION_REMOVED,
+    E_RUN_STALE, E_RUN_TIME_CAP, E_RUN_WAITING, E_SESSION_LOST, E_SESSION_REMOVED,
 };
 use super::{
     decide, is_fleet_event, record_skip, repo_matches, stored_kind, trace, usd, Decision, EVENTS,
@@ -991,6 +991,19 @@ fn settle_run(
         // Retired with the run, as `undelivered` does: after it, so a
         // run that failed to close keeps them for the next pass.
         s.mark_handovers_delivered(&untyped, None)?;
+    } else if now - run.started_at > RUN_STALE_SECS && session_waits_for_person(&row) {
+        // Review w85-1: a Claude at a permission prompt or a form moves
+        // only once a person answers, so it is no second Claude in the
+        // checkout (w06-3) and its turn is NOT stopped: Escape would
+        // decline the question the person can still answer.
+        fail(
+            s,
+            run.id,
+            E_RUN_WAITING,
+            "it has waited for a person's answer for over 6 hours; its question is still open",
+            cost,
+            now,
+        )?;
     } else if now - run.started_at > RUN_STALE_SECS
         && (now - run.started_at > RUN_STALE_HARD_SECS
             || !session_working(&row, s.session_reconciled_at(sid)?, now))
@@ -1008,6 +1021,12 @@ fn settle_run(
         s.set_routine_run_cost(run.id, cost)?;
     }
     Ok(())
+}
+
+/// Whether `row`'s Claude is stopped at a question only a person answers:
+/// a permission or elicitation dialog (`blocked`) or a pending form.
+fn session_waits_for_person(row: &crate::store::SessionRow) -> bool {
+    row.claude_status.as_deref() == Some("blocked") || row.pending_form.is_some()
 }
 
 /// Whether `row`'s Claude reads as still at its turn: a run past
@@ -1036,7 +1055,13 @@ async fn retry_failed(deps: &Deps, now: i64) -> Result<(), IpcError> {
             if !s.take_routine_lease(run.routine_id, crate::service::tick::lease_clock(now))? {
                 continue;
             }
-            let newest = s.routine_runs(run.routine_id, 1)?.into_iter().next();
+            // Skips ran nothing: past them (review w85-6), except this
+            // run's own retry skipped.
+            let own_retry = format!("retry:{}", run.id);
+            let newest = s
+                .routine_runs(run.routine_id, 50)?
+                .into_iter()
+                .find(|n| n.state != "skipped" || n.trigger_ref.as_deref() == Some(&*own_retry));
             match s.get_routine(run.routine_id)? {
                 Some(r) if newest.is_some_and(|n| n.id == run.id) => r,
                 _ => {
@@ -1142,10 +1167,11 @@ pub(super) fn note_dropped_retry(s: &Store, r: &RoutineRow, new: &RoutineRunRow,
     if !r.retry_once {
         return;
     }
-    let Ok(runs) = s.routine_runs(r.id, 2) else {
+    let Ok(runs) = s.routine_runs(r.id, 50) else {
         return;
     };
-    let Some(prev) = runs.iter().find(|p| p.id != new.id) else {
+    // Past skips, which ran nothing (review w85-6).
+    let Some(prev) = runs.iter().find(|p| p.id != new.id && p.state != "skipped") else {
         return;
     };
     let held = prev.state == "failed"
@@ -1534,7 +1560,7 @@ async fn tick_cron(deps: &Deps, id: i64, now: i64) -> Result<(), IpcError> {
         if let Some(h) = held {
             let reason = format!(
                 "next run held until {}: {}",
-                crate::service::agents::review::rfc3339(h.at),
+                super::cron::local_words(h.at, cur.time_zone.as_deref(), cur.utc_offset_min),
                 h.why
             );
             decide(

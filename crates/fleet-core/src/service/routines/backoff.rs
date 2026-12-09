@@ -111,7 +111,17 @@ fn skipped_at_limit(s: &Store, r: &RoutineRow, run: &RoutineRunRow, now: i64) ->
         && crate::service::account_limits::over_limit(s, &r.host_alias, r.profile.as_deref(), now)
             .ok()
             .flatten()
-            .is_some_and(|o| run.reason.as_deref() == Some(o.reason().as_str()))
+            .is_some_and(|o| skip_reason_is(run.reason.as_deref(), &o.reason()))
+}
+
+/// PURE: whether a skip's `reason` is `why`, alone or with the note a
+/// fallback that could not take the run either adds ("; its fallback …
+/// cannot take it: …", review w85-5).
+fn skip_reason_is(reason: Option<&str>, why: &str) -> bool {
+    reason.is_some_and(|r| {
+        r.strip_prefix(why)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with("; its fallback "))
+    })
 }
 
 /// Why the next fire is later than the schedule says.
@@ -272,6 +282,22 @@ mod tests {
         );
         assert_eq!(first_at_or_after(3600, 99, |_| None), Some(3600));
         assert_eq!(first_at_or_after(3600, 7200, |_| None), None);
+    }
+
+    #[test]
+    fn a_limit_skip_with_a_refused_fallback_is_still_a_limit_skip() {
+        let why = "its login is past the line";
+        assert!(skip_reason_is(Some(why), why));
+        assert!(skip_reason_is(
+            Some("its login is past the line; its fallback mac cannot take it: forbidden"),
+            why
+        ));
+        assert!(!skip_reason_is(
+            Some("its login is past the line, and more"),
+            why
+        ));
+        assert!(!skip_reason_is(Some("its last run is still going"), why));
+        assert!(!skip_reason_is(None, why));
     }
 
     #[test]
