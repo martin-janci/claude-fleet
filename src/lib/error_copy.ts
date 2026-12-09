@@ -127,8 +127,31 @@ function fromHub(e: Pick<IpcError, 'details'>): boolean {
   return (e.details as { origin?: unknown } | null | undefined)?.origin === 'hub';
 }
 
+/** Review w33-4: a strict probe (Add host) that ssh itself failed carries
+ *  `details.ssh_failure.kind` (`ssh_diag::SshFailureKind`); ssh's text goes
+ *  under Details. E_PROBE without it is someone else's probe (an Anthropic
+ *  key check) whose message is already a sentence. */
+const SSH_FAILURE: Record<string, string> = {
+  host_key_unknown: "The host's SSH key isn't in known_hosts yet. Add it to fleet's known_hosts (ssh-keyscan -H), then try again",
+  host_key_changed: "The host's SSH key changed since it was recorded. If it was reinstalled, replace its known_hosts line; otherwise find out why",
+  auth_denied: "The host refused fleet's SSH key. Add fleet's key to the host's authorized_keys",
+  dns_fail: "The host's name doesn't resolve. Check its HostName in the SSH config",
+  refused: 'Nothing answers SSH on that host (connection refused)',
+  timeout: "Couldn't reach the host over SSH (it timed out)",
+  handshake: "The host's SSH server closed the connection before login",
+};
+
+function sshFailurePlain(e: Pick<IpcError, 'code' | 'details'>): string | undefined {
+  if (e.code !== 'E_PROBE') return undefined;
+  const f = (e.details as { ssh_failure?: { kind?: unknown } } | null | undefined)?.ssh_failure;
+  if (!f) return undefined;
+  return (typeof f.kind === 'string' && SSH_FAILURE[f.kind]) || "Couldn't reach the host over SSH";
+}
+
 function plainFor(e: Pick<IpcError, 'code' | 'details'>): string | undefined {
   if (connectionLost(e)) return CONNECTION_LOST;
+  const ssh = sshFailurePlain(e);
+  if (ssh) return ssh;
   if (fromHub(e) && HUB_PLAIN[e.code]) return HUB_PLAIN[e.code];
   return PLAIN[e.code];
 }

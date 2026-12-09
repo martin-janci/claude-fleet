@@ -354,6 +354,9 @@ describe('attachCommandFor', () => {
     expect(attachCommandFor(s('local'), 'ssh', STANDALONE, false).command).toBe("tmux attach -t '=dev-foo'");
     expect(attachCommandFor(s('mefistos'), 'ssh', STANDALONE, false).command).toBe("ssh -t mefistos 'tmux attach -t '\\''=dev-foo'\\'''");
     expect(attachCommandFor(s('mefistos', "it's"), 'ssh', remote, false).command).toBe("ssh -t mefistos 'tmux attach -t '\\''=it'\\''\\'\\'''\\''s'\\'''");
+    // Review w78-6: on Windows a plain name gets the form PowerShell reads too.
+    expect(attachCommandFor(s('mefistos'), 'ssh', STANDALONE, true).command).toBe(`ssh -t mefistos "tmux attach -t '=dev-foo'"`);
+    expect(attachCommandFor(s('mefistos', "it's"), 'ssh', STANDALONE, true).command).toMatch(/^ssh -t mefistos 'tmux/);
     // On a Mac or Linux desktop a `wsl-` host is reached over ssh.
     expect(attachCommandFor(s('wsl-ubuntu'), 'ssh', STANDALONE, false).command).toBe("ssh -t wsl-ubuntu 'tmux attach -t '\\''=dev-foo'\\'''");
   });

@@ -77,6 +77,10 @@ function checkValue(f: FormField, v: unknown): { ok: true; value: unknown } | { 
       if (picked.size !== v.length || ![...picked].every((p) => optionValues(f).includes(p))) return bad;
       return { ok: true, value: optionValues(f).filter((o) => picked.has(o)) };
     }
+    // A field type from a newer hub (review w29-3): drawn as a text box, and
+    // the hub, which knows the type, judges the answer.
+    default:
+      return { ok: true, value: v };
   }
 }
 

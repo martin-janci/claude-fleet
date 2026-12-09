@@ -7,7 +7,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import Skeleton from './Skeleton.svelte';
 import EmptyState from './EmptyState.svelte';
 import HostOffline from './HostOffline.svelte';
-import { LOADING_DELAY_MS, sinceWords } from './states';
+import { LOADING_DELAY_MS, sinceWords, sshRefusal } from './states';
 import { motionPref } from '../motion';
 
 afterEach(() => vi.useRealTimers());
@@ -94,6 +94,20 @@ describe('host offline', () => {
     expect(t).toContain('SSH timed out after 10 s.');
     expect(t).toContain('2 sessions are probably still running in tmux');
     expect(screen.getByTestId('host-offline-code').textContent).toBe('E_SSH_TIMEOUT');
+  });
+
+  // Review w33-2: SSH's own refusal is not "offline", and waiting won't fix it.
+  it('names a changed host key and the step that fixes it, not "reattach when back"', () => {
+    render(HostOffline, {
+      props: { alias: 'mercury', sessions: 2, reason: 'host key CHANGED since it was recorded: Host key verification failed', code: 'E_SSH' },
+    });
+    const t = screen.getByTestId('host-offline-state').textContent ?? '';
+    expect(t).toContain("mercury's SSH host key changed");
+    expect(t).toContain('known_hosts');
+    expect(t).not.toContain('is offline');
+    expect(t).not.toContain('reattach when the host is back');
+    expect(sshRefusal('m', 'authentication refused: m@h: Permission denied (publickey)')?.head).toBe("fleet can't sign in to m");
+    expect(sshRefusal('m', 'SSH timed out after 10 s')).toBeNull();
   });
 
   // Redesign 3.14: the paused sessions, Show sessions, and Wake host only

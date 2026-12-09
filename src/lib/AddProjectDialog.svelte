@@ -75,11 +75,16 @@
   ];
   // On a hub client `local` is the hub's machine, and the folder picker is
   // this machine's — so an existing folder cannot be offered there.
-  const MODES = $derived($hubStatus.remote ? ALL_MODES.filter((m) => m.id !== 'folder') : ALL_MODES);
+  // Nor where this machine has no visible `local` host (a standalone
+  // Windows desktop, review w78-5): folder mode forces host `local`, and
+  // every command for a hidden or absent one is refused.
+  const folderOk = (remote: boolean, rows: readonly { alias: string; hidden?: boolean }[]) =>
+    !remote && rows.some((h) => h.alias === 'local' && !h.hidden);
+  const MODES = $derived(folderOk($hubStatus.remote, $hosts) ? ALL_MODES : ALL_MODES.filter((m) => m.id !== 'folder'));
   let mode = $state<Mode>(
     untrack(() => {
       const m = initialMode ?? (initialCloneUrl !== undefined ? 'clone' : 'github');
-      return m === 'folder' && $hubStatus.remote ? 'github' : m;
+      return m === 'folder' && !folderOk($hubStatus.remote, $hosts) ? 'github' : m;
     }),
   );
   /** The mode was chosen by click/Enter (the GitHub browser takes focus)
