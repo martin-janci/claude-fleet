@@ -835,8 +835,11 @@ pub fn timeline(s: &Store, args: &Value, now: i64) -> Result<Value, String> {
         .and_then(Value::as_str)
         .filter(|h| !h.is_empty());
     let mut items: Vec<(i64, Value)> = Vec::new();
+    // A source cut at its own cap before the window was read whole (w73-5):
+    // the answer then says there is more, even when what is left fits.
+    let mut cut_short = false;
     if sources.iter().any(|s| s == "runs") {
-        let (runs, _) = s
+        let (runs, runs_total) = s
             .runs_list(&RunsFilter {
                 since: Some(since),
                 until: Some(until),
@@ -851,6 +854,7 @@ pub fn timeline(s: &Store, args: &Value, now: i64) -> Result<Value, String> {
                 reach: RunsReach::All,
             })
             .map_err(|e| e.to_string())?;
+        cut_short |= runs_total > runs.len() as i64;
         for r in runs {
             if host.is_some_and(|h| r.host.as_deref() != Some(h)) {
                 continue;
@@ -880,6 +884,7 @@ pub fn timeline(s: &Store, args: &Value, now: i64) -> Result<Value, String> {
         let events = s
             .session_events_between(since, until, NOTABLE_SESSION_EVENTS, 2_000)
             .map_err(|e| e.to_string())?;
+        cut_short |= events.len() >= 2_000;
         for e in events {
             if host.is_some_and(|h| e.host_alias != h) {
                 continue;
@@ -911,6 +916,7 @@ pub fn timeline(s: &Store, args: &Value, now: i64) -> Result<Value, String> {
     items.sort_by_key(|i| std::cmp::Reverse(i.0));
     let total = items.len();
     let (items, more) = bounded(items.into_iter().map(|(_, v)| v).collect(), want);
+    let more = more || cut_short;
     Ok(json!({
         "window": { "since": since, "until": until },
         "total": total,
@@ -1055,11 +1061,16 @@ pub fn host_log_script(args: &Value, since: i64, until: i64) -> Result<String, S
              echo \"-- oom lines: $(if {journal}; then journalctl --no-pager -q -k {window} 2>/dev/null; else dmesg 2>/dev/null; fi | grep -ciE {pat})\"",
             pat = quote(OOM_PATTERN)
         ),
+        // Every install layout (w73-3): a user unit, a system unit, launchd's
+        // log on a Mac, the nohup fallback's file.
         "agent" => format!(
-            "if {journal} && systemctl --user cat fleet-agent.service >/dev/null 2>&1; then \
+            "f=\"${{XDG_CONFIG_HOME:-$HOME/.config}}/fleet-agent/agent.log\"; \
+             if {journal} && systemctl --user cat fleet-agent.service >/dev/null 2>&1; then \
              journalctl --user -u fleet-agent --no-pager -q -o short-iso-precise {window} -n {n} 2>&1; \
-             else f=\"${{XDG_CONFIG_HOME:-$HOME/.config}}/fleet-agent/agent.log\"; \
-             if [ -f \"$f\" ]; then tail -n {n} \"$f\"; else echo 'no fleet-agent log on this host'; fi; fi"
+             elif {journal} && systemctl cat fleet-agent.service >/dev/null 2>&1; then \
+             journalctl -u fleet-agent --no-pager -q -o short-iso-precise {window} -n {n} 2>&1; \
+             elif [ -f \"$HOME/Library/Logs/fleet-agent.log\" ]; then tail -n {n} \"$HOME/Library/Logs/fleet-agent.log\"; \
+             elif [ -f \"$f\" ]; then tail -n {n} \"$f\"; else echo 'no fleet-agent log on this host'; fi"
         ),
         "docker" => {
             let c = name("container")?.ok_or("docker needs container")?;
@@ -1251,6 +1262,17 @@ pub async fn session(
             "status": row.status,
             "created_at": row.created_at,
             "last_activity_at": row.last_activity_at,
+            // What a debugger needs beyond the lifecycle (w73-2).
+            "claude_status": row.claude_status,
+            "stuck_kind": row.stuck_kind,
+            "stuck_since": row.stuck_since,
+            "lost_at": row.lost_at,
+            "lost_reason": row.lost_reason,
+            "account_uuid": row.account_uuid,
+            "context_pct": row.context_pct,
+            "last_turn_at": row.last_turn_at,
+            "idle_since": row.idle_since,
+            "current_activity": row.current_activity,
         },
         "events": events,
         "pane": pane,

@@ -194,6 +194,17 @@ fn tunnel_state(alias: &str, tunnels: &HashMap<String, TunnelHealth>) -> &'stati
     }
 }
 
+/// Whether the hub keeps a tunnel to `h` at all (w73-6): the hosts
+/// `provision::reestablish_tunnels` ensures one for. Any other host's missing
+/// tunnel is by design, not "not started".
+fn keeps_a_tunnel(h: &crate::store::HostRow) -> bool {
+    h.provisioned
+        && h.alias != "local"
+        && !h.hidden
+        && h.transport != "agent"
+        && !crate::wsl::is_wsl_host(&h.alias)
+}
+
 /// The follow-up line for a tunnel that is not simply working: how often it has
 /// failed, how ssh exited and what it said. `None` when there is nothing to
 /// explain, so a healthy fleet's bundle stays short.
@@ -353,11 +364,33 @@ pub fn collect(
             claude = h.claude_version.as_deref().unwrap_or("-"),
             prov = h.provisioned,
             hidden = h.hidden,
-            tunnel = tunnel_state(&h.alias, &inputs.tunnels),
+            tunnel = if inputs.tunnels.contains_key(&h.alias) || keeps_a_tunnel(h) {
+                tunnel_state(&h.alias, &inputs.tunnels)
+            } else {
+                "n/a"
+            },
             mode = token_modes.get(h.alias.as_str()).copied().unwrap_or("none"),
         );
         if let Some(d) = tunnel_detail(&h.alias, &inputs.tunnels) {
             let _ = writeln!(t, "{d}");
+        }
+        // Why it is unreachable, and how it is reached (w73-6); the whole
+        // report is redacted below.
+        let _ = writeln!(t, "  transport={}", h.transport);
+        if let Some(e) = h.last_probe_error.as_deref().filter(|e| !e.is_empty()) {
+            let _ = writeln!(
+                t,
+                "  probe_error=[{}] {}",
+                h.last_probe_error_code.as_deref().unwrap_or("-"),
+                e.chars().take(200).collect::<String>()
+            );
+        }
+        if let Some(w) = h.provision_warning.as_deref().filter(|w| !w.is_empty()) {
+            let _ = writeln!(
+                t,
+                "  provision_warning={}",
+                w.chars().take(200).collect::<String>()
+            );
         }
     }
     // Tunnels for hosts no longer in the table (removed while running).
@@ -556,9 +589,21 @@ mod tests {
         {
             let s = store.lock().unwrap();
             s.upsert_host("mefistos").unwrap();
+            s.set_host_provisioned("mefistos", true).unwrap();
+            // w73-6: a WSL host never gets a tunnel; that is not "not started".
+            s.upsert_host("wsl-ubuntu").unwrap();
+            s.set_host_provisioned("wsl-ubuntu", true).unwrap();
             s.upsert_session("t1", "mefistos", None, None, 0, 0, "running", None)
                 .unwrap();
             s.upsert_session("t2", "mefistos", None, None, 0, 0, "running", None)
+                .unwrap();
+            s.conn_for_test()
+                .execute(
+                    "UPDATE hosts SET last_probe_error_code = 'E_SSH', \
+                     last_probe_error = 'authentication refused: Permission denied (publickey).' \
+                     WHERE alias = 'mefistos'",
+                    [],
+                )
                 .unwrap();
         }
         let b = collect(
@@ -576,8 +621,21 @@ mod tests {
         assert!(b.text.contains("master_token: unset"));
         assert!(b.text.contains("bind_error: none"));
         assert!(b.text.contains("tunnel=not started token_mode=none"));
+        let wsl = b
+            .text
+            .lines()
+            .find(|l| l.starts_with("wsl-ubuntu:"))
+            .unwrap();
+        assert!(wsl.contains("tunnel=n/a"), "{wsl}");
         assert!(b.text.contains("== Sessions (2 total"));
         assert!(b.text.contains("mefistos: running/unknown=2"), "{}", b.text);
+        // w73-6: why the host is unreachable is in the bundle.
+        assert!(
+            b.text
+                .contains("probe_error=[E_SSH] authentication refused: Permission denied"),
+            "{}",
+            b.text
+        );
         assert!(b.text.contains("log_file: (none yet)"));
         assert!(b.log_file.is_none());
     }

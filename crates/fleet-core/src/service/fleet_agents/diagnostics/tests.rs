@@ -322,7 +322,10 @@ fn a_host_log_script_is_fixed_and_quoted() {
     );
     let agent = script(json!({ "source": "agent" })).unwrap();
     assert!(
-        agent.contains("--user -u fleet-agent") && agent.contains("fleet-agent/agent.log"),
+        agent.contains("--user -u fleet-agent")
+            && agent.contains("systemctl cat fleet-agent.service")
+            && agent.contains("Library/Logs/fleet-agent.log")
+            && agent.contains("fleet-agent/agent.log"),
         "{agent}"
     );
     let docker = script(json!({ "source": "docker", "container": "fleet-hub" })).unwrap();
