@@ -1739,6 +1739,7 @@ impl FleetTools {
                     self.ssh.as_ref(),
                     notes,
                     args.host_alias.as_deref(),
+                    args.project_id,
                     &scope,
                 )
                 .await

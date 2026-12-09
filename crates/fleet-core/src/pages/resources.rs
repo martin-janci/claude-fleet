@@ -1153,12 +1153,12 @@ const DEVICE_RESOURCE: ResourceType = ResourceType {
         FieldSpec::new(
             "trusted",
             "Trusted",
-            "Its prompts and messages reach agents unmarked, and it may change the company's orgs, devices and settings. Trust a device you type on, never an agent's.",
+            "Trust is its person's: every full device of theirs may change fleet settings, orgs and devices, add hosts and install fleet-agent, add accounts and tracker credentials, and approve held calls, and their prompts reach agents unmarked. Trust a device you type on, never an agent's.",
             FieldKind::Bool { on_off: false, default: false },
         )
         .edit("trusted")
         .badge(Badge::True { text: "trusted" })
-        .confirm("Its prompts will reach agents unmarked, and it will be able to change the company's orgs, devices and settings."),
+        .confirm("Trust is the person's: every full device of theirs will be able to change fleet settings, orgs and devices, add hosts and accounts, and approve held calls, and their prompts will reach agents unmarked."),
         FieldSpec::new(
             "org",
             "Org",

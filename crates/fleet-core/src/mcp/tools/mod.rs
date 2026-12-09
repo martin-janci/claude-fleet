@@ -445,6 +445,10 @@ impl ServerHandler for FleetTools {
         // the likeliest sign that its list is stale.
         self.notice_list_changed(&caller, &context).await;
         if let Err(e) = enforce_mode(&caller, &tool).and_then(|()| enforce_admin(&caller, &tool)) {
+            // A refused call is a call and an error on `/metrics` too, as it
+            // is on the audit timeline: a client hammering the hub with a
+            // stale tool list is what the counters are for (review w74-5).
+            self.guards.metrics.record_call(&label, true);
             return tool_error_result(e);
         }
         context.extensions.insert(caller.clone());

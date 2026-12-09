@@ -433,7 +433,10 @@ enum ClientCmd {
     },
     /// Revoke a client's token by name; its next request is refused.
     Revoke { name: String },
-    /// Vouch for a client by name: its prompts reach agents unmarked.
+    /// Vouch for a client by name. Trust is its person's: every full device
+    /// of theirs may then change fleet settings, orgs and devices, add hosts
+    /// and install fleet-agent, add accounts and tracker credentials, and
+    /// approve held calls; their prompts reach agents unmarked.
     Trust { name: String },
     /// Take that back: its prompts are marked as untrusted input again.
     Untrust { name: String },

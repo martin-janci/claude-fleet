@@ -548,6 +548,25 @@ pub async fn send(
     let note = clean_note(args.note.as_deref());
     let name = base_name(&stat.path);
     let s = crate::ipc_error::lock(store)?;
+    // The lock was dropped for the stat: the session may have ended (and
+    // its id been taken by another) meanwhile. Inserted now, the row would
+    // carry a dangling `session_id` and no owner (review w02-2). Same row,
+    // under this lock, or nothing; the insert's owner subselect then reads
+    // that same row.
+    let same = s.get_session_by_id(session.id)?.is_some_and(|r| {
+        r.created_at == session.created_at
+            && r.tmux_name == session.tmux_name
+            && r.host_alias == session.host_alias
+    });
+    if !same {
+        return Err(IpcError::new(
+            codes::E_NOTFOUND,
+            format!(
+                "session {} ended while its file was checked",
+                args.session_id
+            ),
+        ));
+    }
     let b = Budget::from_store(&s);
     for id in make_room(&s, &b, stat.size)? {
         s.delete_download(id)?;

@@ -1759,8 +1759,10 @@ mod tests {
         }
         let refused = round_trip(addr, &pair_req(&fenced.code, "phone.invalid")).await;
         assert!(refused.contains("403"), "{refused}");
+        // Refused by the first-device rule now (review w88-1), before the
+        // trust fence is asked.
         assert!(
-            body_of(&refused).contains("trust is the person's"),
+            body_of(&refused).contains("already has a device"),
             "{refused}"
         );
         assert!(!refused.contains("\"token\""), "{refused}");
@@ -2053,6 +2055,33 @@ mod tests {
                 "no pair event for the refused redeem"
             );
         }
+
+        // Review w88-1: two codes an org admin minted back to back for one
+        // new member both passed the mint check. The first redeem is the
+        // member's first device; the second is refused, so no other device
+        // IS them.
+        {
+            let s = store.lock().unwrap();
+            let jana = s.create_person("jana", None).unwrap().id;
+            s.set_org_member(acme, jana, "member", None).unwrap();
+        }
+        let twice = |device: &'static str| {
+            pairings.mint(pairing::MintRequest {
+                person: Some("jana"),
+                org_id: Some(acme),
+                minter: pairing::Minter {
+                    fenced_org: Some(acme),
+                    ..mint_req("x", "full", false).minter
+                },
+                ..mint_req(device, "full", false)
+            })
+        };
+        let (first, second) = (twice("jana-phone"), twice("x-tablet"));
+        let ok = round_trip(addr, &pair_req(&first.code, "phone.invalid")).await;
+        assert!(ok.contains("200 OK"), "{ok}");
+        let again = round_trip(addr, &pair_req(&second.code, "phone.invalid")).await;
+        assert!(again.contains("403"), "{again}");
+        assert!(body_of(&again).contains("already has a device"), "{again}");
 
         // Review R6: a code minted for a live person, who is disabled before
         // the redeem, is refused: no device, no new person of that name,
