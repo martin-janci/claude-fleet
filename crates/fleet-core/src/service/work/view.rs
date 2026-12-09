@@ -397,9 +397,16 @@ pub struct WorkTask {
     /// distinct session this caller sees on an active or ended link. A
     /// session that worked on two tasks counts in both, except a lane's
     /// lead, whose spend is split by the tasks it was handed (mission
-    /// improvements M1).
+    /// improvements M1). Totals over several tasks count it once
+    /// ([`distinct_spend`]).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cost_micros: i64,
+    /// What [`Self::cost_micros`] adds up, by `(session id, item id of a
+    /// lane lead's share)`: a total over several tasks sums these keys once
+    /// each, so a session that worked on two tasks counts once in a group
+    /// or a dashboard total (review w74-2). Never on the wire.
+    #[serde(skip)]
+    pub spend_parts: BTreeMap<(i64, Option<i64>), i64>,
     /// Where the task stands, one word of [`STAGE_VALUES`]: `done`, then
     /// `blocked` (it waits for another task), `in_review` (its tracker
     /// column says review, or a live session has a pull request),
@@ -511,7 +518,19 @@ fn ancestors_of(g: &Graph, item: &ViewItem) -> Vec<(TaskRef, Option<i64>)> {
 
 /// A section header while a tree read counts it: the group, how many tasks,
 /// the smallest sort key among them and their summed cost.
-type GroupAcc = (GroupRef, u32, SortKey, i64);
+/// A group header's count, first sort key and spend parts (summed once per
+/// session at the end, review w74-2).
+type GroupAcc = (GroupRef, u32, SortKey, BTreeMap<(i64, Option<i64>), i64>);
+
+/// The spend of several tasks: each session's (or lane share's) part once,
+/// however many of the tasks it worked on (review w74-2).
+pub fn distinct_spend<'a>(tasks: impl IntoIterator<Item = &'a WorkTask>) -> i64 {
+    let mut parts: BTreeMap<(i64, Option<i64>), i64> = BTreeMap::new();
+    for t in tasks {
+        parts.extend(t.spend_parts.iter().map(|(k, v)| (*k, *v)));
+    }
+    parts.values().sum()
+}
 
 fn is_zero(v: &i64) -> bool {
     *v == 0
@@ -652,8 +671,9 @@ pub struct TreeGroup {
     pub org_name: Option<String>,
     pub group: GroupRef,
     pub count: u32,
-    /// The spend of its tasks: the sum of their [`WorkTask::cost_micros`]
-    /// over every task the header counts (redesign step 6.3).
+    /// The spend of its tasks (redesign step 6.3): every session that
+    /// worked on a task the header counts, once, however many of them it
+    /// worked on (review w74-2).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cost_micros: i64,
 }
@@ -2509,21 +2529,24 @@ fn summarize<'g>(g: &Graph, b: &Built<'g>, with_rejected: bool) -> TaskSummary<'
     let mut last: Option<i64> = None;
     let mut repos: Vec<String> = Vec::new();
     let mut link_orgs: BTreeSet<Option<i64>> = BTreeSet::new();
-    // Session id -> its spend, once per session however many links it has.
-    let mut spent: BTreeMap<i64, i64> = BTreeMap::new();
+    // Session id (and, for a lane lead's share, this item) -> its spend,
+    // once per session however many links it has.
+    let mut spent: BTreeMap<(i64, Option<i64>), i64> = BTreeMap::new();
     let mut listed = Vec::with_capacity(links.len());
     for (l, st) in links {
         let row = g.session_of(l);
         if let (Some(r), "active" | "ended") = (row, st) {
             // A lane's lead worked on several tasks: this one's share.
-            let micros = match g.shared_spend.get(&r.id) {
-                Some(by_item) => item
-                    .and_then(|i| by_item.get(&i.item.id))
-                    .copied()
-                    .unwrap_or(0),
-                None => r.usage.usage_cost_micros,
+            let (share, micros) = match g.shared_spend.get(&r.id) {
+                Some(by_item) => (
+                    Some(item.map_or(0, |i| i.item.id)),
+                    item.and_then(|i| by_item.get(&i.item.id))
+                        .copied()
+                        .unwrap_or(0),
+                ),
+                None => (None, r.usage.usage_cost_micros),
             };
-            spent.insert(r.id, micros);
+            spent.insert((r.id, share), micros);
         }
         let link_needs_you = needs_you_of(g, row);
         listed.push((l, st, link_needs_you));
@@ -2596,6 +2619,7 @@ fn summarize<'g>(g: &Graph, b: &Built<'g>, with_rejected: bool) -> TaskSummary<'
         _ => (false, Vec::new()),
     };
     let cost_micros = spent.values().sum();
+    let spend_parts = spent;
     let status_name = item.and_then(|i| i.item.status_name.clone());
     let stage = stage_of(
         status_category.as_deref(),
@@ -2722,6 +2746,7 @@ fn summarize<'g>(g: &Graph, b: &Built<'g>, with_rejected: bool) -> TaskSummary<'
         blocked,
         blocked_by,
         cost_micros,
+        spend_parts,
         stage: stage.into(),
         proposals,
         done_when: item.map(|i| i.item.done_when.clone()).unwrap_or_default(),
@@ -3531,9 +3556,9 @@ pub(crate) fn tree_of(g: &Graph, scope: &OrgScope, args: &TreeArgs) -> Result<Tr
         let key = sort_key(t, &org_names, args.filters.sort.as_deref());
         let e = groups
             .entry((t.org_id, t.group.id.clone()))
-            .or_insert_with(|| (t.group.clone(), 0, key.clone(), 0));
+            .or_insert_with(|| (t.group.clone(), 0, key.clone(), BTreeMap::new()));
         e.1 += 1;
-        e.3 += t.cost_micros;
+        e.3.extend(t.spend_parts.iter().map(|(k, v)| (*k, *v)));
         if key < e.2 {
             e.2 = key.clone();
         }
@@ -3580,7 +3605,8 @@ pub(crate) fn tree_of(g: &Graph, scope: &OrgScope, args: &TreeArgs) -> Result<Tr
     };
     let mut group_list: Vec<(SortKey, TreeGroup)> = groups
         .into_iter()
-        .map(|((org, _), (group, count, key, cost_micros))| {
+        .map(|((org, _), (group, count, key, parts))| {
+            let cost_micros = parts.values().sum();
             (
                 SortKey(key.0, key.1, key.2, key.3, 0, 0, String::new()),
                 TreeGroup {
