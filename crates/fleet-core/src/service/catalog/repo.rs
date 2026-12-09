@@ -178,12 +178,20 @@ fn git_output(dir: &Path, args: &[&str]) -> Result<std::process::Output, IpcErro
     // authoring lock is held: a remote that stops answering must end them,
     // not hold every later authoring action and card apply behind it
     // (review r06). ssh gives up on a dead host and never asks; https gives
-    // up on a transfer that stalls. A person's own GIT_SSH_COMMAND wins.
+    // up on a transfer that stalls. A person's own ssh for git wins.
     if args.first().is_some_and(|v| NETWORK_VERBS.contains(v)) {
-        if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+        if !own_git_ssh(dir) {
+            // The ssh every host uses (Windows' own OpenSSH, whose agent
+            // holds the key), not whichever `ssh` git's sh finds.
+            let ssh = crate::ssh::default_ssh_binary()
+                .to_string_lossy()
+                .replace('\\', "/");
             cmd.env(
                 "GIT_SSH_COMMAND",
-                "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=2",
+                format!(
+                    "{} -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=2",
+                    crate::shell::quote(&ssh)
+                ),
             );
         }
         cmd.env("GIT_HTTP_LOW_SPEED_LIMIT", "1000")
@@ -207,6 +215,25 @@ fn git_output(dir: &Path, args: &[&str]) -> Result<std::process::Output, IpcErro
     test_git_isolation(&mut cmd);
     cmd.output()
         .map_err(|e| IpcError::new(E_CATALOG_GIT, format!("spawn git: {e}")))
+}
+
+/// Whether the person set their own ssh for git (w78-1): `GIT_SSH_COMMAND`
+/// or `GIT_SSH`, or `core.sshCommand` in the config git reads in `dir`.
+/// git ranks `GIT_SSH_COMMAND` above the other two, so fleet setting it
+/// would throw theirs away (a 1Password agent, Windows' ssh-agent service).
+fn own_git_ssh(dir: &Path) -> bool {
+    if std::env::var_os("GIT_SSH_COMMAND").is_some() || std::env::var_os("GIT_SSH").is_some() {
+        return true;
+    }
+    let mut probe = crate::proc::std_command("git");
+    probe
+        .args(["config", "--get", "core.sshCommand"])
+        .current_dir(dir);
+    #[cfg(test)]
+    test_git_isolation(&mut probe);
+    probe
+        .output()
+        .is_ok_and(|o| o.status.success() && !o.stdout.trim_ascii().is_empty())
 }
 
 /// Make one `git` invocation ignore whoever is running it, scoped to that
@@ -1651,6 +1678,20 @@ mod tests {
     use super::*;
     use crate::service::catalog::model::{Asset, Kind, Resource};
     use std::fs;
+
+    /// w78-1: a repo's own `core.sshCommand` is the person's ssh for git,
+    /// which fleet then leaves alone.
+    #[test]
+    fn a_core_ssh_command_counts_as_the_persons_own_ssh() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"]).unwrap();
+        let env_set =
+            std::env::var_os("GIT_SSH_COMMAND").is_some() || std::env::var_os("GIT_SSH").is_some();
+        assert_eq!(own_git_ssh(root), env_set);
+        git(root, &["config", "core.sshCommand", "ssh -i ~/.ssh/other"]).unwrap();
+        assert!(own_git_ssh(root));
+    }
 
     /// Assets M5 (R19): the commits that touched one asset, newest first;
     /// a repo with no commit has none; `limit` caps them; another asset's

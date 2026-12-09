@@ -405,7 +405,23 @@ fn status(user: bool) -> ExitCode {
         Ok(out) => out,
         Err(e) => return fail(&format!("could not run systemctl: {e}")),
     };
+    // systemctl that failed outright (no user bus over ssh/sudo) says why
+    // on stderr (w76-7).
+    if !out.status.success() && out.stdout.iter().all(u8::is_ascii_whitespace) {
+        let why = String::from_utf8_lossy(&out.stderr);
+        println!(
+            "{} ({}): systemctl failed: {}",
+            install::UNIT_NAME,
+            if user { "user" } else { "system" },
+            why.trim()
+        );
+        return ExitCode::from(3);
+    }
     let state = install::parse_show(&String::from_utf8_lossy(&out.stdout));
+    if let Some(hint) = state.not_installed(user) {
+        println!("{hint}");
+        return ExitCode::from(3);
+    }
     let scope = if user { "user" } else { "system" };
     println!(
         "{} ({scope}): {} ({})",

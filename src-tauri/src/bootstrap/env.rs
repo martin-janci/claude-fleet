@@ -181,6 +181,51 @@ pub(crate) fn import_login_shell_env() -> bool {
     any_set
 }
 
+/// Drop an `$APPIMAGE` / `$APPDIR` this process inherited from another
+/// AppImage (review w80-3): a `.deb` started from Cursor's terminal would
+/// otherwise call itself an AppImage, take an in-place update meant for one,
+/// and restart into the other app. Runs before anything reads them.
+#[cfg(target_os = "linux")]
+pub(crate) fn drop_leaked_appimage_env() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let appimage = std::env::var_os("APPIMAGE");
+    let appdir = std::env::var_os("APPDIR");
+    if appimage_env_leaked(
+        appimage.is_some(),
+        appdir.as_deref().map(std::path::Path::new),
+        &exe,
+    ) {
+        tracing::warn!(
+            exe = %exe.display(),
+            "[startup] APPIMAGE/APPDIR came from another app; this is not an AppImage"
+        );
+        std::env::remove_var("APPIMAGE");
+        std::env::remove_var("APPDIR");
+    }
+}
+
+/// PURE: `$APPIMAGE` or `$APPDIR` is set but `exe` runs from neither the
+/// AppImage's mount (`$APPDIR`) nor any `.mount_*` directory.
+#[cfg(target_os = "linux")]
+fn appimage_env_leaked(
+    appimage: bool,
+    appdir: Option<&std::path::Path>,
+    exe: &std::path::Path,
+) -> bool {
+    if !appimage && appdir.is_none() {
+        return false;
+    }
+    let under_appdir = appdir.is_some_and(|d| !d.as_os_str().is_empty() && exe.starts_with(d));
+    let under_mount = exe.ancestors().any(|a| {
+        a.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(".mount_"))
+    });
+    !(under_appdir || under_mount)
+}
+
 /// `path` names an existing Unix socket.
 #[cfg(unix)]
 fn is_socket(path: &str) -> bool {
@@ -611,6 +656,27 @@ mod path_backfill_tests {
             env_complete_for(true, &env(None)),
             "macOS keeps its heuristic"
         );
+    }
+
+    /// w80-3: an APPIMAGE inherited from another AppImage is not ours.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_inherited_appimage_variable_is_recognised_as_leaked() {
+        let deb = std::path::Path::new("/usr/bin/claude-fleet");
+        assert!(appimage_env_leaked(
+            true,
+            Some(std::path::Path::new("/tmp/.mount_CursorX")),
+            deb
+        ));
+        assert!(appimage_env_leaked(true, None, deb));
+        assert!(!appimage_env_leaked(false, None, deb));
+        let ours = std::path::Path::new("/tmp/.mount_OrbitAb/usr/bin/claude-fleet");
+        assert!(!appimage_env_leaked(
+            true,
+            Some(std::path::Path::new("/tmp/.mount_OrbitAb")),
+            ours
+        ));
+        assert!(!appimage_env_leaked(true, None, ours));
     }
 
     /// w79-3: only an existing socket replaces the inherited SSH_AUTH_SOCK.
