@@ -2581,7 +2581,9 @@ pub struct RestartSessionArgs {
     /// Switch the session's credential profile on the way through: a
     /// profile name, or `""` for the host's own login. The conversation is
     /// resumed under it (a running `claude` cannot change its login, so a
-    /// switch IS a restart). `None` keeps the stored profile.
+    /// switch IS a restart). `None` keeps the stored profile, unless fleet
+    /// knows it is signed out and another login of the same account is
+    /// signed in on the host: the restart moves there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
     /// Switch the model the relaunched agent runs: a model alias or id, or
@@ -2635,7 +2637,7 @@ pub async fn restart_session(
 ) -> Result<SessionRow, IpcError> {
     crate::validate::host_alias(&args.host_alias)?;
     crate::validate::tmux_name_addressable(&args.name)?;
-    let switch = profile_switch(args.profile.as_deref())?;
+    let mut switch = profile_switch(args.profile.as_deref())?;
     let model_switch = launch_switch(args.model.as_deref(), crate::validate::claude_model)?;
     let effort_switch = launch_switch(args.effort.as_deref(), crate::validate::effort_level)?;
     let launch_switched = model_switch.is_some() || effort_switch.is_some();
@@ -2719,6 +2721,33 @@ pub async fn restart_session(
                 // effort switch is stored the same way, after the relaunch.
                 let mut launch = stored_launch(&s, r.id)?;
                 leaving = launch.profile.clone();
+                // A plain restart onto a login fleet knows is signed out
+                // only brings the sign-in menu back (Control's operator,
+                // 2026-12-10): it moves to a signed-in login of the same
+                // account instead, as autofix's `auth_menu` fix does by
+                // itself. A killed row is revived where it was.
+                if switch.is_none()
+                    && r.kind != "shell"
+                    && !crate::store::has_no_pane(&r.kind)
+                    && r.agent == crate::store::AGENT_CLAUDE
+                    && r.lost_reason.as_deref() != Some("killed")
+                {
+                    if let Some(h) = s.get_host_row(&args.host_alias)? {
+                        if let Some(to) = crate::service::login_health::signed_in_stand_in(
+                            &h,
+                            launch.profile.as_deref(),
+                            r.account_uuid.as_deref(),
+                        ) {
+                            tracing::info!(
+                                session = %args.name,
+                                from = ?launch.profile,
+                                to = ?to,
+                                "[restart_session] login signed out: moving to a signed-in login of the same account"
+                            );
+                            switch = Some(to);
+                        }
+                    }
+                }
                 if let Some(profile) = switch.as_ref() {
                     launch.profile = profile.clone();
                 }
