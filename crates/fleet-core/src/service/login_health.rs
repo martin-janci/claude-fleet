@@ -118,6 +118,37 @@ pub fn is_signed_out(host: &HostRow, profile: Option<&str>) -> bool {
         .any(|l| l.profile.as_deref() == profile)
 }
 
+/// PURE: the login a plain restart of a session on `profile` moves to by
+/// itself, when fleet knows `profile` is signed out on `host`: another login
+/// there, not known signed out, signed in to the session's own `account`
+/// (the login's account when the row has none), a setup token before a
+/// `/login`, the host's order among equals. `Some(None)` is the host's own
+/// login. Another account is never picked: who pays would change, which is
+/// a person's call (autofix offers it, `autofix::stuck`).
+pub fn signed_in_stand_in(
+    host: &HostRow,
+    profile: Option<&str>,
+    account: Option<&str>,
+) -> Option<Option<String>> {
+    if !is_signed_out(host, profile) {
+        return None;
+    }
+    let account = account.or(match profile {
+        None => host.account_uuid.as_deref(),
+        Some(p) => host
+            .claude_profiles
+            .iter()
+            .flatten()
+            .find(|x| x.name == p)
+            .and_then(|x| x.account_uuid.as_deref()),
+    })?;
+    crate::service::account_limits::host_logins(host, &[], 0)
+        .into_iter()
+        .filter(|l| l.profile.as_deref() != profile && !l.signed_out && l.account_uuid == account)
+        .min_by_key(|l| !is_setup_token(host, l.profile.as_deref()))
+        .map(|l| l.profile)
+}
+
 /// Why the login `profile` on `host` cannot take automation's run (a
 /// routine, a mission step), when fleet knows it
 /// is signed out (`hosts.signed_out_logins`): "the login … is signed out
@@ -654,6 +685,81 @@ fn narrowed(h: &HostRow, profile: Option<&str>) -> HostRow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A host whose own login is on account `a`, with the given profiles as
+    /// `(name, account, setup token)` and the given logins signed out.
+    fn stand_in_host(profiles: &[(&str, &str, bool)], out: &[Option<&str>]) -> HostRow {
+        use crate::store::HostProfileRow;
+        let s = Store::open_in_memory().unwrap();
+        s.insert_host("h1", Some("h1")).unwrap();
+        let mut h = s.list_hosts().unwrap().remove(0);
+        h.account_uuid = Some("a".into());
+        h.claude_profiles = Some(
+            profiles
+                .iter()
+                .map(|(name, account, token)| HostProfileRow {
+                    name: (*name).into(),
+                    account_uuid: Some((*account).into()),
+                    email: None,
+                    credential: token.then(|| "setup_token".to_string()),
+                })
+                .collect(),
+        );
+        h.signed_out_logins = out
+            .iter()
+            .map(|p| SignedOutLogin {
+                profile: p.map(str::to_string),
+                since: 1,
+                checked_at: 1,
+            })
+            .collect();
+        h
+    }
+
+    #[test]
+    fn a_restart_on_a_signed_out_login_moves_to_its_own_accounts_signed_in_one() {
+        // 2026-12-10: Control's operator was restarted onto its signed-out
+        // login and came back at the sign-in menu, a token of its account
+        // signed in beside it.
+        let h = stand_in_host(
+            &[
+                ("other", "b", true),
+                ("mine", "a", false),
+                ("tok", "a", true),
+            ],
+            &[None],
+        );
+        assert_eq!(
+            signed_in_stand_in(&h, None, None),
+            Some(Some("tok".into())),
+            "its own account, a setup token before a /login"
+        );
+        // The row's account wins over the login's.
+        assert_eq!(
+            signed_in_stand_in(&h, None, Some("b")),
+            Some(Some("other".into()))
+        );
+    }
+
+    #[test]
+    fn a_restart_keeps_a_signed_in_login_and_never_changes_account() {
+        let h = stand_in_host(&[("mine", "a", false)], &[]);
+        assert_eq!(signed_in_stand_in(&h, None, None), None, "not signed out");
+        let h = stand_in_host(&[("other", "b", true)], &[None]);
+        assert_eq!(
+            signed_in_stand_in(&h, None, None),
+            None,
+            "only another account"
+        );
+        let h = stand_in_host(&[("mine", "a", false)], &[None, Some("mine")]);
+        assert_eq!(signed_in_stand_in(&h, None, None), None, "all signed out");
+    }
+
+    #[test]
+    fn a_restart_on_a_signed_out_profile_can_land_on_the_hosts_own_login() {
+        let h = stand_in_host(&[("mine", "a", false)], &[Some("mine")]);
+        assert_eq!(signed_in_stand_in(&h, Some("mine"), None), Some(None));
+    }
 
     fn snap(
         status: UsageOutcomeKind,
