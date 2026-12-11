@@ -1647,7 +1647,10 @@ mod tests {
             return;
         };
         assert_eq!(code, SESSION_GONE_EXIT as i32, "{out}");
-        assert!(out.contains("tmux has no session dev-foo on this host"), "{out}");
+        assert!(
+            out.contains("tmux has no session dev-foo on this host"),
+            "{out}"
+        );
         assert!(!out.contains("ATTACHED"), "{out}");
     }
 
