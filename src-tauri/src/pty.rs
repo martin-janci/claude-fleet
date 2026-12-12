@@ -201,6 +201,11 @@ pub(crate) struct PtyEntry {
     /// When [`PtyState::poll_child_exit`] first saw the child gone. Only the
     /// Windows drain path sets it; see there.
     child_gone_at: Option<Instant>,
+    /// The attach's exit status, once the drain has reaped it
+    /// ([`settle_exit_status`]).
+    exit_code: Option<u32>,
+    /// When a drain first held EOF back waiting for that status.
+    eof_held_since: Option<Instant>,
 }
 
 /// How long a child that has exited gets for its last output to be read
@@ -286,6 +291,8 @@ impl PtyEntry {
             child: None,
             shared: Arc::new(PtyShared::new()),
             child_gone_at: None,
+            exit_code: None,
+            eof_held_since: None,
         }
     }
 
@@ -320,6 +327,8 @@ impl PtyEntry {
     #[must_use = "the attachment must be torn down off-lock"]
     fn take_parts(&mut self) -> PtyParts {
         self.child_gone_at = None;
+        self.exit_code = None;
+        self.eof_held_since = None;
         PtyParts {
             master: self.master.take(),
             input_tx: self.input_tx.take(),
@@ -564,11 +573,57 @@ pub(crate) fn clamp_size(cols: u16, rows: u16) -> PtySize {
 /// gone fails the attach instead of prefix-matching a DIFFERENT session (every
 /// keystroke would otherwise go to another Claude); it is quoted so it crosses
 /// as one inert tmux argument.
+///
+/// The attach is preceded by `tmux has-session`, whose exit status 1 means
+/// tmux has no such session: the session ended, or the host has no tmux
+/// server at all (a reboot; tmux's own words are `error connecting to
+/// /tmp/tmux-1000/default (No such file or directory)`). The script then
+/// says so and exits [`SESSION_GONE_EXIT`], which `pty_drain` reports as
+/// `session_gone` so the pane offers Restart instead of re-attaching to
+/// nothing three times and saying "Connection lost" (Martin, 2026-12-11,
+/// apollo). Any other status (tmux missing, 127) falls through to the
+/// attach, which reports its own error as before.
 pub(crate) fn remote_attach_script(session_name: &str) -> String {
+    let target = quote(&fleet_core::tmux::exact_session(session_name));
     format!(
-        "LANG=${{LANG:-en_US.UTF-8}} LC_ALL=${{LC_ALL:-en_US.UTF-8}} COLORTERM=truecolor TERM=xterm-256color tmux attach -t {}",
-        quote(&fleet_core::tmux::exact_session(session_name))
+        "tmux has-session -t {target} 2>/dev/null; [ $? -ne 1 ] || {{ printf '\\r\\n[cf] tmux has no session %s on this host: it ended, or the tmux server is not running (after a reboot, say).\\r\\n' {name}; exit {SESSION_GONE_EXIT}; }}; \
+         LANG=${{LANG:-en_US.UTF-8}} LC_ALL=${{LC_ALL:-en_US.UTF-8}} COLORTERM=truecolor TERM=xterm-256color tmux attach -t {target}",
+        name = quote(session_name),
     )
+}
+
+/// The exit status of an attach that found no tmux session to attach
+/// ([`remote_attach_script`]). `ssh` and `wsl.exe` hand the remote status
+/// back as their own; ssh's own failures are 255.
+pub(crate) const SESSION_GONE_EXIT: u32 = 86;
+
+/// How long a drain holds back EOF for the child's exit status once the
+/// reader is done. On Unix the reader sees EOF as the child closes the
+/// slave, a moment before the child can be reaped; without the status the
+/// pane cannot tell a gone session from a dropped connection.
+const EXIT_STATUS_GRACE: Duration = Duration::from_millis(1500);
+
+/// Record the attach's exit status once the child can be reaped. `try_wait`
+/// is the child's own (`None`: not reaped yet; `Some(code)`: exited). Returns
+/// whether EOF should still be held back: the status is not in yet and the
+/// child has had less than `grace` since `held_since` was first set.
+pub(crate) fn settle_exit_status(
+    exit_code: &mut Option<u32>,
+    held_since: &mut Option<Instant>,
+    try_wait: Option<impl FnOnce() -> Option<u32>>,
+    grace: Duration,
+) -> bool {
+    if exit_code.is_some() {
+        return false;
+    }
+    let Some(try_wait) = try_wait else {
+        return false;
+    };
+    if let Some(code) = try_wait() {
+        *exit_code = Some(code);
+        return false;
+    }
+    held_since.get_or_insert_with(Instant::now).elapsed() < grace
 }
 
 /// argv (program first) of the process attached to the PTY.
@@ -1070,6 +1125,10 @@ pub struct PtyDrainResult {
     /// tell a dying attach's last words (ssh's connect timeout, 10 s in)
     /// from a healthy attach's output (review w28-2).
     pub exited: bool,
+    /// With `eof`: the attach exited [`SESSION_GONE_EXIT`], i.e. the host's
+    /// tmux has no such session (it ended, or no tmux server runs there).
+    /// Re-attaching cannot help; restarting the session can.
+    pub session_gone: bool,
 }
 
 /// The argument of `pty_close`: the id, and optionally the generation
@@ -1133,8 +1192,9 @@ fn drain_open(
         eof: false,
         overflowed: false,
         exited: false,
+        session_gone: false,
     };
-    let (raw, overflowed, eof, exited) = {
+    let (raw, overflowed, eof, exited, session_gone) = {
         let mut map = state
             .lock()
             .map_err(|_| IpcError::new(codes::E_LOCK, "pty mutex poisoned"))?;
@@ -1161,6 +1221,27 @@ fn drain_open(
         #[cfg(windows)]
         s.poll_child_exit(CHILD_EXIT_GRACE);
         let exited = s.shared.exited.load(Ordering::Acquire);
+        // The exit status says whether the session is gone; wait for it a
+        // moment before reporting EOF (`try_wait` does not block).
+        let hold_eof = exited && {
+            let PtyEntry {
+                child,
+                exit_code,
+                eof_held_since,
+                ..
+            } = s;
+            settle_exit_status(
+                exit_code,
+                eof_held_since,
+                child.as_mut().map(|c| {
+                    move || match c.try_wait() {
+                        Ok(Some(status)) => Some(status.exit_code()),
+                        _ => None,
+                    }
+                }),
+                EXIT_STATUS_GRACE,
+            )
+        };
         let mut buf = s
             .shared
             .buffer
@@ -1178,8 +1259,10 @@ fn drain_open(
         let raw = std::mem::replace(&mut buf.bytes, tail);
         // EOF only after the last byte has been delivered, so the `[cf]`
         // line is on screen before the frontend reacts to it.
-        let eof = exited && raw.is_empty();
-        (raw, overflowed, eof, exited)
+        let eof = exited && raw.is_empty() && !hold_eof;
+        drop(buf);
+        let session_gone = eof && s.exit_code == Some(SESSION_GONE_EXIT);
+        (raw, overflowed, eof, exited, session_gone)
     };
     Ok(PtyDrainResult {
         bytes: raw.len(),
@@ -1187,6 +1270,7 @@ fn drain_open(
         eof,
         overflowed,
         exited,
+        session_gone,
     })
 }
 
@@ -1514,6 +1598,117 @@ mod tests {
         ] {
             assert!(unquoted.contains(var), "missing {var} in {unquoted}");
         }
+    }
+
+    /// Run the attach script under bash with a fake `tmux` first on PATH
+    /// whose `has-session` exits `has_session_rc` and whose `attach` prints
+    /// `ATTACHED`. Returns (exit status, stdout). `None` without bash.
+    #[cfg(unix)]
+    fn run_attach_script_with_fake_tmux(has_session_rc: i32) -> Option<(i32, String)> {
+        use std::os::unix::fs::PermissionsExt;
+        if !bash_available() {
+            return None;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("tmux");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in has-session) exit {has_session_rc};; attach) echo ATTACHED; exit 0;; esac\nexit 9\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            dir.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let out = std::process::Command::new("bash")
+            .args(["-c", &remote_attach_script("dev-foo")])
+            .env("PATH", path)
+            .output()
+            .expect("spawn bash");
+        Some((
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        ))
+    }
+
+    /// apollo, 2026-12-11: no tmux server, so the attach printed `error
+    /// connecting to /tmp/tmux-1000/default` and the pane re-attached to
+    /// nothing. The script now says the session is gone and exits with the
+    /// status the drain reports as `session_gone`.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_tmux_does_not_have_exits_session_gone_instead_of_attaching() {
+        let Some((code, out)) = run_attach_script_with_fake_tmux(1) else {
+            eprintln!("SKIP: bash not on PATH");
+            return;
+        };
+        assert_eq!(code, SESSION_GONE_EXIT as i32, "{out}");
+        assert!(
+            out.contains("tmux has no session dev-foo on this host"),
+            "{out}"
+        );
+        assert!(!out.contains("ATTACHED"), "{out}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_live_session_still_attaches_and_other_tmux_failures_reach_the_attach() {
+        for rc in [0, 127] {
+            let Some((code, out)) = run_attach_script_with_fake_tmux(rc) else {
+                eprintln!("SKIP: bash not on PATH");
+                return;
+            };
+            assert_eq!((code, out.trim()), (0, "ATTACHED"), "has-session rc {rc}");
+        }
+    }
+
+    #[test]
+    fn eof_waits_briefly_for_the_exit_status_then_goes_without_it() {
+        let grace = Duration::from_millis(50);
+        // Reaped at once: recorded, nothing held.
+        let (mut code, mut since) = (None, None);
+        assert!(!settle_exit_status(
+            &mut code,
+            &mut since,
+            Some(|| Some(86)),
+            grace
+        ));
+        assert_eq!(code, Some(86));
+        // Recorded already: the child is not asked again.
+        assert!(!settle_exit_status(
+            &mut code,
+            &mut since,
+            Some(|| -> Option<u32> { panic!("asked twice") }),
+            grace
+        ));
+        // Not reaped yet: held, until the grace runs out.
+        let (mut code, mut since) = (None, None);
+        assert!(settle_exit_status(
+            &mut code,
+            &mut since,
+            Some(|| None),
+            grace
+        ));
+        std::thread::sleep(grace + Duration::from_millis(10));
+        assert!(!settle_exit_status(
+            &mut code,
+            &mut since,
+            Some(|| None),
+            grace
+        ));
+        assert_eq!(code, None);
+        // No child at all (closed, or a test's bare share): never held.
+        let (mut code, mut since) = (None, None);
+        assert!(!settle_exit_status(
+            &mut code,
+            &mut since,
+            None::<fn() -> Option<u32>>,
+            grace
+        ));
     }
 
     #[test]

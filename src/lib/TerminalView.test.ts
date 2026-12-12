@@ -81,7 +81,14 @@ const settle = async (n = 8) => {
 
 /** A drain result carrying every field the backend sends. */
 const drained = (
-  over: Partial<{ data: string; bytes: number; eof: boolean; overflowed: boolean; exited: boolean }> = {},
+  over: Partial<{
+    data: string;
+    bytes: number;
+    eof: boolean;
+    overflowed: boolean;
+    exited: boolean;
+    session_gone: boolean;
+  }> = {},
 ) => ({ data: '', bytes: 0, eof: false, overflowed: false, ...over });
 
 /** A promise a test resolves by hand, to hold one invoke in flight. */
@@ -463,6 +470,47 @@ describe('TerminalView PTY death detection (F11/N8)', () => {
     expect(calls('pty_close')).toHaveLength(0);
     expect(screen.queryByTestId('terminal-autoreconnect-banner')).toBeNull();
     expect(screen.queryByTestId('terminal-reconnect-banner')).toBeNull();
+  });
+
+  it('offers Restart instead of re-attaching when the host has no tmux session for it', async () => {
+    // apollo, 2026-12-11: no tmux server, the attach exits SESSION_GONE_EXIT.
+    let gone = true;
+    inv().mockImplementation(async (cmd: string) => {
+      if (cmd === 'pty_drain') return gone ? drained({ eof: true, exited: true, session_gone: true }) : drained();
+      if (cmd === 'restart_session') {
+        gone = false;
+        return onAlpha;
+      }
+      return null;
+    });
+    render(TerminalView);
+    selectSession(onAlpha);
+    await settle();
+    await vi.advanceTimersByTimeAsync(5000);
+    await settle();
+    // No self-heal loop and no "Connection lost": one attach, the gone banner.
+    expect(calls('pty_open')).toHaveLength(1);
+    expect(screen.queryByTestId('terminal-autoreconnect-banner')).toBeNull();
+    expect(screen.queryByTestId('terminal-reconnect-banner')).toBeNull();
+    const banner = screen.getByTestId('terminal-session-gone-banner');
+    expect(banner.textContent).toContain('not running on alpha');
+
+    // The window regaining focus is no reason to try the dead attach again.
+    window.dispatchEvent(new Event('focus'));
+    await vi.advanceTimersByTimeAsync(5000);
+    await settle();
+    expect(calls('pty_open')).toHaveLength(1);
+
+    screen.getByTestId('terminal-session-gone-restart').click();
+    await settle(16);
+    await vi.advanceTimersByTimeAsync(100);
+    await settle(16);
+    expect(calls('restart_session')).toHaveLength(1);
+    expect(calls('restart_session')[0][1]).toMatchObject({
+      args: { host_alias: 'alpha', name: onAlpha.tmux_name },
+    });
+    expect(calls('pty_open')).toHaveLength(2);
+    expect(screen.queryByTestId('terminal-session-gone-banner')).toBeNull();
   });
 
   it('re-attaches instead of rendering a stream the backend had to truncate (F6)', async () => {

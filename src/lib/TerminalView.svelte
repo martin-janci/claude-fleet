@@ -12,7 +12,7 @@
   import { unarchiveSession } from './tidy';
   import { getCurrentWebview } from '@tauri-apps/api/webview';
   import { selectedSession } from './selection';
-  import { fleetAttachRefusal, fleetPtyId, selectedFleetSession } from './fleets';
+  import { fleetAttachRefusal, fleetPtyId, fleetRestartSession, selectedFleetSession } from './fleets';
   import type { SessionRow } from './sessions';
   import PaneUnreadableNotice from './PaneUnreadableNotice.svelte';
   import { hostByAlias } from './hosts';
@@ -23,7 +23,15 @@
   import { hintAnchor } from './hints';
   import { toIpcError } from './result';
   import { push, pushError } from './toasts';
-  import { repairSession, hasNoPane, showFriendlyNames, sessionsAnswered, sessionAgent } from './sessions';
+  import {
+    repairSession,
+    restartSession,
+    hasNoPane,
+    showFriendlyNames,
+    sessionsAnswered,
+    sessionAgent,
+  } from './sessions';
+  import { pushRestartError } from './restart';
   import { requestSessionAction } from './session_actions';
   import { splashShown } from './startup';
   import Loader from './Loader.svelte';
@@ -606,6 +614,14 @@
   let cellWidth = $state(0);
   let cellHeight = 0;
   let disconnected = $state(false);
+  /** The attach ended because the host's tmux has no such session: it
+   *  ended, or no tmux server runs there (a reboot; tmux says `error
+   *  connecting to /tmp/tmux-1000/default`). Re-attaching cannot help, so
+   *  the pane neither self-heals nor says "Connection lost": it offers
+   *  Restart, which brings the session back with its conversation (Martin,
+   *  2026-12-11, apollo). Set with `disconnected`. */
+  let sessionGone = $state(false);
+  let restartingGone = $state(false);
   /** Self-healing: when the PTY dies (EOF / reader error — e.g. the ssh attach
    *  to a remote host dropped or its ControlMaster wedged), auto-reattach a
    *  bounded number of times with backoff before falling back to the manual
@@ -646,6 +662,9 @@
     /** The reader is done; set together with the attach's last bytes, one
      *  drain before `eof`. Absent from an older backend. */
     exited?: boolean;
+    /** With `eof`: the host's tmux has no such session (pty.rs
+     *  `SESSION_GONE_EXIT`). Absent from an older backend. */
+    session_gone?: boolean;
   }
 
   /** One terminal-failure toast per attach: a broken chunk usually repeats on
@@ -968,6 +987,7 @@
       PTY_ID = popout ?? (sess.fleet ? fleetPtyId(sess.fleet, sess, awayView) : terminalPtyId(shellN));
       openError = null;
       disconnected = false;
+      sessionGone = false;
       await tick();
       if (standDown()) return;
 
@@ -1328,7 +1348,14 @@
     // attach. It arrives once the last byte has been handed over, so it
     // normally comes with bytes === 0 — hence checked outside that branch.
     if (result.eof) {
-      scheduleAutoReconnect();
+      if (result.session_gone) {
+        // Nothing to re-attach to: say so and offer Restart instead.
+        autoReconnecting = false;
+        disconnected = true;
+        sessionGone = true;
+      } else {
+        scheduleAutoReconnect();
+      }
       return result.bytes > 0;
     }
     // Restore the self-heal budget on PROOF of health — an attach that has
@@ -1398,8 +1425,11 @@
    *  when that try fails too. */
   const REARM_MIN_GAP_MS = 10_000;
   let lastRearmAt = 0;
-  function rearmReconnect() {
+  function rearmReconnect(rowRestored = false) {
     if (!disconnected || destroyed || opening || autoReconnectTimer !== null) return;
+    // A gone session stays gone when the host comes back or the window
+    // regains focus; only the row coming back (a restart elsewhere) is news.
+    if (sessionGone && !rowRestored) return;
     const sel = tsel;
     if (!sel || sel.status === 'ghost') return;
     const now = Date.now();
@@ -1426,7 +1456,7 @@
     const ghost = sel?.status === 'ghost';
     const was = rowWas;
     rowWas = key ? { key, ghost } : null;
-    if (key && was && was.key === key && was.ghost && !ghost && sel?.status === 'running') untrack(rearmReconnect);
+    if (key && was && was.key === key && was.ghost && !ghost && sel?.status === 'running') untrack(() => rearmReconnect(true));
   });
   $effect(() => {
     if (typeof window === 'undefined') return;
@@ -1444,8 +1474,33 @@
     };
   });
 
+  /** Restart a session whose tmux is gone (`restart_session`: it creates the
+   *  tmux session again, starting the host's tmux server if need be, and
+   *  resumes the conversation), then attach to it. */
+  async function restartGone(force = false) {
+    const sess = tsel;
+    if (!sess || restartingGone) return;
+    restartingGone = true;
+    try {
+      const r = sess.fleet
+        ? await fleetRestartSession(sess.fleet, sess, {})
+        : await restartSession(sess.host_alias, sess.tmux_name, undefined, {}, { force });
+      if (!r.ok) {
+        if (sess.fleet) pushError(r.error, 'Restart failed');
+        else
+          pushRestartError(r.error, sess.host_alias, displayName(sess, $showFriendlyNames), () => void restartGone(true));
+        return;
+      }
+      if (tsel?.id !== sess.id) return;
+      await reconnect();
+    } finally {
+      restartingGone = false;
+    }
+  }
+
   async function reconnect() {
     disconnected = false;
+    sessionGone = false;
     reconnectAttempts = 0; // manual click → fresh budget
     await closeTerm();
     await openTerm();
@@ -1927,6 +1982,23 @@
     {#if autoReconnecting}
       <div class="reconnect-banner" data-testid="terminal-autoreconnect-banner">
         Connection lost — reconnecting…
+      </div>
+    {:else if sessionGone}
+      {@const restartBlocked = myShell == null ? $sessionBlocked(tsel, 'restart_session') : null}
+      <div class="reconnect-banner" role="status" data-testid="terminal-session-gone-banner">
+        {myShell == null ? 'This session' : `Shell ${myShell}`} is not running on {tsel.host_alias}: its tmux session
+        ended, or the host's tmux server stopped.
+        {#if myShell == null}
+          <button
+            onclick={() => void restartGone()}
+            disabled={restartingGone || restartBlocked != null}
+            title={restartBlocked ?? 'Start it again on the host; its conversation continues.'}
+            data-testid="terminal-session-gone-restart">{restartingGone ? 'Restarting…' : 'Restart session'}</button
+          >
+        {/if}
+        <button onclick={reconnect} data-testid="terminal-session-gone-reconnect"
+          >{myShell == null ? 'Reconnect' : 'Reopen'}</button
+        >
       </div>
     {:else if disconnected}
       <div class="reconnect-banner" data-testid="terminal-reconnect-banner">
