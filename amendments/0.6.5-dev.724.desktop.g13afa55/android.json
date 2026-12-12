@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "version": "0.6.5-dev.724.desktop.g13afa55",
+  "mobile_accepts": [
+    0,
+    18
+  ],
+  "components": {
+    "android": {
+      "version": "0.6.5-dev.724.desktop.g13afa55",
+      "artifacts": [
+        {
+          "kind": "apk",
+          "url": "https://github.com/martin-janci/fleet-mobile/releases/download/v0.6.5-dev.724.desktop.g13afa55/fleet-mobile-0.6.5-dev.724.desktop.g13afa55.apk",
+          "sha256": "2f29581d72a98744f62ebdaab8ee51f4caff72807acca310ce86d231a4ea60a8",
+          "size": 18614592,
+          "version_code": 497892,
+          "signer_sha256": "87081ff376e7ad2cb3082bf8f48dac2f451bffda66693b575c31cd4c354b9a15"
+        }
+      ]
+    }
+  }
+}
