@@ -82,6 +82,7 @@ pub mod onboarding;
 pub mod operator;
 pub mod operator_account;
 pub mod operator_feed;
+pub mod operator_login;
 pub mod org_admin;
 pub mod org_needs;
 pub mod org_spend;

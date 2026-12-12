@@ -1624,6 +1624,12 @@ pub const VERDICTS: &[(&str, Verdict)] = &[
             tool: "operator_status",
         },
     ),
+    (
+        "operator_login",
+        Verdict::Routed {
+            tool: "operator_login",
+        },
+    ),
     // F17: the countdown runs on the hub, so a hub-backed desktop reads and
     // settles the hub's, never a copy of its own.
     (

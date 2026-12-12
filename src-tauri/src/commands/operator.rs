@@ -12,6 +12,7 @@ use fleet_core::ipc_error::IpcError;
 use fleet_core::service::control_continue::{self, AutoContinueView};
 use fleet_core::service::decide::control_route::ControlRoute;
 use fleet_core::service::operator::{self, OperatorStatus};
+use fleet_core::service::operator_login::{self, OperatorLoginArgs, OperatorLoginView};
 use fleet_core::ssh::SshClient;
 use fleet_core::store::{SessionRow, Store};
 use std::sync::{Arc, Mutex};
@@ -68,6 +69,25 @@ pub async fn control_auto_continue(
     store: State<'_, Arc<Mutex<Store>>>,
 ) -> Result<AutoContinueView, IpcError> {
     routed::control_auto_continue(&backend, &store, action, turn_seq).await
+}
+
+/// The login Control runs under, chosen by hand (`operator_login`):
+/// `list`, `set` (host + profile, restarts Control there) or `auto`.
+#[tauri::command]
+pub async fn operator_login(
+    action: String,
+    host_alias: Option<String>,
+    profile: Option<String>,
+    backend: State<'_, Arc<FleetBackend>>,
+    store: State<'_, Arc<Mutex<Store>>>,
+    ssh: State<'_, Arc<SshClient>>,
+) -> Result<OperatorLoginView, IpcError> {
+    let args = OperatorLoginArgs {
+        action,
+        host_alias,
+        profile,
+    };
+    routed::operator_login(&backend, &store, &ssh, args).await
 }
 
 pub(crate) mod routed {
@@ -137,6 +157,18 @@ pub(crate) mod routed {
         match backend.hub() {
             Some(hub) => hub.operator_status().await,
             None => operator::operator_status(store),
+        }
+    }
+
+    pub async fn operator_login(
+        backend: &FleetBackend,
+        store: &Arc<Mutex<Store>>,
+        ssh: &Arc<SshClient>,
+        args: OperatorLoginArgs,
+    ) -> Result<OperatorLoginView, IpcError> {
+        match backend.hub() {
+            Some(hub) => hub.route("operator_login", &args).await,
+            None => operator_login::act(store, ssh, &args).await,
         }
     }
 

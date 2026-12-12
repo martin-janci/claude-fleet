@@ -642,6 +642,18 @@ started on another host under the best login there (the host-down move: its
 conversation stays behind). It gets a `[fleet]` note either way, and the
 switch is on its timeline. Tried at most every 30 minutes.
 
+A person can choose Control's login by hand instead (Martin, 2026-12-12):
+**Login** in Control's header (desktop and phone), `operator_login` on the
+wire (`list`, `set`, `auto`; `service::operator_login`). It lists the logins
+Control could take (signed in, with headroom, allowed for Control's project,
+on a reachable host in no org) and the ones it cannot, with why. Choosing one
+stores it (`operator.login`, internal) and restarts Control there at once:
+on its own host the same conversation, on another host a fresh start with a
+`[fleet]` note. A birth then lands on that host and login while they can take
+Control, else fleet's own choice stands in. A pinned Control is never
+switched at its limit. **Automatic** (the default) removes the choice and
+moves nothing.
+
 A start on another host mints a new token for Control, which revokes the one
 the running Control holds. When the session there does not start, the running
 Control gets its token back, so a failed move costs it nothing. A host that

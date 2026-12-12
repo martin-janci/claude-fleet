@@ -435,7 +435,10 @@ Index by area (names only; see the reference for details):
   version and Control features, every finding `checked` or `inferred`),
   `control_auto_continue` (Control's auto-continue, run by the fleet:
   `status` for the countdown, `cancel`, `take` for Send now; Control itself
-  may only read it).
+  may only read it), `operator_login` (Control's login chosen by hand:
+  `list` the logins it can take, `set` a host and login, which restarts
+  Control there, or `auto` to let fleet choose; Control itself may only
+  list).
 - **Sharing & ownership** (multi-user M1) — `review_request` ("Ask for
   review…": share a session you own with a colleague and put the ask in
   their Inbox; [review-notes.md](review-notes.md)), `session_share` (give one

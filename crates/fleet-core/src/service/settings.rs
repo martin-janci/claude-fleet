@@ -15,7 +15,7 @@
 //! Never registered, so never described or shown: secrets and key material
 //! (`mcp.token`, `hub.tls_key`, `hub.tls_cert`, `operator.token_sha`,
 //! `hub.client_plaintext_token`), internal state that is not a setting
-//! (`operator.session`, `operator.host`, `fleet.id`), and `ui.quick_replies`,
+//! (`operator.session`, `operator.host`, `operator.login`, `fleet.id`), and `ui.quick_replies`,
 //! a list with its own tool (`never_registered_keys_stay_out`).
 
 use crate::ipc_error::{codes, IpcError};
@@ -3933,6 +3933,7 @@ mod tests {
             crate::service::operator::SETTING_OPERATOR_TOKEN_SHA,
             crate::service::operator::SETTING_OPERATOR_SESSION,
             crate::service::operator::SETTING_OPERATOR_HOST,
+            crate::service::operator_login::SETTING_OPERATOR_LOGIN,
             crate::service::address::FLEET_ID_KEY,
             crate::service::quick_replies::SETTING_KEY,
             "hub.client_plaintext_token",

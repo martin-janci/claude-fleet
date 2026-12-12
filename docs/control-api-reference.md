@@ -573,6 +573,14 @@ Access: the master, a paired device or a per-host token · deadline 900 s.
 
 Parameters (* required): `base_branch`, `confirm_nonce`, `host_alias`*, `name`*, `new_worktree`, `project_id`*, `start_command`, `worktree_id`
 
+### `operator_login`
+
+The login Control runs under, chosen by hand: action list (the choice, where it runs, the logins it can take), set (host_alias + profile, empty = the host's own: restarts Control there) or auto (fleet chooses again). Not for Control itself.
+
+Access: the master or a paired device; not a per-host token · deadline 300 s.
+
+Parameters (* required): `action`*, `host_alias`, `profile`
+
 ### `operator_status`
 
 Whether the UX agent can work, and why not: absent|lost|no_mcp|token_revoked|no_host|host_down; fallback: where ensure_operator moves it.
@@ -1777,6 +1785,7 @@ Frontend commands registered in `src/lib.rs`:
 - `commands::operator::ensure_operator`
 - `commands::operator::operator_status`
 - `commands::operator::control_auto_continue`
+- `commands::operator::operator_login`
 - `commands::operator::control_route_propose`
 - `commands::operator::control_route_follow`
 - `commands::hub::hub_status`
