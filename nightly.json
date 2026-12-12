@@ -1,16 +1,21 @@
 {
   "schema": 1,
   "track": "nightly",
-  "sequence": 174,
-  "generated_at": "2026-12-09T23:12:32Z",
-  "expires_at": "2026-12-23T23:12:32Z",
-  "current": "0.6.5-dev.719.desktop.gcb71a64",
-  "recommended": "0.6.5-dev.719.desktop.gcb71a64",
+  "sequence": 175,
+  "generated_at": "2026-12-12T16:26:43Z",
+  "expires_at": "2026-12-26T16:26:43Z",
+  "current": "0.6.5-dev.722.desktop.gfa5ae6e",
+  "recommended": "0.6.5-dev.722.desktop.gfa5ae6e",
   "minimum_supported": {},
   "mandatory": [],
   "rollback": null,
   "withdrawn": [],
   "releases": [
+    {
+      "version": "0.6.5-dev.722.desktop.gfa5ae6e",
+      "manifest": "https://github.com/martin-janci/claude-fleet/releases/download/v0.6.5-dev.722.desktop.gfa5ae6e/release-manifest.json",
+      "manifest_sha256": "0b1219508307e54c5d79d266c60e9ad7f2a3d49018b21608227eaddc211ce8b9"
+    },
     {
       "version": "0.6.5-dev.719.desktop.gcb71a64",
       "manifest": "https://github.com/martin-janci/claude-fleet/releases/download/v0.6.5-dev.719.desktop.gcb71a64/release-manifest.json",
@@ -178,11 +183,6 @@
           "manifest_sha256": "0647e829c0c41295ae52d7ef49aaeced5d0e110b9163a867cc8492436e241e4a"
         }
       ]
-    },
-    {
-      "version": "0.6.5-dev.406.desktop.g38b761e",
-      "manifest": "https://github.com/martin-janci/claude-fleet/releases/download/v0.6.5-dev.406.desktop.g38b761e/release-manifest.json",
-      "manifest_sha256": "45d2a46ec08b8bd3c5ceb0d69abe158052e420aa875028da34af8636fb50558f"
     }
   ],
   "next_keys": []
