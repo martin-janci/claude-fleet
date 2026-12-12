@@ -3582,6 +3582,25 @@ fn routed_mutation_cases_but_the_catalog() -> Vec<Case> {
             }),
         ),
         (
+            "operator_login",
+            "operator_login",
+            json!({ "action": "set", "host_alias": "mac", "profile": "work" }),
+            r#"{"pinned":{"host_alias":"mac","profile":"work"},"current":null,"choices":[],"unavailable":[]}"#,
+            Box::new(|b, s, h| {
+                block_on(commands::operator::routed::operator_login(
+                    b,
+                    s,
+                    h,
+                    fleet_core::service::operator_login::OperatorLoginArgs {
+                        action: "set".into(),
+                        host_alias: Some("mac".into()),
+                        profile: Some("work".into()),
+                    },
+                ))
+                .map(|_| ())
+            }),
+        ),
+        (
             "control_route_follow",
             "control_route",
             json!({ "action": "follow", "run_id": 7, "chosen": "m3" }),

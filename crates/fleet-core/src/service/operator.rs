@@ -1075,6 +1075,11 @@ pub struct OperatorStatus {
     /// hub from before the field does not report it.
     #[serde(default)]
     pub account: Option<crate::service::operator_account::OperatorAccount>,
+    /// The host and login a person chose for Control (`operator_login`);
+    /// `null` = Automatic. Defaulted on read: a hub from before the field
+    /// always chose by itself.
+    #[serde(default)]
+    pub pinned: Option<crate::service::operator_login::PinnedLogin>,
 }
 
 fn default_operator_host() -> String {
@@ -1119,7 +1124,6 @@ pub(crate) fn operator_status_with(
     local_enabled: bool,
 ) -> Result<OperatorStatus, IpcError> {
     let s = lock(store)?;
-    let host = read_operator_host(&s);
     let hosts = s
         .list_hosts()
         .map_err(|e| IpcError::new(codes::E_SQLITE, format!("list hosts: {e}")))?;
@@ -1130,6 +1134,14 @@ pub(crate) fn operator_status_with(
             local_enabled,
         )
     };
+    // A host a person chose is where a birth lands while it is usable
+    // (`ensure_operator_with`), so it is the home reported too.
+    let pinned = crate::service::operator_login::pinned(&s);
+    let host = pinned
+        .as_ref()
+        .map(|p| p.host_alias.clone())
+        .filter(|h| usable(h))
+        .unwrap_or_else(|| read_operator_host(&s));
     let now = crate::store::now_unix();
     let account_of = |row: &SessionRow| crate::service::operator_account::account_of(&s, row, now);
     let blocked =
@@ -1140,6 +1152,7 @@ pub(crate) fn operator_status_with(
             blocked: Some(why.to_string()),
             host: host.clone(),
             fallback,
+            pinned: pinned.clone(),
         };
     // Where "it is not there" is the answer, say WHY it is not there, and
     // whether a press can help. The operator is born on `host` while that is
@@ -1222,6 +1235,7 @@ pub(crate) fn operator_status_with(
         blocked: None,
         host,
         fallback: None,
+        pinned,
     })
 }
 
@@ -1453,6 +1467,16 @@ pub(crate) async fn ensure_operator_with(
             .filter(|p| {
                 Some(p.as_str()) != stranded.as_deref()
                     && home_usable(hosts.iter().find(|h| h.alias == *p), p, local_enabled)
+            })
+            // A host a person chose for Control (`operator_login`), while
+            // it can take it; else the configured home.
+            .or_else(|| {
+                crate::service::operator_login::pinned(&s)
+                    .map(|p| p.host_alias)
+                    .filter(|p| {
+                        Some(p.as_str()) != stranded.as_deref()
+                            && home_usable(hosts.iter().find(|h| h.alias == *p), p, local_enabled)
+                    })
             })
             .unwrap_or_else(|| read_operator_host(&s));
         let Some(home) = pick_operator_home(&hosts, &preferred, local_enabled, stranded.as_deref())

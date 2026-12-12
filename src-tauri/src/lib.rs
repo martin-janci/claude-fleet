@@ -841,6 +841,7 @@ pub fn run() {
             commands::operator::ensure_operator,
             commands::operator::operator_status,
             commands::operator::control_auto_continue,
+            commands::operator::operator_login,
             commands::operator::control_route_propose,
             commands::operator::control_route_follow,
             commands::hub::hub_status,

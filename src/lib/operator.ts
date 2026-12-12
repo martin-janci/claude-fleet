@@ -43,6 +43,42 @@ export interface OperatorStatus {
    * the field.
    */
   account?: OperatorAccount | null;
+  /**
+   * The host and login a person chose for Control (`operator_login`); null =
+   * Automatic. Absent from a hub older than the field, which always chose.
+   */
+  pinned?: PinnedLogin | null;
+}
+
+/** A host and a login on it; `profile` null = the host's own login. */
+export interface PinnedLogin {
+  host_alias: string;
+  profile: string | null;
+}
+
+/** A login Control can be moved to (`placement::Candidate`). */
+export interface LoginChoice {
+  host_alias: string;
+  profile: string | null;
+  account_uuid: string;
+  email?: string | null;
+  used_pct?: number | null;
+}
+
+/** A login it cannot take now, and why (`placement::Excluded`). */
+export interface LoginUnavailable {
+  host_alias: string;
+  profile: string | null;
+  host: boolean;
+  why: string;
+}
+
+/** `operator_login`'s answer. */
+export interface OperatorLoginView {
+  pinned: PinnedLogin | null;
+  current: OperatorAccount | null;
+  choices: LoginChoice[];
+  unavailable: LoginUnavailable[];
 }
 
 /** Control's own account, as `operator_status` reports it. */
@@ -95,6 +131,8 @@ export const operatorHost: Writable<string> = writable('local');
 export const operatorFallback: Writable<string | null> = writable(null);
 /** Control's own account as the last status call said (control review F7). */
 export const operatorAccount: Writable<OperatorAccount | null> = writable(null);
+/** The login a person chose for Control; null = Automatic (fleet chooses). */
+export const operatorPinned: Writable<PinnedLogin | null> = writable(null);
 /**
  * Why the last press of the panel's `lost` button did nothing, shown under
  * the button; null when it worked or was never pressed. The button used to
@@ -238,6 +276,7 @@ export async function refreshOperator(): Promise<void> {
   operatorHost.set(r.value.host ?? 'local');
   operatorFallback.set(r.value.fallback ?? null);
   operatorAccount.set(r.value.account ?? null);
+  operatorPinned.set(r.value.pinned ?? null);
   operatorState.set(r.value.ready ? 'ready' : (r.value.blocked ?? 'absent'));
 }
 
@@ -398,4 +437,43 @@ export async function askAgent(text: string): Promise<boolean> {
   if (!row) return false;
   insertIntoComposer(row.id, text);
   return true;
+}
+
+/** PURE: a login in words: "mac · work" or "mac · own login". */
+export function loginLabel(l: { host_alias: string; profile: string | null }): string {
+  return `${l.host_alias} · ${l.profile ?? 'own login'}`;
+}
+
+/** PURE: the same login. */
+export function sameLogin(
+  a: { host_alias: string; profile: string | null } | null | undefined,
+  b: { host_alias: string; profile: string | null } | null | undefined,
+): boolean {
+  return !!a && !!b && a.host_alias === b.host_alias && (a.profile ?? null) === (b.profile ?? null);
+}
+
+/**
+ * Control's login, chosen by hand (Martin, 2026-12-12): the choice, where it
+ * runs, and the logins it could take. A hub without the tool answers an
+ * error, which the picker shows.
+ */
+export function listOperatorLogins() {
+  return invokeCmd<OperatorLoginView>('operator_login', { action: 'list' });
+}
+
+/**
+ * Pin Control to `login` (restarts it there; same conversation on its own
+ * host), or `null` for Automatic (moves nothing). Reads status again after.
+ */
+export async function chooseOperatorLogin(login: PinnedLogin | null) {
+  const r = login
+    ? await invokeCmd<OperatorLoginView>('operator_login', {
+        action: 'set',
+        hostAlias: login.host_alias,
+        profile: login.profile ?? '',
+      })
+    : await invokeCmd<OperatorLoginView>('operator_login', { action: 'auto' });
+  if (r.ok) operatorPinned.set(r.value?.pinned ?? null);
+  await refreshOperator();
+  return r;
 }

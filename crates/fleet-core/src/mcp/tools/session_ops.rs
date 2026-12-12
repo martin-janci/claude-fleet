@@ -1258,6 +1258,36 @@ impl FleetTools {
         ok_json(&v)
     }
 
+    #[tool(
+        description = "The login Control runs under, chosen by hand: action list (the choice, where it runs, the logins it can take), set (host_alias + profile, empty = the host's own: restarts Control there) or auto (fleet chooses again). Not for Control itself."
+    )]
+    pub(super) async fn operator_login(
+        &self,
+        Extension(caller): Extension<Caller>,
+        Parameters(args): Parameters<crate::service::operator_login::OperatorLoginArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        audit("operator_login", &args.action);
+        // Where Control runs and under whose account: Control may read it;
+        // choosing restarts it under the owner's logins, the fleet admin's
+        // alone, as `ensure_operator` (review w44-3).
+        if !caller.is_control_or_owner() {
+            return Err(to_mcp_err(crate::ipc_error::IpcError::new(
+                crate::ipc_error::codes::E_FORBIDDEN,
+                "Control's login is Control's and its owner's",
+            )));
+        }
+        if args.action != "list" && !caller.is_master_or_fleet_admin_device() {
+            return Err(to_mcp_err(crate::ipc_error::IpcError::new(
+                crate::ipc_error::codes::E_FORBIDDEN,
+                "Control's login is chosen by the fleet's admin",
+            )));
+        }
+        let v = crate::service::operator_login::act(&self.store, &self.ssh, &args)
+            .await
+            .map_err(to_mcp_err)?;
+        ok_json(&v)
+    }
+
     // ── Orchestration (Wave 3 Track E) ───────────────────────────────────
 
     /// The person gate on a batch restore (multi-user M1, T7): plan it, put

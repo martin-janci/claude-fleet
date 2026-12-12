@@ -16,7 +16,9 @@
 
   ⌘E opens Control and ⌘⇧T puts Today on the right (control.ts). The old
   header's Chat and Today tabs are gone: the chat is the page, Today is a
-  view. Overview, Restart and the Control settings stay in the chat header.
+  view. Overview, Login, Restart and the Control settings stay in the chat
+  header. Login (Martin, 2026-12-12) picks the host and account Control signs
+  in with (`ControlLoginPicker`); Automatic is the default.
 
   Restart (Martin, 2026-12-09: "a way to restart Control by hand") is the
   panel's `lost` recovery offered at any time: a Control that still looks
@@ -26,6 +28,7 @@
 -->
 <script lang="ts">
   import AgentPanel from './AgentPanel.svelte';
+  import ControlLoginPicker from './ControlLoginPicker.svelte';
   import ControlViewsPanel from './ControlViewsPanel.svelte';
   import ControlThreads from './ControlThreads.svelte';
   import Resizer from './Resizer.svelte';
@@ -129,6 +132,7 @@
         onclick={() => selectView('today')}>Overview</button
       >
       {#if $operatorSession}
+        <ControlLoginPicker />
         {#if confirmingRestart}
           <span class="sub" data-testid="control-restart-ask">Restart Control? Its conversation continues.</span>
           <button

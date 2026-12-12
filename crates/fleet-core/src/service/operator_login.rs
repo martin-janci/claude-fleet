@@ -1,0 +1,340 @@
+//! The login Control runs under, chosen by hand (Martin, 2026-12-12:
+//! "I want to choose by hand where the fleet operator signs in, or which
+//! account").
+//!
+//! By default fleet chooses ([`operator_account`]): a Control born on a
+//! host takes the best signed-in login with headroom there, and one whose
+//! account runs out is resumed under another. A person can instead pin a
+//! host and a login ([`SETTING_OPERATOR_LOGIN`]):
+//!
+//! * **Choosing** one ([`set`]) restarts Control under it at once: on its
+//!   own host by `restart_session { profile }`, which resumes the same
+//!   conversation; on another host by the operator move. Control gets a
+//!   `[fleet]` note saying where it now runs.
+//! * **Births** (a press of the panel, `auto_restore`) land on the pinned
+//!   host under the pinned login while that host can take Control; when it
+//!   cannot, fleet's own choice stands in, so a pin never leaves the fleet
+//!   without Control.
+//! * **At its limit** a pinned Control stays where it is: the automatic
+//!   switch (`control.switch_at_limit`) only moves a Control fleet placed.
+//!   The panel says "Paused · limit" as before; choosing another login, or
+//!   Automatic, is the way on.
+//! * **Automatic** ([`clear`]) removes the pin and moves nothing: fleet's
+//!   choice applies from the next birth or switch.
+//!
+//! [`operator_account`]: crate::service::operator_account
+
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+
+use crate::ipc_error::{codes, lock, IpcError};
+use crate::service::operator_account::{OperatorAccount, SwitchExec};
+use crate::service::placement::{Candidate, Excluded, Want};
+use crate::store::Store;
+
+/// `settings` key holding the pinned login as JSON (`{"host_alias": "mac",
+/// "profile": "work"}`, `profile` `null` for the host's own). Unset = fleet
+/// chooses. Internal state written only by [`set`] / [`clear`], never
+/// registered as a setting.
+pub const SETTING_OPERATOR_LOGIN: &str = "operator.login";
+
+/// A host and a login on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct PinnedLogin {
+    pub host_alias: String,
+    /// The login profile; `null` = the host's own login.
+    #[serde(default)]
+    pub profile: Option<String>,
+}
+
+/// The pinned login, if a person chose one. A value that does not parse
+/// reads as none: fleet chooses.
+pub fn pinned(s: &Store) -> Option<PinnedLogin> {
+    let raw = s.get_setting(SETTING_OPERATOR_LOGIN).ok().flatten()?;
+    serde_json::from_str::<PinnedLogin>(&raw)
+        .ok()
+        .filter(|p| !p.host_alias.trim().is_empty())
+}
+
+/// What the clients show: the choice, where Control runs now, and the
+/// logins it could run under.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OperatorLoginView {
+    /// The login a person chose; `null` = Automatic (fleet chooses).
+    pub pinned: Option<PinnedLogin>,
+    /// Where Control runs now; `null` without a session.
+    pub current: Option<OperatorAccount>,
+    /// Logins Control can be moved to, best first (`suggest_placement`'s
+    /// ranking, on hosts Control may live on).
+    pub choices: Vec<Candidate>,
+    /// Logins it cannot take now, and why (at the limit, signed out,
+    /// forbidden for Control's project, host down).
+    pub unavailable: Vec<Excluded>,
+}
+
+/// The clients' tool's arguments.
+#[derive(Debug, Clone, Serialize, Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars", rename = "OperatorLoginParams")]
+pub struct OperatorLoginArgs {
+    /// list (the choice and the logins), set (pin host_alias + profile and
+    /// restart Control under it) or auto (fleet chooses again).
+    pub action: String,
+    /// set: the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_alias: Option<String>,
+    /// set: the login profile; empty or absent = the host's own login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+}
+
+/// PURE: whether Control may be homed on `alias` by a person's choice: a
+/// host it could be born on (`operator::home_usable`) that belongs to no
+/// org (its token is fleet-wide), or `local`.
+fn may_home(hosts: &[crate::store::HostRow], alias: &str, local_enabled: bool) -> bool {
+    let row = hosts.iter().find(|h| h.alias == alias);
+    crate::service::operator::home_usable(row, alias, local_enabled)
+        && row.is_none_or(|h| h.org_id.is_none())
+}
+
+/// [`list`] with `local_enabled` injected.
+pub(crate) fn list_with(
+    s: &Store,
+    local_enabled: bool,
+    now: i64,
+) -> Result<OperatorLoginView, IpcError> {
+    let row = crate::service::operator::operator_ref(s)
+        .and_then(|r| s.get_session(&r.tmux_name, &r.host_alias).ok().flatten());
+    let current = row
+        .as_ref()
+        .and_then(|r| crate::service::operator_account::account_of(s, r, now));
+    let want = Want {
+        model: row
+            .as_ref()
+            .and_then(|r| s.session_launch(r.id).ok())
+            .and_then(|(m, _, _)| m),
+        ..Default::default()
+    };
+    let placement = crate::service::placement::suggest_with(
+        s,
+        crate::service::operator_account::operator_project_id(s, row.as_ref()),
+        &want,
+        local_enabled,
+        now,
+    )?;
+    let hosts = s
+        .list_hosts()
+        .map_err(|e| IpcError::new(codes::E_SQLITE, format!("list hosts: {e}")))?;
+    let (choices, mut away): (Vec<Candidate>, Vec<Candidate>) = placement
+        .candidates
+        .into_iter()
+        .partition(|c| may_home(&hosts, &c.host_alias, local_enabled));
+    let mut unavailable = placement.excluded;
+    unavailable.extend(away.drain(..).map(|c| Excluded {
+        why: "Control does not run on a host that belongs to an org".into(),
+        host_alias: c.host_alias,
+        profile: c.profile,
+        host: false,
+    }));
+    Ok(OperatorLoginView {
+        pinned: pinned(s),
+        current,
+        choices,
+        unavailable,
+    })
+}
+
+/// `operator_login list`.
+pub fn list(store: &Mutex<Store>) -> Result<OperatorLoginView, IpcError> {
+    let s = lock(store)?;
+    list_with(
+        &s,
+        crate::service::hub::local_host_enabled(),
+        crate::store::now_unix(),
+    )
+}
+
+/// `operator_login auto`: fleet chooses again. Nothing is restarted.
+pub fn clear(store: &Mutex<Store>) -> Result<OperatorLoginView, IpcError> {
+    {
+        let s = lock(store)?;
+        s.delete_setting(SETTING_OPERATOR_LOGIN)
+            .map_err(|e| IpcError::new(codes::E_SQLITE, format!("clear Control's login: {e}")))?;
+    }
+    list(store)
+}
+
+/// PURE: the note Control gets after a person moved it.
+pub fn moved_note(host: &str, profile: Option<&str>, moved_host: bool) -> String {
+    let login = match profile {
+        Some(p) => format!("login profile {p}"),
+        None => "the host's own login".to_string(),
+    };
+    if moved_host {
+        format!(
+            "[fleet] The person chose where you run: you were started again on {host} under \
+             {login}. Your earlier conversation stays on the host you left. Check what you \
+             were following (fleet_status, your missions), then carry on."
+        )
+    } else {
+        format!(
+            "[fleet] The person chose where you run: you were resumed on {host} under {login}. \
+             It is the same conversation: carry on."
+        )
+    }
+}
+
+/// What [`set`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Applied {
+    /// Control already ran there, or has no session yet (its next birth
+    /// lands there).
+    Stored,
+    /// Restarted under the login on its own host.
+    Restarted,
+    /// Started on the chosen host, leaving the old one.
+    Moved,
+}
+
+/// `operator_login set` with the side effects injected: validate the
+/// choice, store it, and restart or move a live Control onto it.
+pub async fn set_with(
+    store: &Mutex<Store>,
+    exec: &dyn SwitchExec,
+    host_alias: &str,
+    profile: Option<&str>,
+    local_enabled: bool,
+    now: i64,
+) -> Result<Applied, IpcError> {
+    let host_alias = host_alias.trim();
+    crate::validate::host_alias_syntax(host_alias)?;
+    let profile = profile.map(str::trim).filter(|p| !p.is_empty());
+    if let Some(p) = profile {
+        crate::validate::claude_profile(p)?;
+    }
+    let pin = PinnedLogin {
+        host_alias: host_alias.to_string(),
+        profile: profile.map(str::to_string),
+    };
+    // Where Control runs now: its row's host, tmux name and login.
+    let live = {
+        let s = lock(store)?;
+        let hosts = s
+            .list_hosts()
+            .map_err(|e| IpcError::new(codes::E_SQLITE, format!("list hosts: {e}")))?;
+        if !may_home(&hosts, host_alias, local_enabled) {
+            return Err(IpcError::new(
+                codes::E_INVALID_STATE,
+                format!(
+                    "Control cannot run on {host_alias}: the host must be reachable and \
+                     belong to no org"
+                ),
+            ));
+        }
+        // The login must be one Control could start under now: signed in,
+        // with headroom, not forbidden for Control's project.
+        let view = list_with(&s, local_enabled, now)?;
+        let offered = view
+            .choices
+            .iter()
+            .any(|c| c.host_alias == pin.host_alias && c.profile == pin.profile);
+        if !offered {
+            let why = view
+                .unavailable
+                .iter()
+                .find(|x| x.host_alias == pin.host_alias && (x.host || x.profile == pin.profile))
+                .map(|x| x.why.clone())
+                .unwrap_or_else(|| "it is not signed in there".to_string());
+            let login = profile.map_or("its own login".to_string(), |p| format!("login {p}"));
+            return Err(IpcError::new(
+                codes::E_INVALID_STATE,
+                format!("Control cannot run on {host_alias} under {login}: {why}"),
+            ));
+        }
+        s.set_setting(
+            SETTING_OPERATOR_LOGIN,
+            &serde_json::to_string(&pin)
+                .map_err(|e| IpcError::new(codes::E_INTERNAL, format!("Control's login: {e}")))?,
+        )
+        .map_err(|e| IpcError::new(codes::E_SQLITE, format!("store Control's login: {e}")))?;
+        crate::service::operator::operator_ref(&s)
+            .and_then(|r| s.get_session(&r.tmux_name, &r.host_alias).ok().flatten())
+            .filter(|row| row.status != "killed")
+            .map(|row| {
+                let current = s.session_launch(row.id).ok().and_then(|(_, _, p)| p);
+                (row, current)
+            })
+    };
+    let Some((row, current)) = live else {
+        return Ok(Applied::Stored);
+    };
+    let same_host = row.host_alias == pin.host_alias;
+    if same_host && current == pin.profile && row.lost_at.is_none() {
+        return Ok(Applied::Stored);
+    }
+    let (id, applied) = if same_host {
+        let id = exec
+            .restart(
+                &row.host_alias,
+                &row.tmux_name,
+                pin.profile.as_deref().unwrap_or(""),
+            )
+            .await?;
+        (id, Applied::Restarted)
+    } else {
+        let moved = exec
+            .move_to(&pin.host_alias, pin.profile.as_deref(), &row.host_alias)
+            .await?;
+        (moved.id, Applied::Moved)
+    };
+    let note = moved_note(
+        &pin.host_alias,
+        pin.profile.as_deref(),
+        applied == Applied::Moved,
+    );
+    if let Err(e) = exec.queue_note(id, note).await {
+        tracing::warn!(error = %e.message, "[operator-login] note not queued");
+    }
+    tracing::info!(host = %pin.host_alias, "[operator-login] Control moved to the login a person chose");
+    Ok(applied)
+}
+
+/// `operator_login`: list, set or auto.
+pub async fn act(
+    store: &Arc<Mutex<Store>>,
+    ssh: &Arc<crate::ssh::SshClient>,
+    args: &OperatorLoginArgs,
+) -> Result<OperatorLoginView, IpcError> {
+    match args.action.as_str() {
+        "list" => list(store),
+        "auto" => clear(store),
+        "set" => {
+            let Some(host) = args.host_alias.as_deref() else {
+                return Err(IpcError::new(codes::E_VALIDATE, "set needs host_alias"));
+            };
+            let exec = crate::service::operator_account::RealSwitchExec {
+                store: Arc::clone(store),
+                ssh: Arc::clone(ssh),
+            };
+            set_with(
+                store,
+                &exec,
+                host,
+                args.profile.as_deref(),
+                crate::service::hub::local_host_enabled(),
+                crate::store::now_unix(),
+            )
+            .await?;
+            list(store)
+        }
+        other => Err(IpcError::new(
+            codes::E_VALIDATE,
+            format!("unknown action {other:?}: list, set or auto"),
+        )),
+    }
+}
+
+#[cfg(test)]
+#[path = "operator_login_tests.rs"]
+mod tests;

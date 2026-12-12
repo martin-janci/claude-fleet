@@ -1016,6 +1016,13 @@ pub const TOOL_POLICIES: &[ToolPolicy] = &[
         confirm: false,
         deadline: Deadline::Quick,
     },
+    ToolPolicy {
+        name: "operator_login",
+        access: Access::Client,
+        readonly: false,
+        confirm: false,
+        deadline: Deadline::Lifecycle,
+    },
     // lifecycle.rs
     // Opens or closes a shell beside a session (step 5.3): never the agent.
     ToolPolicy {
@@ -1897,6 +1904,7 @@ pub const QUIET_ACTIONS: &[(&str, &[&str])] = &[
     ("routines", &["list", "get", "failing", "budget", "runs"]),
     ("debug_devices", &["list"]),
     ("control_auto_continue", &["status"]),
+    ("operator_login", &["list"]),
 ];
 
 /// Whether `action` of `tool` only reads, on [`READ_ACTIONS`] or
@@ -2274,6 +2282,8 @@ pub const NOT_FOR_HOST_TOKENS: &[&str] = &[
     // fleet admin's (review w44-3).
     "ensure_operator",
     "operator_status",
+    // Choosing Control's login, and the logins it could take: the same.
+    "operator_login",
 ];
 
 // --- legacy name lists -------------------------------------------------------

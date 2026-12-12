@@ -233,6 +233,7 @@
     "narrow_org_share",
     "new_bg_session",
     "new_session",
+    "operator_login",
     "operator_status",
     "org_member_grants",
     "org_rule_preview",

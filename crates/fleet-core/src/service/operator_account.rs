@@ -23,6 +23,8 @@
 //!   `account_switched` / `account_switch_failed`. A switch is tried at
 //!   most every [`RETRY_AFTER_SECS`], and one that keeps failing less and
 //!   less often, up to once a day (the count is read from the timeline).
+//! * **By hand.** A login a person chose (`operator_login`) wins at birth
+//!   and is never switched away from.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -238,12 +240,24 @@ pub fn birth_profile(s: &Store, host: &str, now: i64) -> Option<String> {
         now,
     )
     .ok()?;
+    // The login a person chose on this host, while it can take Control
+    // (`operator_login`); else fleet's own choice.
+    let pin = crate::service::operator_login::pinned(s).filter(|p| p.host_alias == host);
+    if let Some(pin) = pin {
+        let ok = placement
+            .candidates
+            .iter()
+            .any(|c| c.host_alias == host && c.profile == pin.profile);
+        if ok {
+            return pin.profile;
+        }
+    }
     pick_birth_profile(host, previous.as_ref().map(|p| p.as_deref()), &placement)
 }
 
 /// The project Control's session starts under (`fleet/operator`): `row`'s,
 /// else the stored system project, else none yet.
-fn operator_project_id(s: &Store, row: Option<&SessionRow>) -> Option<i64> {
+pub(crate) fn operator_project_id(s: &Store, row: Option<&SessionRow>) -> Option<i64> {
     row.and_then(|r| r.project_id).or_else(|| {
         s.list_projects().ok()?.into_iter().find_map(|p| {
             (p.owner == crate::service::operator::OPERATOR_OWNER
@@ -372,9 +386,11 @@ struct Planned {
 }
 
 fn plan(s: &Store, now: i64) -> Option<Planned> {
+    // A login a person chose (`operator_login`) is kept, at its limit too.
     if !settings::get_bool(s, settings::CONTROL_SWITCH_AT_LIMIT)
         || !crate::service::decide::owns_the_fleet(s)
         || crate::service::loops::paused(s)
+        || crate::service::operator_login::pinned(s).is_some()
     {
         return None;
     }
