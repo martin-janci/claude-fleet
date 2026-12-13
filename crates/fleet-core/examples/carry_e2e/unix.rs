@@ -785,7 +785,13 @@ fn scenario(c: &mut Ctx, env: &Env, s: &Scenario) -> ScenarioLeftovers {
         o.status.success(),
         err(&o),
     );
-    let o = c.remote(&mv::target_prep_script(&cwd, &state.head, "feat", &id));
+    let o = c.remote(&mv::target_prep_script(
+        &cwd,
+        &state.head,
+        "feat",
+        &id,
+        None,
+    ));
     let prep = mv::parse_target_prep(&text(&o), &id);
     c.check(
         "prep: target at the source HEAD (unpushed commits arrived)",

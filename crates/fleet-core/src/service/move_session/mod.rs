@@ -872,9 +872,21 @@ pub fn parse_target_prep(stdout: &str, claude_id: &str) -> Result<TargetPrep, Ip
         path: parts[2].to_string(),
         existing: parts[3].trim().parse().unwrap_or(-1),
     };
+    // Under `~/.claude/projects` or a login profile's own projects dir
+    // (`target_prep_script`), and nowhere else.
     let suffix = format!("/.claude/projects/{}/{claude_id}.jsonl", prep.encoded_dir);
+    let segs: Vec<&str> = prep.path.split('/').collect();
+    let file = format!("{claude_id}.jsonl");
+    let under_profile = !segs.contains(&"..")
+        && matches!(
+            segs.as_slice(),
+            [.., ".claude-profiles", name, "projects", enc, f]
+                if crate::validate::claude_profile(name).is_ok()
+                    && *enc == prep.encoded_dir
+                    && *f == file
+        );
     if !prep.path.starts_with('/')
-        || !prep.path.ends_with(&suffix)
+        || !(prep.path.ends_with(&suffix) || under_profile)
         || prep.encoded_dir.is_empty()
         || !prep
             .encoded_dir
@@ -1009,6 +1021,9 @@ printf '%s\036%s\036%s\036%s\036%s\036%s\036%s' "$wt" "$porcelain" "$head" "$cur
 
 /// Locate the source transcript: prints `<bytes>\t<mtime secs>\t<path>`
 /// (mtime via GNU `stat -c %Y`, else BSD `stat -f %m`; empty if neither).
+/// Without a stored path it searches `~/.claude/projects` and every login
+/// profile's own `~/.claude-profiles/<name>/projects` (a session run under a
+/// profile whose `projects` is a real directory writes there).
 pub fn locate_script(stored_path: Option<&str>, claude_id: &str) -> String {
     format!(
         r#"# cf-move:locate
@@ -1018,7 +1033,7 @@ sp={sp}
 f=''
 if [ -n "$sp" ] && [ -f "$sp" ]; then f="$sp"; fi
 if [ -z "$f" ]; then
-  for c in "$HOME"/.claude/projects/*/"$id".jsonl; do
+  for c in "$HOME"/.claude/projects/*/"$id".jsonl "$HOME"/.claude-profiles/*/projects/*/"$id".jsonl; do
     if [ -f "$c" ]; then f="$c"; break; fi
   done
 fi
@@ -1183,7 +1198,21 @@ exit 0
 /// it moved away from that host — so it gets the apply's own
 /// [`carry::TARGET_DIRTY`] sentinel and its truthful message, not
 /// "reconcile the branch".
-pub fn target_prep_script(cwd: &str, want_head: &str, branch: &str, claude_id: &str) -> String {
+///
+/// The project dir is under `~/.claude/projects`, unless the session resumes
+/// under a login `profile` whose `~/.claude-profiles/<name>/projects` is a
+/// real directory (not the usual link back to `~/.claude/projects`): Claude
+/// run with that `CLAUDE_CONFIG_DIR` reads its transcripts there, so a copy
+/// left in `~/.claude/projects` would not be found by `--resume`. A profile
+/// name that fails [`crate::validate::claude_profile`] is ignored.
+pub fn target_prep_script(
+    cwd: &str,
+    want_head: &str,
+    branch: &str,
+    claude_id: &str,
+    profile: Option<&str>,
+) -> String {
+    let profile = profile.filter(|p| crate::validate::claude_profile(p).is_ok());
     format!(
         r#"# cf-move:prep
 set +e
@@ -1191,6 +1220,7 @@ cwd={cwd}
 want={want}
 br={br}
 id={id}
+prof={prof}
 cd -- "$cwd" 2>/dev/null || {{ printf '{NO_CWD}\n' >&2; exit 3; }}
 git fetch -q origin "+refs/heads/$br:refs/remotes/origin/$br" >/dev/null 2>&1
 h=$(git rev-parse HEAD 2>/dev/null)
@@ -1206,7 +1236,10 @@ fi
 h=$(git rev-parse HEAD 2>/dev/null)
 p=$(pwd -P)
 enc=$(printf '%s' "$p" | sed 's/[^A-Za-z0-9]/-/g')
-d="$HOME/.claude/projects/$enc"
+root="$HOME/.claude/projects"
+pr="$HOME/.claude-profiles/$prof/projects"
+if [ -n "$prof" ] && [ -d "$pr" ] && [ ! -L "$pr" ]; then root="$pr"; fi
+d="$root/$enc"
 mkdir -p -- "$d" || exit 7
 f="$d/$id.jsonl"
 if [ -f "$f" ]; then n=$(wc -c < "$f" | tr -d ' '); else n=-1; fi
@@ -1217,6 +1250,7 @@ printf '%s\t%s\t%s\t%s\n' "$h" "$enc" "$f" "$n"
         want = quote(want_head),
         br = quote(branch),
         id = quote(claude_id),
+        prof = quote(profile.unwrap_or("")),
         status = carry::STATUS_PORCELAIN,
         TARGET_DIRTY = carry::TARGET_DIRTY,
         OUT_MARKER = carry::OUT_MARKER,
@@ -3217,7 +3251,13 @@ async fn move_session_inner(
     let out = sh(
         ssh,
         &target,
-        &target_prep_script(&cwd, &state.head, &snap.branch, &id),
+        &target_prep_script(
+            &cwd,
+            &state.head,
+            &snap.branch,
+            &id,
+            snap.launch.profile.as_deref(),
+        ),
         GIT_TIMEOUT,
     )
     .await
@@ -8277,6 +8317,7 @@ mod tests {
                     want,
                     "feat",
                     SID,
+                    None,
                 ))
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -8892,7 +8933,9 @@ mod tests {
         let l = locate_script(Some(evil), SID);
         assert!(l.contains("sp='x'\\''; rm -rf / #'"));
         assert!(read_script(evil, 10).contains("head -c 10 -- 'x'\\''; rm -rf / #'"));
-        let p = target_prep_script(evil, evil, evil, SID);
+        let p = target_prep_script(evil, evil, evil, SID, Some(evil));
+        // A profile name that fails validation never reaches the script.
+        assert!(p.contains("prof=''"), "{p}");
         assert!(p.contains("cwd='x'\\''; rm -rf / #'"));
         assert!(p.contains("want='x'\\''; rm -rf / #'"));
         assert!(
@@ -8943,6 +8986,104 @@ mod tests {
             .unwrap();
         assert_eq!(out.status.code(), Some(4));
         assert!(String::from_utf8_lossy(&out.stderr).contains(NO_TRANSCRIPT));
+    }
+
+    /// A session run under a login profile whose `projects` is a real
+    /// directory (2026-12-13: `tech_chuck` on apollo) keeps its transcript
+    /// there: the source lookup finds it, and the target copy goes there too
+    /// when the session resumes under such a profile.
+    #[cfg(unix)]
+    #[test]
+    fn a_login_profiles_own_projects_dir_is_searched_and_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let dir = home.join(".claude-profiles/work/projects/-some-dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{SID}.jsonl")), "abc\n").unwrap();
+        let bash = |script: String, cwd: &std::path::Path| {
+            std::process::Command::new("bash")
+                .arg("-c")
+                .arg(script)
+                .current_dir(cwd)
+                .env("HOME", &home)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .unwrap()
+        };
+        // Source: found by id under the profile.
+        let out = bash(locate_script(None, SID), tmp.path());
+        let loc = parse_locate(&String::from_utf8_lossy(&out.stdout)).expect("found");
+        assert!(
+            loc.path.ends_with(&format!(
+                ".claude-profiles/work/projects/-some-dir/{SID}.jsonl"
+            )),
+            "{loc:?}"
+        );
+
+        // Target: a repo at the wanted HEAD.
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        for args in [
+            &["init", "-q", "-b", "feat"][..],
+            &["commit", "-q", "--allow-empty", "-m", "one"][..],
+        ] {
+            assert!(bash(format!("git {}", args.join(" ")), &repo)
+                .status
+                .success());
+        }
+        let head = String::from_utf8_lossy(&bash("git rev-parse HEAD".into(), &repo).stdout)
+            .trim()
+            .to_string();
+        let prep_with = |profile: Option<&str>| {
+            let out = bash(
+                target_prep_script(repo.to_str().unwrap(), &head, "feat", SID, profile),
+                &repo,
+            );
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            parse_target_prep(&String::from_utf8_lossy(&out.stdout), SID).expect("valid path")
+        };
+        // Profile with its own projects dir: the copy goes there.
+        let p = prep_with(Some("work"));
+        assert!(p.path.contains("/.claude-profiles/work/projects/"), "{p:?}");
+        // No profile, or one without a projects dir: ~/.claude/projects.
+        assert!(prep_with(None).path.contains("/.claude/projects/"));
+        assert!(prep_with(Some("other")).path.contains("/.claude/projects/"));
+        // A profile whose projects is the usual link: the canonical path.
+        let linked = home.join(".claude-profiles/linked");
+        std::fs::create_dir_all(&linked).unwrap();
+        std::os::unix::fs::symlink(home.join(".claude/projects"), linked.join("projects")).unwrap();
+        assert!(prep_with(Some("linked"))
+            .path
+            .contains("/.claude/projects/"));
+    }
+
+    #[test]
+    fn parse_target_prep_accepts_only_a_well_formed_profile_path() {
+        let ok = format!("/h/.claude-profiles/work/projects/{TGT_ENC}/{SID}.jsonl");
+        let prep = parse_target_prep(&format!("{HEAD}\t{TGT_ENC}\t{ok}\t-1"), SID).unwrap();
+        assert_eq!(prep.path, ok);
+        for bad in [
+            format!("/h/.claude-profiles/../x/projects/{TGT_ENC}/{SID}.jsonl"),
+            format!("/h/.claude-profiles/a b/projects/{TGT_ENC}/{SID}.jsonl"),
+            format!("/h/.claude-profiles/work/other/{TGT_ENC}/{SID}.jsonl"),
+            format!("/h/.claude-profiles/work/projects/x/projects/{TGT_ENC}/{SID}.jsonl"),
+            format!("/h/.claude-profiles/work/projects/{TGT_ENC}/other.jsonl"),
+            format!("/h/x/projects/{TGT_ENC}/{SID}.jsonl"),
+        ] {
+            assert!(
+                parse_target_prep(&format!("{HEAD}\t{TGT_ENC}\t{bad}\t-1"), SID).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     // ── preview (dry run) ──
