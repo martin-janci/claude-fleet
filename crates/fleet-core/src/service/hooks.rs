@@ -168,20 +168,37 @@ fn apply_prompt_suggestion_hook(
 }
 
 /// Accept a hook-reported `transcript_path` only when it is an absolute,
-/// `..`-free, control-free path under a `.claude/projects/` directory whose
-/// file name is exactly `<claude_session_id>.jsonl`. It becomes a file fleet
-/// later `tail`s on the host, so it gets the same scrutiny as a worktree
-/// path. Anything else is ignored (never an error — the hook still counts).
+/// `..`-free, control-free path under a `.claude/projects/` directory — or a
+/// login profile's `.claude-profiles/<name>/projects/` (a session started
+/// with `CLAUDE_CONFIG_DIR=~/.claude-profiles/<name>` writes there whenever
+/// that profile's `projects` is a real directory rather than the usual link
+/// to `~/.claude/projects`) — whose file name is exactly
+/// `<claude_session_id>.jsonl`. It becomes a file fleet later `tail`s on the
+/// host, so it gets the same scrutiny as a worktree path. Anything else is
+/// ignored (never an error — the hook still counts).
 pub fn valid_transcript_path(path: &str, claude_session_id: &str) -> bool {
     path.starts_with('/')
         && path.len() <= 4096
         && !path.chars().any(|c| c.is_control())
         && !path.split('/').any(|c| c == "..")
-        && path.contains("/.claude/projects/")
+        && (path.contains("/.claude/projects/") || under_profile_projects(path))
         && std::path::Path::new(path)
             .file_name()
             .and_then(|n| n.to_str())
             == Some(format!("{claude_session_id}.jsonl").as_str())
+}
+
+/// `…/.claude-profiles/<name>/projects/<dir>/<file>`: a profile's own
+/// projects directory, with a non-empty profile name and project directory.
+fn under_profile_projects(path: &str) -> bool {
+    let parts: Vec<&str> = path.split('/').collect();
+    parts.windows(5).any(|w| {
+        w[0] == ".claude-profiles"
+            && !w[1].is_empty()
+            && w[2] == "projects"
+            && !w[3].is_empty()
+            && !w[4].is_empty()
+    })
 }
 
 /// The payload's transcript path when it validates for `claude_session_id`.
@@ -2846,8 +2863,19 @@ mod tests {
             "/home/u/.claude/projects/-home-u-p/uuid-1.jsonl",
             sid
         ));
+        // A login profile whose `projects` is its own directory (2026-12-13:
+        // the operator on apollo ran as `tech_chuck`, its path was refused,
+        // and the Conversation tab found no transcript).
+        assert!(valid_transcript_path(
+            "/home/u/.claude-profiles/tech_chuck/projects/-home-u--claude-fleet-operator/uuid-1.jsonl",
+            sid
+        ));
         for bad in [
             "relative/.claude/projects/x/uuid-1.jsonl",
+            "/home/u/.claude-profiles//projects/x/uuid-1.jsonl",
+            "/home/u/.claude-profiles/p/projects/uuid-1.jsonl",
+            "/home/u/.claude-profiles/p/other/x/uuid-1.jsonl",
+            "/home/u/.claude-profiles/p/projects/../../../etc/uuid-1.jsonl",
             "/home/u/.claude/projects/x/other.jsonl",
             "/home/u/.claude/projects/../../etc/uuid-1.jsonl",
             "/etc/uuid-1.jsonl",
