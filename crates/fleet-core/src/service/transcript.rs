@@ -121,6 +121,11 @@ pub(crate) const NO_TRANSCRIPT: &str = "__CF_NO_TRANSCRIPT__";
 ///    pane) or when Claude truncated an encoded directory name longer than
 ///    200 chars and added a hash suffix we cannot reproduce.
 ///
+/// Steps 2 and 3 also look under every login profile's
+/// `~/.claude-profiles/<name>/projects`: a session run with that
+/// `CLAUDE_CONFIG_DIR` writes there whenever the profile's `projects` is a
+/// real directory and not the usual link to `~/.claude/projects`.
+///
 /// Every interpolated value is shell-quoted; the session id is validated by
 /// the caller (`validate::claude_session_id`).
 pub fn read_script(
@@ -187,11 +192,13 @@ if [ -z "$f" ]; then
     phys=$(cd -- "$cwd" 2>/dev/null && pwd -P)
     if [ -n "$phys" ]; then cwd="$phys"; fi
     enc=$(printf '%s' "$cwd" | sed 's/[^A-Za-z0-9]/-/g')
-    if [ -f "$HOME/.claude/projects/$enc/$id.jsonl" ]; then f="$HOME/.claude/projects/$enc/$id.jsonl"; fi
+    for r in "$HOME/.claude/projects" "$HOME"/.claude-profiles/*/projects; do
+      if [ -f "$r/$enc/$id.jsonl" ]; then f="$r/$enc/$id.jsonl"; break; fi
+    done
   fi
 fi
 if [ -z "$f" ]; then
-  for c in "$HOME"/.claude/projects/*/"$id".jsonl; do
+  for c in "$HOME"/.claude/projects/*/"$id".jsonl "$HOME"/.claude-profiles/*/projects/*/"$id".jsonl; do
     if [ -f "$c" ]; then f="$c"; break; fi
   done
 fi
@@ -3181,6 +3188,34 @@ mod tests {
         let out = run_script(&empty, &read_script(None, None, None, SID, 1000));
         assert_eq!(out.status.code(), Some(4));
         assert!(String::from_utf8_lossy(&out.stderr).contains(NO_TRANSCRIPT));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_login_profiles_own_projects_dir_is_searched() {
+        // 2026-12-13: the operator on apollo ran with
+        // CLAUDE_CONFIG_DIR=~/.claude-profiles/tech_chuck, whose `projects`
+        // is a real directory (not the link to ~/.claude/projects); with no
+        // stored path the Conversation tab answered E_NO_TRANSCRIPT forever.
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let cwd = tmp.path().join("operator");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let phys = std::fs::canonicalize(&cwd).unwrap();
+        let profile = home.join(".claude-profiles/tech_chuck/projects");
+        write_transcript(
+            &profile.join(encode_project_dir(&phys.to_string_lossy())),
+            "PROFILE",
+        );
+        // By the cwd …
+        let out = run_script(
+            &home,
+            &read_script(None, None, Some(&cwd.to_string_lossy()), SID, 1000),
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "PROFILE");
+        // … and by the session id alone.
+        let out = run_script(&home, &read_script(None, None, None, SID, 1000));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "PROFILE");
     }
 
     fn line(v: serde_json::Value) -> String {
