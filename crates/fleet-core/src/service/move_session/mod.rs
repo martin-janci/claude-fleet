@@ -877,7 +877,7 @@ pub fn parse_target_prep(stdout: &str, claude_id: &str) -> Result<TargetPrep, Ip
     let suffix = format!("/.claude/projects/{}/{claude_id}.jsonl", prep.encoded_dir);
     let segs: Vec<&str> = prep.path.split('/').collect();
     let file = format!("{claude_id}.jsonl");
-    let under_profile = !segs.iter().any(|c| *c == "..")
+    let under_profile = !segs.contains(&"..")
         && matches!(
             segs.as_slice(),
             [.., ".claude-profiles", name, "projects", enc, f]
