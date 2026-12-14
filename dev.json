@@ -1,9 +1,9 @@
 {
   "schema": 1,
   "track": "dev",
-  "sequence": 338,
-  "generated_at": "2026-12-13T22:12:34Z",
-  "expires_at": "2026-12-27T22:12:34Z",
+  "sequence": 339,
+  "generated_at": "2026-12-14T06:44:04Z",
+  "expires_at": "2026-12-28T06:44:04Z",
   "current": "0.6.5-dev.729.desktop.g2ca4b84",
   "recommended": "0.6.5-dev.729.desktop.g2ca4b84",
   "minimum_supported": {},
