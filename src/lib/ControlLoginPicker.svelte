@@ -22,6 +22,7 @@
     type PinnedLogin,
   } from './operator';
   import { errorText } from './error_copy';
+  import { pushError } from './toasts';
 
   let open = $state(false);
   let loading = $state(false);
@@ -34,6 +35,9 @@
 
   const chip = $derived($operatorPinned ? loginLabel($operatorPinned) : 'Automatic');
   const runningOn = $derived($operatorAccount ? loginLabel($operatorAccount) : null);
+  // Whether this caller may choose at all: a hub older than the field lets
+  // anyone it lists for (reviews w02-8).
+  const canChoose = $derived(view?.can_choose !== false);
 
   const menuItems = () => Array.from(menuEl?.querySelectorAll<HTMLElement>('[role=menuitemradio]:not(:disabled)') ?? []);
 
@@ -44,10 +48,24 @@
     loading = true;
     const r = await listOperatorLogins();
     loading = false;
-    if (r.ok) view = r.value ?? null;
-    else error = `Could not list logins: ${errorText(r.error)}`;
+    if (r.ok) {
+      view = r.value ?? null;
+      // The list is the newest word on the pin and on where Control runs:
+      // another device's choice changes no row, so no status re-read follows
+      // it (reviews w02-2, w16-2, w17-3).
+      if (r.value) {
+        operatorPinned.set(r.value.pinned ?? null);
+        if (r.value.current) operatorAccount.set(r.value.current);
+      }
+    } else {
+      // No stale choices under the error.
+      view = null;
+      error = `Could not list logins: ${errorText(r.error)}`;
+    }
     await tick();
-    menuItems()[0]?.focus();
+    if (!open) return;
+    const all = menuItems();
+    (all.find((el) => el.getAttribute('aria-checked') === 'true') ?? all[0])?.focus();
   }
 
   function close() {
@@ -56,8 +74,14 @@
   }
 
   async function pick(login: PinnedLogin | null) {
-    if (busy) return;
-    if (sameLogin(login, $operatorPinned) || (!login && !$operatorPinned)) {
+    if (busy || !canChoose) return;
+    // Nothing to do only when the choice is stored AND Control runs under
+    // it: a pick that failed, or a birth that fell back, is sent again (the
+    // hub answers a true no-op at no cost; reviews w02-1, w17-2).
+    const noop = login
+      ? sameLogin(login, $operatorPinned) && sameLogin(login, $operatorAccount)
+      : !$operatorPinned;
+    if (noop) {
       close();
       return;
     }
@@ -65,6 +89,13 @@
     error = null;
     const r = await chooseOperatorLogin(login);
     busy = false;
+    if (!open) {
+      // The menu was closed meanwhile (a switch to another host takes a
+      // while): a failure is said where it is seen, and a success takes
+      // focus from nothing (reviews w02-3, w17-1).
+      if (!r.ok) pushError(r.error, "Couldn't change Control's login");
+      return;
+    }
     if (!r.ok) {
       error = errorText(r.error);
       return;
@@ -79,6 +110,12 @@
   function onDocDown(e: PointerEvent) {
     if (open && root && !root.contains(e.target as Node)) open = false;
   }
+  // Tab out of the menu closes it rather than leaving it open behind the
+  // focus. A focus that goes nowhere (an item disabled under it) is not that.
+  function onFocusOut(e: FocusEvent) {
+    const to = e.relatedTarget as Node | null;
+    if (open && to && root && !root.contains(to)) open = false;
+  }
   function onKey(e: KeyboardEvent) {
     if (!open) return;
     if (e.key === 'Escape') {
@@ -89,7 +126,15 @@
     }
     if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
     const all = menuItems();
-    if (!all.length || !menuEl?.contains(e.target as Node)) return;
+    if (!all.length) return;
+    // From the chip (where focus rests while the list loads) the arrows
+    // enter the menu.
+    if (e.target === chipEl) {
+      e.preventDefault();
+      all[e.key === 'ArrowDown' ? 0 : all.length - 1].focus();
+      return;
+    }
+    if (!menuEl?.contains(e.target as Node)) return;
     e.preventDefault();
     const i = all.indexOf(document.activeElement as HTMLElement);
     all[(i + (e.key === 'ArrowDown' ? 1 : all.length - 1)) % all.length].focus();
@@ -99,7 +144,7 @@
 <svelte:document onpointerdown={onDocDown} />
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-<span class="wrap" bind:this={root} onkeydown={onKey}>
+<span class="wrap" bind:this={root} onkeydown={onKey} onfocusout={onFocusOut}>
   <button
     type="button"
     bind:this={chipEl}
@@ -122,7 +167,7 @@
           aria-checked={!$operatorPinned}
           class="item"
           data-testid="control-login-auto"
-          disabled={busy}
+          disabled={busy || !canChoose}
           onclick={() => void pick(null)}
         >
           <span class="label">Automatic</span>
@@ -138,7 +183,7 @@
               aria-checked={sameLogin(c, $operatorPinned)}
               class="item"
               data-testid="control-login-choice"
-              disabled={busy}
+              disabled={busy || !canChoose}
               title={c.email ?? c.account_uuid}
               onclick={() => void pick({ host_alias: c.host_alias, profile: c.profile })}
             >
@@ -163,7 +208,11 @@
         {/if}
       </div>
       {#if error}<p class="note err" role="alert" data-testid="control-login-error">{error}</p>{/if}
-      <p class="note">A login you choose restarts Control there and is kept, also at its limit.</p>
+      {#if canChoose}
+        <p class="note">A login you choose restarts Control there and is kept, also at its limit.</p>
+      {:else}
+        <p class="note" data-testid="control-login-readonly">Control's login is chosen by the fleet's admin.</p>
+      {/if}
     </div>
   {/if}
 </span>

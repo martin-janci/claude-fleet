@@ -8,6 +8,7 @@ import {
   operatorState,
   operatorSession,
   operatorRow,
+  operatorRowKey,
   restartOperator,
   replaceOperator,
   ensureAgent,
@@ -353,6 +354,17 @@ describe('ensureAgent re-entrancy', () => {
     await ensureAgent();
     await ensureAgent();
     expect(invoke.mock.calls.filter((c) => c[0] === 'operator_status')).toHaveLength(2);
+  });
+});
+
+describe('operatorRowKey', () => {
+  it('moves when the agent is restarted under another login (review w17-3)', () => {
+    const a = row({});
+    const base = operatorRowKey(a, [a]);
+    expect(operatorRowKey(a, [{ ...a, claude_status: 'working' }])).toBe(base);
+    expect(operatorRowKey(a, [{ ...a, claude_profile: 'work' }])).not.toBe(base);
+    expect(operatorRowKey(a, [{ ...a, account_uuid: 'other' }])).not.toBe(base);
+    expect(operatorRowKey(a, [])).toBe('gone');
   });
 });
 
