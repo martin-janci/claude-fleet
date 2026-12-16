@@ -36,6 +36,9 @@ pub fn set_status(
 ) -> Result<WorkItemRow, IpcError> {
     let s = lock(store)?;
     let item = require_visible(&s, scope, item_id)?;
+    if item.source == "local" {
+        super::local::refuse_while_promoting(&s, &item)?;
+    }
     // Design 2026-10-13 D3: an agent does not decide a task is done past its
     // own acceptance lines or open subtasks. A person is never refused.
     if status == "done" && scope.host().is_some() {
