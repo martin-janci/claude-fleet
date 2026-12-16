@@ -1815,6 +1815,28 @@ fn agents_due_fires_on_first_contact_then_only_after_the_cadence() {
     assert!(agents_due(&deps, "other", t0), "per host");
 }
 
+#[test]
+fn a_host_whose_agents_list_was_empty_is_asked_on_the_quiet_cadence() {
+    let deps = deps_with_cadence_for_tests();
+    let t0 = std::time::Instant::now();
+    let at = |secs| t0 + std::time::Duration::from_secs(secs);
+    assert!(agents_due(&deps, "h", t0));
+    note_agents_answer(&deps, "h", Some(&[]));
+    assert!(!agents_due(&deps, "h", at(61)), "quiet: not on the minute");
+    assert!(agents_due(&deps, "h", at(301)), "quiet: every five minutes");
+    // An answer that lists an agent puts the host back on the minute.
+    let rows = crate::claude_agents::parse_claude_agents_json(
+        r#"[{"sessionId":"0d6f1f3e-8c3c-4b9c-9a4e-2f1d2c3b4a59","name":"x"}]"#,
+    );
+    assert_eq!(rows.len(), 1);
+    note_agents_answer(&deps, "h", Some(&rows));
+    assert!(agents_due(&deps, "h", at(362)));
+    // A failed ask (`None`) keeps the host's last cadence.
+    note_agents_answer(&deps, "h", None);
+    assert!(!agents_due(&deps, "h", at(382)));
+    assert!(agents_due(&deps, "h", at(423)));
+}
+
 #[tokio::test]
 async fn a_probe_records_the_host_identity_only_when_the_list_succeeded() {
     let id = crate::tmux::HostIdentity {

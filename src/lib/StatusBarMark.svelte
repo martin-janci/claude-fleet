@@ -26,6 +26,9 @@
   import { hosts } from './hosts';
   import { catchingUp, catchUpLine, hostsStillConnecting, warmStart } from './startup';
 
+  /** How long the mark animates after it changes before it rests. */
+  const MARK_SETTLE_MS = 12_000;
+
   let nowSec = $state(Math.floor(Date.now() / 1000));
   onMount(() => {
     // The idle rule ages rows; the Sidebar re-reads it on the same cadence.
@@ -47,6 +50,20 @@
     return waiting > 0 ? 'halo' : 'breathe';
   });
 
+  // The mark animates for a while after it changes, then rests on its
+  // still drawing until it changes again (a new session waiting, the link
+  // dropping). A loop that never ends repainted the window every frame for
+  // as long as the app was open: measured with 300 sessions in Chromium,
+  // idle main-thread time went from 2.7 s per 15 s to 5 ms without it.
+  let settled = $state(false);
+  $effect(() => {
+    void mark;
+    void waiting;
+    settled = false;
+    const t = setTimeout(() => (settled = true), MARK_SETTLE_MS);
+    return () => clearTimeout(t);
+  });
+
   const label = $derived(
     mark === 'signal-lost'
       ? 'Hub unavailable'
@@ -62,7 +79,14 @@
 </script>
 
 {#if mark}
-  <span class="status-mark" data-testid="status-mark" data-mark={mark} title={label}>
+  <span
+    class="status-mark"
+    class:settled={settled && mark !== 'chase'}
+    data-testid="status-mark"
+    data-mark={mark}
+    data-settled={settled && mark !== 'chase' ? 'true' : undefined}
+    title={label}
+  >
     {#if mark === 'breathe'}
       <Loader name="breathe" size={16} delay={0} {label} testid="status-mark-loader" />
     {:else if mark === 'halo'}
@@ -83,6 +107,10 @@
     display: inline-flex;
     align-items: center;
     flex: none;
+  }
+  /* At rest: the mark's still drawing, no loop (see MARK_SETTLE_MS). */
+  .status-mark.settled :global(*) {
+    animation: none !important;
   }
   .catch-up {
     flex: none;

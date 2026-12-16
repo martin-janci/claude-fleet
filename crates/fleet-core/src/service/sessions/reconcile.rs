@@ -30,6 +30,13 @@ pub(crate) const HOST_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::
 /// start): once per minute, not every reconcile pass. See `agents_due`.
 pub(crate) const AGENTS_CADENCE: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// The cadence for a host whose last `claude agents --json` listed no agent
+/// at all: no Claude pane and no background job, so each ask is a node cold
+/// start that finds nothing (1,440 a day per host; perf BE-4). A job started
+/// there is still found within this, and the first ask after it shows
+/// agents puts the host back on [`AGENTS_CADENCE`].
+pub(crate) const QUIET_AGENTS_CADENCE: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// Default cadence (seconds) for the background reconcile tick, and the
 /// freshness window `list_sessions` serves cached rows within when the tick
 /// is disabled. Overridden by the `reconcile.interval_secs` setting.
@@ -381,7 +388,9 @@ pub(crate) struct ReconcileDeps {
     /// — or `agents_due` never sees a prior ask and `AGENTS_CADENCE` never
     /// applies. `ReconcileDeps::fake*` build a fresh `Arc` per call instead, so
     /// tests stay isolated from each other and from production's map.
-    pub(super) last_agents: Arc<dashmap::DashMap<String, std::time::Instant>>,
+    /// The value is `(asked at, the last answer listed no agent)`; a quiet
+    /// host is asked on [`QUIET_AGENTS_CADENCE`] instead.
+    pub(super) last_agents: Arc<dashmap::DashMap<String, (std::time::Instant, bool)>>,
     /// How long a pass waits for its host probes before it completes without
     /// the slow ones (`None`: for all of them, up to `probe_timeout`). A
     /// probe still running then is detached, its host left out of the next
@@ -435,8 +444,8 @@ fn late_probes() -> Arc<std::sync::Mutex<LateProbes>> {
 
 /// The process-wide `last_agents` map every `ReconcileDeps::real` shares (see
 /// the field doc above). Mirrors `service::outcome::pr_probe_cache()`.
-fn last_agents_map() -> Arc<dashmap::DashMap<String, std::time::Instant>> {
-    static MAP: std::sync::LazyLock<Arc<dashmap::DashMap<String, std::time::Instant>>> =
+fn last_agents_map() -> Arc<dashmap::DashMap<String, (std::time::Instant, bool)>> {
+    static MAP: std::sync::LazyLock<Arc<dashmap::DashMap<String, (std::time::Instant, bool)>>> =
         std::sync::LazyLock::new(|| Arc::new(dashmap::DashMap::new()));
     Arc::clone(&MAP)
 }
@@ -553,14 +562,40 @@ impl ReconcileDeps {
 
 /// Whether this pass asks `host` for its agents; records the ask.
 pub(super) fn agents_due(deps: &ReconcileDeps, alias: &str, now: std::time::Instant) -> bool {
-    let due = match deps.last_agents.get(alias) {
-        Some(last) => now.duration_since(*last) >= deps.agents_every,
+    let prior = deps.last_agents.get(alias).map(|e| *e);
+    let due = match prior {
+        Some((last, quiet)) => {
+            // `agents_every == 0` is the tests' "every pass": quiet or not.
+            let every = if quiet && !deps.agents_every.is_zero() {
+                QUIET_AGENTS_CADENCE.max(deps.agents_every)
+            } else {
+                deps.agents_every
+            };
+            now.duration_since(last) >= every
+        }
         None => true,
     };
     if due {
-        deps.last_agents.insert(alias.to_string(), now);
+        // The quiet flag carries over until this ask's answer is known
+        // (`note_agents_answer`).
+        let quiet = prior.is_some_and(|(_, q)| q);
+        deps.last_agents.insert(alias.to_string(), (now, quiet));
     }
     due
+}
+
+/// Record whether a host's `claude agents --json` answer listed any agent,
+/// which picks its next cadence in [`agents_due`]. A failed ask (`None`)
+/// changes nothing.
+pub(super) fn note_agents_answer(
+    deps: &ReconcileDeps,
+    alias: &str,
+    rows: Option<&[crate::claude_agents::ClaudeAgentRow]>,
+) {
+    let Some(rows) = rows else { return };
+    if let Some(mut e) = deps.last_agents.get_mut(alias) {
+        e.1 = rows.is_empty();
+    }
 }
 
 /// Shared overlap guard + freshness marker for the fleet-wide reconcile.
@@ -1863,14 +1898,19 @@ pub(super) async fn probe_one_host(
 ) -> HostProbe {
     let tmux = (deps.exec)(&host.alias);
     let fetch_agents = agents_due(deps, &host.alias, std::time::Instant::now());
-    probe_with_timeout(
+    let alias = host.alias.clone();
+    let probe = probe_with_timeout(
         host,
         tmux,
         deps.probe_timeout,
         Some((deps.shell.as_ref(), deps.pr_cache.as_ref(), &paths)),
         fetch_agents,
     )
-    .await
+    .await;
+    if fetch_agents {
+        note_agents_answer(deps, &alias, probe.agent_rows.as_deref());
+    }
+    probe
 }
 
 /// The `gh pr view` probe for one host (PROD-5): pick the live sessions that
