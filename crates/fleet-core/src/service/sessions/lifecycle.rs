@@ -2129,8 +2129,11 @@ pub(super) async fn kill_session_with(
                 .list_claude_agents()
                 .await
                 .ok_or_else(|| {
+                    // Not `E_SSH`: the listing fails on a reached host (and
+                    // on `local`) too, and both clients word `E_SSH` as
+                    // "couldn't reach the host" (review w18-7).
                     IpcError::new(
-                        codes::E_SSH,
+                        codes::E_SHELL,
                         format!(
                             "could not list the background agents on {}; {} was not stopped",
                             args.host_alias, args.name
@@ -2233,12 +2236,21 @@ pub(super) async fn kill_session_with(
     if let Ok(s) = store.lock() {
         record_kill(&s, id, claude_sid.as_deref());
         match s.mark_session_killed(id, now_unix()) {
-            // Already a ghost before this kill, with no tmux left: a
-            // resumable loss (`host_reboot`, `tmux_server_gone`,
-            // `process_died`) is exempt
+            // Already a ghost before this kill: a resumable loss
+            // (`host_reboot`, `tmux_server_gone`, `process_died`) is exempt
             // from the reap for the lost-session TTL, so the person's Kill
-            // would leave it listed for days. They asked for it gone.
-            Ok(None) if tmux_gone => {
+            // would leave it listed for days. They asked for it gone,
+            // whether tmux had no session of its name left or still had one
+            // and the kill just ended it (a row that reads lost while its
+            // pane runs, a name tmux-resurrect brought back): left with its
+            // resumable reason, auto-restore brought the killed session
+            // back (review w13-2).
+            Ok(None) => {
+                tracing::info!(
+                    session_id = id,
+                    tmux_gone,
+                    "[kill] removing a row that was already lost"
+                );
                 if let Err(e) = s.delete_session(id) {
                     tracing::warn!(session_id = id, error = %e, "[kill] removing the ghost row failed");
                 }
@@ -2984,6 +2996,26 @@ pub async fn restart_session(
     record_tmux_created(store, &args.host_alias, &args.name);
     reconcile_one_host(store, ssh, &args.host_alias).await?;
     let s = lock(store)?;
+    // A restart pressed before any pass saw the tmux server go (the
+    // terminal's "Restart session", shown the moment the attach ends) read
+    // the row as `running` above, so `mass_lost` was false. The pass just
+    // run was then the first to see the new server: its verdict marked the
+    // row lost, the session this call started included (its
+    // `session_created` is not the stored one, so `verdict_keep` drops it),
+    // and auto-restore would kill that pane to rebuild it (review w13-1).
+    // The pane this call started under `Relaunching` runs: say so.
+    if let Some(id) = session_id {
+        let lost_now = s.get_session_by_id(id)?.is_some_and(|r| {
+            r.lost_at.is_some()
+                && matches!(
+                    r.lost_reason.as_deref(),
+                    Some("host_reboot" | "tmux_server_gone")
+                )
+        });
+        if lost_now {
+            s.restore_session(id)?;
+        }
+    }
     s.get_session(&args.name, &args.host_alias)?.ok_or_else(|| {
         IpcError::new(
             codes::E_NOTFOUND,

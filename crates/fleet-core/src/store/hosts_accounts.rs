@@ -1096,6 +1096,7 @@ impl Store {
                 rusqlite::params![now_unix(), id],
             )?;
             Store::release_pr_openers_in(&tx, &[*id])?;
+            super::sessions::clear_controller_record_where(&tx, "s.id = ?1", id)?;
             tx.execute("DELETE FROM sessions WHERE id = ?1", [id])?;
         }
         let moved: Vec<i64> = {
@@ -1267,6 +1268,7 @@ impl Store {
               WHERE session_id IN (SELECT id FROM sessions WHERE host_alias=?1)",
             rusqlite::params![alias],
         )?;
+        super::sessions::clear_controller_record_where(&tx, "s.host_alias = ?1", &alias)?;
         tx.execute(
             "DELETE FROM sessions WHERE host_alias=?1",
             rusqlite::params![alias],

@@ -815,6 +815,12 @@ fn agent_redial_grace(first: i64, since: i64) -> i64 {
     }
 }
 
+/// Two failed probes of a host further apart than this were not one watch:
+/// the reconcile tick is 20 s, so the process was asleep in between (review
+/// w08-6: one failed probe before the lid closed made nine hours of sleep
+/// read as nine hours of silence, and Control was moved on wake).
+const WATCH_GAP_SECS: i64 = 180;
+
 /// What one failed probe does.
 #[derive(Debug, PartialEq, Eq)]
 enum DownLog {
@@ -831,6 +837,12 @@ enum DownLog {
 #[derive(Debug)]
 struct Down {
     since: i64,
+    /// When the unbroken run of failed probes this process is watching
+    /// began: `since`, moved up whenever [`WATCH_GAP_SECS`] passed between
+    /// two probes (the machine slept, w08-6).
+    watched_since: i64,
+    /// The last failed probe.
+    seen: i64,
     /// `None` while the outage has not been reported (held, so far).
     warned_at: Option<i64>,
     error: String,
@@ -852,9 +864,17 @@ impl DownHosts {
         let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let d = map.entry(alias.to_string()).or_insert_with(|| Down {
             since: now,
+            watched_since: now,
+            seen: now,
             warned_at: None,
             error: error.to_string(),
         });
+        // Nobody probed for longer than a few ticks: this process was not
+        // watching (a closed lid), so the silence it observed starts again.
+        if now - d.seen > WATCH_GAP_SECS {
+            d.watched_since = now;
+        }
+        d.seen = now;
         if agent_offline
             && d.warned_at.is_none()
             && now - d.since < agent_redial_grace(first, d.since)
@@ -871,10 +891,12 @@ impl DownHosts {
         }
     }
 
-    /// When this process first saw `alias` fail in its current outage.
+    /// When this process began watching `alias` fail without a break, in
+    /// its current outage: the first failed probe, or the first one after a
+    /// gap in which it probed nothing.
     fn since(&self, alias: &str) -> Option<i64> {
         let map = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(alias).map(|d| d.since)
+        map.get(alias).map(|d| d.watched_since)
     }
 
     /// How long `alias` was down, when that outage was reported; a held one
@@ -1818,9 +1840,10 @@ pub(super) fn reconcile_agent_rows(
         }
     }
     // Same TTL cutoff as the tmux-keyed prune in `reconcile_write_one_host`
-    // (a `host_reboot` verdict marks bg rows lost too — only
-    // `tmux_server_gone` is tmux-only — so a resumable bg row deserves the
-    // same exemption; an `external` row never gets it, see
+    // (a `host_reboot` verdict marks bg rows lost too; only
+    // `tmux_server_gone` is tmux-only). The cutoff exempts no pane-less row:
+    // no path resumes a `bg` or `external` one, so kept for the TTL it sat
+    // under Agents for two weeks with no Restore (review w13-4, see
     // `Store::ghost_and_clean`). Read fresh here rather than threaded through as a
     // parameter so this function's signature (and its many direct callers
     // in tests) is unchanged.
@@ -2920,6 +2943,31 @@ mod down_log_tests {
         assert_eq!(d.note_up("mac", 1700), Some(700));
         assert_eq!(d.note_up("mac", 1720), None, "said once");
         assert_eq!(ssh(1740), DownLog::Warn { down_for: 0 });
+    }
+
+    /// Review w08-6: one failed probe at 23:00, the lid closes, the first
+    /// probe after waking fails too. The silence this process watched
+    /// starts at the wake, not at 23:00.
+    #[test]
+    fn a_gap_between_failed_probes_restarts_the_watched_silence() {
+        let d = DownHosts::default();
+        let ssh = |at| d.note_down("ctl", "timed out", false, at);
+        ssh(1000);
+        ssh(1020);
+        assert_eq!(d.since("ctl"), Some(1000), "watched without a break");
+        // Nine hours with no probe.
+        ssh(1020 + 32_400);
+        assert_eq!(d.since("ctl"), Some(1020 + 32_400));
+        ssh(1040 + 32_400);
+        assert_eq!(d.since("ctl"), Some(1020 + 32_400));
+        assert_eq!(
+            crate::service::auto_restore::observed_silence(
+                Some(900),
+                d.since("ctl"),
+                1040 + 32_400
+            ),
+            Some(20)
+        );
     }
 
     /// A hub restart or a reset socket leaves an agent host without its

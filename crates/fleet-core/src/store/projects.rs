@@ -841,6 +841,7 @@ impl Store {
               WHERE session_id IN (SELECT id FROM sessions WHERE project_id = ?1)",
             rusqlite::params![project_id],
         )?;
+        super::sessions::clear_controller_record_where(&tx, "s.project_id = ?1", &project_id)?;
         tx.execute(
             "DELETE FROM sessions WHERE project_id = ?1",
             rusqlite::params![project_id],
