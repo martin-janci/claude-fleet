@@ -22,7 +22,10 @@
 //! failed) goes through the existing safe-remove flow (Claude is asked to
 //! commit + push and the Stop hook finishes the job); a clean one is plainly
 //! killed. Every action that went through writes a `gc_killed` timeline
-//! event; the kill paths emit the row events. The planner is pure and the executor injectable.
+//! event while its row is there (a plain kill's row is reaped with its
+//! timeline moments later), a `gc: <detail>` entry on the conversation's
+//! journal, which outlives the row, and a log line (review w35-2); the kill
+//! paths emit the row events. The planner is pure and the executor injectable.
 
 use crate::ipc_error::IpcError;
 use crate::service::safe_kill::SafeKillInspection;
@@ -182,6 +185,32 @@ fn note_gc_killed(s: &Store, session_id: i64, detail: &str) {
     }
 }
 
+/// The record of an unattended close that survives the row's reap (review
+/// w35-2): the kill ghosts the row and the same pass reaps it with its
+/// timeline, so `gc_killed` alone is gone in seconds. The conversation's
+/// journal keeps `gc: <detail>`, as tidy's `record` does, and the log a line.
+pub(crate) fn journal_gc_close(
+    s: &Store,
+    claude_session_id: Option<&str>,
+    host: &str,
+    tmux: &str,
+    detail: &str,
+) {
+    tracing::info!(host = %host, session = %tmux, detail = %detail, "[gc] closed an idle session");
+    if let Some(c) = claude_session_id {
+        if let Err(e) = s.append_journal(
+            Some(c),
+            None,
+            "tidy",
+            "fleet",
+            Some(&format!("gc: {detail}")),
+            None,
+        ) {
+            tracing::warn!(error = %e.message, "[gc] journal entry failed");
+        }
+    }
+}
+
 /// [`note_gc_killed`] after a plain kill, while the row still exists.
 fn note_gc_killed_if_present(store: &Mutex<Store>, session_id: i64, detail: &str) {
     if let Ok(s) = store.lock() {
@@ -291,7 +320,7 @@ pub fn needs_safe_remove(insp: &SafeKillInspection) -> bool {
     insp.error.is_some()
         || !insp.dirty_files.is_empty()
         || insp.unpushed_commits != 0
-        || (insp.has_worktree && insp.upstream.is_none())
+        || (insp.has_worktree && insp.upstream.is_none() && !insp.merged)
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -467,6 +496,12 @@ pub async fn sweep_with(
                 // comes later; the event is written only while the row is
                 // there, never onto an id another session may take.
             }
+            let claude_sid = store.lock().ok().and_then(|s| {
+                s.get_session_by_id(p.session_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|r| r.claude_session_id)
+            });
             let result = if via_claude {
                 exec.safe_kill(&p.host_alias, &p.tmux_name).await
             } else {
@@ -481,11 +516,29 @@ pub async fn sweep_with(
                 }
                 Ok(()) => {
                     note_gc_killed_if_present(store, p.session_id, &detail);
+                    if let Ok(s) = store.lock() {
+                        journal_gc_close(
+                            &s,
+                            claude_sid.as_deref(),
+                            &p.host_alias,
+                            &p.tmux_name,
+                            &detail,
+                        );
+                    }
                     report.killed += 1;
                 }
                 // The kill landed and only the reconcile after it failed.
                 Err(e) if crate::service::sessions::kill_landed(&e) => {
                     note_gc_killed_if_present(store, p.session_id, &detail);
+                    if let Ok(s) = store.lock() {
+                        journal_gc_close(
+                            &s,
+                            claude_sid.as_deref(),
+                            &p.host_alias,
+                            &p.tmux_name,
+                            &detail,
+                        );
+                    }
                     report.killed += 1;
                 }
                 Err(e) => {
@@ -1091,6 +1144,7 @@ mod tests {
                 .collect(),
             unpushed_commits: unpushed,
             safe_to_remove: dirty == 0 && unpushed == 0 && upstream,
+            merged: false,
             error: None,
         }
     }
@@ -1108,6 +1162,10 @@ mod tests {
         let mut none = inspection(0, 0, false);
         none.has_worktree = false;
         assert!(!needs_safe_remove(&none));
+        // Review w30-7: a merged PR's head with its remote branch pruned.
+        let mut merged = inspection(0, 0, false);
+        merged.merged = true;
+        assert!(!needs_safe_remove(&merged));
     }
 
     struct FakeExec {
@@ -1212,6 +1270,16 @@ mod tests {
         let events = s.list_session_events(id, 10).unwrap();
         let gc: Vec<_> = events.iter().filter(|e| e.kind == "gc_killed").collect();
         assert_eq!(gc.len(), 1);
+        // Review w35-2: the journal keeps the close after the row's reap.
+        let journal = s
+            .journal_for_conversations(&["uuid-idle".to_string()])
+            .unwrap();
+        assert!(
+            journal
+                .iter()
+                .any(|j| j.body.as_deref().is_some_and(|b| b.starts_with("gc: "))),
+            "{journal:?}"
+        );
         assert_eq!(gc[0].detail.as_deref(), Some("work:kill:idle_10000s"));
     }
 
