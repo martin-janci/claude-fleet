@@ -965,6 +965,16 @@ pub async fn run_with(
             &mut events,
             settings::get_bool(&s, settings::RECOVERY_AUTO_RESTORE),
         );
+        // Only for the losses auto-restore takes (review w08-4): a row with
+        // no conversation to resume, a shell, one being safely removed, the
+        // controller or a superseded Control gets no `auto_restore_*` event
+        // at all, so "fleet brings it back automatically" was the last word
+        // Control ever read about it.
+        for e in events.iter_mut().filter(|e| e.kind == LOST_COMING_BACK) {
+            if !crate::service::auto_restore::takes(&s, e.session_id) {
+                e.kind = "lost".to_string();
+            }
+        }
         fold(&mut state, &events, now);
         let now_raised = conditions(&s, &follows, now);
         let mut fresh: Vec<String> = now_raised

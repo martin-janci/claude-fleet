@@ -4385,6 +4385,33 @@ async fn a_skipped_fire_does_not_drop_a_held_retry() {
         .map(|x| x.id)
         .collect();
     assert_eq!(due, vec![run.id]);
+    // Review w08-5: however many skips follow (an event routine records
+    // one per event while its login is over the line), the failed run is
+    // still the newest that ran, as the list's own SQL says.
+    for n in 0..60 {
+        super::record_skip(
+            &s,
+            &cur,
+            "cron",
+            None,
+            None,
+            "its login is past the line",
+            OCT8 + 41 + n,
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        s.newest_routine_run_past_skips(r.id, Some(run.id), None)
+            .unwrap()
+            .map(|n| n.id),
+        Some(run.id)
+    );
+    assert_eq!(
+        s.newest_routine_run_past_skips(r.id, None, Some(run.id))
+            .unwrap()
+            .map(|n| n.id),
+        None
+    );
     drop(s);
     assert!(
         !verdicts(&f, r.id).iter().any(|(k, _)| k == "dropped"),

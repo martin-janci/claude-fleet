@@ -966,6 +966,43 @@ async fn a_held_item_is_not_retried_or_run_by_the_loop() {
     assert!(r.detail.contains("holds"), "{}", r.detail);
 }
 
+/// Review w08-1: the tick plans an `ask`, never a retry, for an item whose
+/// retries are spent or that failed twice the same way, and that ask is
+/// what calls the planner. Its retry must pass the loop's gate; a run of
+/// an item behind an unfinished dependency must not.
+#[test]
+fn the_loop_takes_a_planner_retry_of_an_item_the_tick_only_asks_about() {
+    let fx = granted();
+    let (item, other, blocked) = (member(&fx, "one"), member(&fx, "two"), member(&fx, "three"));
+    let s = lock(&fx.deps.store).unwrap();
+    for _ in 0..2 {
+        let t =
+            crate::service::work::run::record_headless_run(&s, "x", item, 1, "implement").unwrap();
+        crate::service::tasks::fail_task(&s, t.id, "boom").unwrap();
+    }
+    s.add_item_dep(blocked, other, "planner", "t").unwrap();
+    let m = s.get_mission(fx.m.id).unwrap().unwrap();
+    let a = autonomy(&s, &m, now_unix()).unwrap();
+    let steps = steps_for(&s, &m, &a).unwrap();
+    assert!(
+        steps
+            .iter()
+            .any(|st| st.item_id == Some(item) && st.kind == "ask"),
+        "{steps:?}"
+    );
+    assert!(
+        !steps
+            .iter()
+            .any(|st| st.item_id == Some(item) && st.kind == "retry"),
+        "{steps:?}"
+    );
+    loop_may_run(&s, &m, item).expect("the planner's answer to the ask");
+    let e = loop_may_run(&s, &m, blocked).unwrap_err();
+    assert_eq!(e.code, codes::E_INVALID_STATE);
+    // The tick's own plan is not changed by the gate's reading.
+    assert_eq!(steps_for(&s, &m, &a).unwrap(), steps);
+}
+
 #[test]
 fn a_continuous_mission_wakes_on_its_timer() {
     let mut m = fixture().m;

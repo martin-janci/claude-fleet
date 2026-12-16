@@ -506,6 +506,13 @@ pub fn summarize_checks(checks: &[serde_json::Value]) -> CheckSummary {
 /// stands. The newest by `startedAt` (`completedAt` breaking a tie) is kept
 /// per `(name or context, workflowName)`, as `gh pr checks` does; an entry
 /// with no name is kept as it is. First-seen order.
+///
+/// Two entries of one key whose runs overlapped are not an attempt and its
+/// re-run: a re-run starts after its attempt ended, while a workflow on
+/// both `push` and `pull_request` runs the same job twice side by side
+/// (the rollup does not say which event). Both are kept, so a red `push`
+/// run is not hidden by the green `pull_request` one that started a second
+/// later (review w08-7).
 pub fn latest_checks(checks: &[serde_json::Value]) -> Vec<&serde_json::Value> {
     let text = |c: &serde_json::Value, k: &str| -> String {
         c.get(k)
@@ -514,8 +521,18 @@ pub fn latest_checks(checks: &[serde_json::Value]) -> Vec<&serde_json::Value> {
             .to_string()
     };
     let mut out: Vec<&serde_json::Value> = Vec::with_capacity(checks.len());
-    let mut at: std::collections::HashMap<(String, String), usize> =
+    let mut at: std::collections::HashMap<(String, String), Vec<usize>> =
         std::collections::HashMap::new();
+    // Whether `new` is a later attempt of `old`: it started once `old` had
+    // ended. Without `old`'s end the newer start wins, as before.
+    let reruns = |new: &serde_json::Value, old: &serde_json::Value| {
+        let (started, ended) = (text(new, "startedAt"), text(old, "completedAt"));
+        if ended.is_empty() || started.is_empty() {
+            (started, text(new, "completedAt")) > (text(old, "startedAt"), ended)
+        } else {
+            started >= ended
+        }
+    };
     for c in checks {
         let name = Some(text(c, "name"))
             .filter(|n| !n.is_empty())
@@ -525,17 +542,14 @@ pub fn latest_checks(checks: &[serde_json::Value]) -> Vec<&serde_json::Value> {
             continue;
         }
         let key = (name, text(c, "workflowName"));
-        match at.get(&key) {
-            Some(&i) => {
-                let stamp = |c: &serde_json::Value| (text(c, "startedAt"), text(c, "completedAt"));
-                if stamp(c) > stamp(out[i]) {
-                    out[i] = c;
-                }
-            }
-            None => {
-                at.insert(key, out.len());
-                out.push(c);
-            }
+        let kept = at.entry(key).or_default();
+        if let Some(&i) = kept.iter().find(|&&i| reruns(c, out[i])) {
+            out[i] = c;
+        } else if !kept.iter().any(|&i| reruns(out[i], c) || out[i] == c) {
+            // Neither an attempt of a kept run nor superseded by one: the
+            // first of its key, or a run that overlapped the kept ones.
+            kept.push(out.len());
+            out.push(c);
         }
     }
     out
@@ -847,6 +861,27 @@ mod tests {
         let mut other = rollup.to_vec();
         other.push(run("test", "Nightly", "2026-12-08T09:00:00Z", "FAILURE"));
         assert_eq!(reduce_ci_status(&other).as_deref(), Some("failing"));
+
+        // Review w08-7: `on: [push, pull_request]` runs the job twice side
+        // by side. The green one started a second later; the red one is no
+        // superseded attempt, and a re-run of it (after it ended) is.
+        let timed = |start: &str, end: &str, conclusion: &str| {
+            serde_json::json!({ "name": "test", "workflowName": "CI", "status": "COMPLETED",
+                "conclusion": conclusion, "startedAt": start, "completedAt": end })
+        };
+        let both = [
+            timed("2026-12-08T10:00:00Z", "2026-12-08T10:05:00Z", "FAILURE"),
+            timed("2026-12-08T10:00:01Z", "2026-12-08T10:05:02Z", "SUCCESS"),
+        ];
+        assert_eq!(reduce_ci_status(&both).as_deref(), Some("failing"));
+        assert_eq!(latest_checks(&both).len(), 2);
+        let mut rerun = both.to_vec();
+        rerun.push(timed(
+            "2026-12-08T10:30:00Z",
+            "2026-12-08T10:35:00Z",
+            "SUCCESS",
+        ));
+        assert_eq!(reduce_ci_status(&rerun).as_deref(), Some("passing"));
     }
 
     #[test]
