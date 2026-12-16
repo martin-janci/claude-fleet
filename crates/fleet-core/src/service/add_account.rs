@@ -331,7 +331,27 @@ pub async fn run(
             end_login(args, tmux).await?;
             serde_json::json!({ "closed": true })
         }
-        "api_key" => to_value(add_api_key(args, store, ssh, http, now).await?),
+        "api_key" => {
+            let added = add_api_key(args, store, ssh, http, now).await?;
+            // As the two arms beside it (review w11-7): the profile's fresh
+            // `.claude.json` holds no MCP server, so its first session
+            // would start without fleet's own.
+            if let Err(e) = crate::service::provision::share_mcp_servers_into(
+                ssh,
+                &args.host_alias,
+                &args.profile,
+            )
+            .await
+            {
+                tracing::warn!(
+                    "[add-account] sharing MCP servers into {} on {} failed: {}",
+                    args.profile,
+                    args.host_alias,
+                    e.message
+                );
+            }
+            to_value(added)
+        }
         "setup_token" => {
             let added = add_setup_token(args, store, ssh, http, now).await?;
             // Like a fresh `/login` (review 2026-11-03 F3): the first
@@ -681,6 +701,14 @@ pub const FLEET_CREDENTIAL_FILES: [&str; 3] = [SETUP_TOKEN_FILE, API_KEY_FILE, A
 /// link only (`rm` of the link, never what it points at), so neither the
 /// host's own `~/.claude` nor anything a profile links into is touched;
 /// `rm -rf` of a directory removes the links inside it, not their targets.
+///
+/// A profile whose `projects` is a directory of its own (one first signed
+/// in by hand) holds the transcripts, session directories and memory of
+/// every session that ran under it. Those are moved to safety first: each
+/// entry is copied into `~/.claude/projects/<same project>`, never over one
+/// already there, where the ended sessions' rows (now naming the host's own
+/// login) resume them. A copy that fails stops the removal with the
+/// directory intact (review w04-3).
 fn remove_login_script(profile: &str) -> String {
     let exact = quote(&crate::tmux::exact_session(&login_session_name(profile)));
     let files = FLEET_CREDENTIAL_FILES
@@ -692,7 +720,19 @@ fn remove_login_script(profile: &str) -> String {
         "tmux kill-session -t {exact} 2>/dev/null; \
          d=\"$HOME/.claude-profiles/\"{p}; \
          if [ -L \"$d\" ]; then rm -f -- \"$d\" || exit 1; \
-         elif [ -d \"$d\" ]; then rm -f -- {files} && rm -rf -- \"$d\" || exit 1; fi; \
+         elif [ -d \"$d\" ]; then \
+           if [ -d \"$d/projects\" ] && [ ! -L \"$d/projects\" ]; then \
+             for e in \"$d\"/projects/*/; do \
+               [ -d \"$e\" ] || continue; \
+               t=\"$HOME/.claude/projects/$(basename -- \"$e\")\"; \
+               mkdir -p -- \"$t\" || exit 1; \
+               for x in \"$e\"* \"$e\".[!.]*; do \
+                 [ -e \"$x\" ] || continue; \
+                 [ -e \"$t/$(basename -- \"$x\")\" ] || cp -Rp -- \"$x\" \"$t/\" || exit 1; \
+               done; \
+             done; \
+           fi; \
+           rm -f -- {files} && rm -rf -- \"$d\" || exit 1; fi; \
          [ -e \"$d\" ] || [ -L \"$d\" ] && exit 1; echo {OK_MARK}",
         p = quote(profile),
     )

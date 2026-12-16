@@ -358,7 +358,7 @@ const ONE_FN: &str = r#"one() {
   if [ -z "$f" ] || [ ! -f "$f" ]; then
     f=''
     if [ -n "$cid" ]; then
-      for c in "$HOME"/.claude/projects/*/"$cid".jsonl; do
+      for c in "$HOME"/.claude/projects/*/"$cid".jsonl "$HOME"/.claude-profiles/*/projects/*/"$cid".jsonl; do
         if [ -f "$c" ]; then f=$c; break; fi
       done
     fi
@@ -956,15 +956,19 @@ pub async fn maybe_collect(store: &Arc<Mutex<Store>>, ssh: &Arc<SshClient>) -> O
 /// once more while the row still names the old account, so what was spent
 /// since the last pass is booked to the account that spent it, not to the
 /// one switched to (w22-9). Best effort and bounded: skipped when usage is
-/// off or a pass is already in flight (two readers of one cursor would
-/// count a slice twice), and a failure only leaves the old behaviour.
+/// off, and a failure only leaves the old behaviour. A pass already in
+/// flight is waited for, within the same budget (two readers of one cursor
+/// would count a slice twice): returning at once let the 300 s pass reach
+/// this host after the relaunch and book the old account's last turn to
+/// the new one (review w20-4).
 pub async fn collect_before_switch(store: &Mutex<Store>, exec: &dyn SshExec, host: &str) {
-    let Some(_flight) = begin_flight() else {
-        return;
-    };
     let overrides = match store.lock() {
         Ok(s) if settings::get_bool(&s, settings::USAGE_ENABLED) => price_overrides(&s),
         _ => return,
+    };
+    let Some(_flight) = wait_for(begin_flight, SWITCH_READ_BUDGET, FLIGHT_POLL).await else {
+        tracing::debug!(host = %host, "usage read before a switch skipped: a pass is still running");
+        return;
     };
     let read = collect_host(store, exec, host, &overrides, now_unix());
     match tokio::time::timeout(SWITCH_READ_BUDGET, read).await {
@@ -976,7 +980,26 @@ pub async fn collect_before_switch(store: &Mutex<Store>, exec: &dyn SshExec, hos
     }
 }
 
-/// How long a restart waits for [`collect_before_switch`].
+/// How often [`collect_before_switch`] looks whether the pass in flight is
+/// done.
+const FLIGHT_POLL: Duration = Duration::from_millis(250);
+
+/// `take()` as soon as it answers, asked every `poll` for at most `budget`.
+async fn wait_for<T>(take: impl Fn() -> Option<T>, budget: Duration, poll: Duration) -> Option<T> {
+    let deadline = tokio::time::Instant::now() + budget;
+    loop {
+        if let Some(t) = take() {
+            return Some(t);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(poll).await;
+    }
+}
+
+/// How long a restart waits for [`collect_before_switch`]: for a pass in
+/// flight to end, and then for its own read.
 const SWITCH_READ_BUDGET: Duration = Duration::from_secs(15);
 
 use crate::store::now_unix;
@@ -2067,6 +2090,34 @@ mod tests {
         assert!(!due(true, 0, None));
         assert!(!due(true, 300, Some(Duration::from_secs(299))));
         assert!(due(true, 300, Some(Duration::from_secs(300))));
+    }
+
+    /// Review w20-4: a switch waits for the usage pass in flight instead
+    /// of skipping its read, and gives up once the budget is spent.
+    #[tokio::test(start_paused = true)]
+    async fn a_switch_waits_for_the_pass_in_flight_within_its_budget() {
+        let busy = Arc::new(AtomicBool::new(true));
+        let take = {
+            let busy = Arc::clone(&busy);
+            move || (!busy.load(Ordering::SeqCst)).then_some(())
+        };
+        let poll = Duration::from_millis(250);
+        let release = {
+            let busy = Arc::clone(&busy);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                busy.store(false, Ordering::SeqCst);
+            })
+        };
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            wait_for(&take, Duration::from_secs(15), poll).await,
+            Some(())
+        );
+        assert!(started.elapsed() >= Duration::from_secs(2));
+        release.await.unwrap();
+        busy.store(true, Ordering::SeqCst);
+        assert_eq!(wait_for(&take, Duration::from_secs(1), poll).await, None);
     }
 
     #[test]

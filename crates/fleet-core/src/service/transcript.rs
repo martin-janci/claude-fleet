@@ -193,13 +193,14 @@ if [ -z "$f" ]; then
     if [ -n "$phys" ]; then cwd="$phys"; fi
     enc=$(printf '%s' "$cwd" | sed 's/[^A-Za-z0-9]/-/g')
     for r in "$HOME/.claude/projects" "$HOME"/.claude-profiles/*/projects; do
-      if [ -f "$r/$enc/$id.jsonl" ]; then f="$r/$enc/$id.jsonl"; break; fi
+      c="$r/$enc/$id.jsonl"
+      if [ -f "$c" ] && {{ [ -z "$f" ] || [ "$c" -nt "$f" ]; }}; then f="$c"; fi
     done
   fi
 fi
 if [ -z "$f" ]; then
   for c in "$HOME"/.claude/projects/*/"$id".jsonl "$HOME"/.claude-profiles/*/projects/*/"$id".jsonl; do
-    if [ -f "$c" ]; then f="$c"; break; fi
+    if [ -f "$c" ] && {{ [ -z "$f" ] || [ "$c" -nt "$f" ]; }}; then f="$c"; fi
   done
 fi
 if [ -z "$f" ]; then printf '{NO_TRANSCRIPT} %s\n' "$id" >&2; exit 4; fi

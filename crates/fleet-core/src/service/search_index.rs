@@ -67,7 +67,7 @@ pub fn batch_script(targets: &[Target], cap: i64, budget: i64) -> String {
   if [ "$budget" -le 0 ]; then return 0; fi
   if [ -z "$f" ] || [ ! -f "$f" ]; then
     f=''
-    for c in "$HOME"/.claude/projects/*/"$cid".jsonl; do
+    for c in "$HOME"/.claude/projects/*/"$cid".jsonl "$HOME"/.claude-profiles/*/projects/*/"$cid".jsonl; do
       if [ -f "$c" ]; then f=$c; break; fi
     done
   fi

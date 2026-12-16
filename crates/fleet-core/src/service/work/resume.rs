@@ -512,12 +512,22 @@ pub(crate) const TRANSCRIPT_PROBE_TAG: &str = "fleet-transcript=";
 /// (expanded host-side, never interpolated from fleet).
 const HOME_PROJECTS: &str = "\"$HOME\"/.claude/projects";
 
+/// The same for login profiles that keep their own `projects` directory
+/// instead of the link to the host's (a profile first signed in by hand):
+/// one glob over every profile. Through the usual link it names the same
+/// files again, which an existence check does not mind.
+const PROFILE_PROJECTS: &str = "\"$HOME\"/.claude-profiles/*/projects";
+
 /// The directory a transcript path starts from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TranscriptRoot<'a> {
     /// `$HOME/.claude/projects` on the host.
     Home,
-    /// A stored `<…>/.claude/projects` directory (from a hook-reported
+    /// Every login profile's `projects` on the host
+    /// (`$HOME/.claude-profiles/*/projects`).
+    Profiles,
+    /// A stored `<…>/.claude/projects` directory, or a profile's own
+    /// `<…>/.claude-profiles/<name>/projects` (from a hook-reported
     /// transcript path).
     Dir(&'a str),
 }
@@ -532,11 +542,18 @@ fn valid_slug(slug: &str) -> bool {
         && !slug.chars().any(|c| c.is_control())
 }
 
-/// An absolute, `.`/`..`-free, control-free `…/.claude/projects` directory.
+/// An absolute, `.`/`..`-free, control-free `…/.claude/projects` directory,
+/// or a login profile's own `…/.claude-profiles/<name>/projects` (the shape
+/// `hooks::valid_transcript_path` stores since #1160; reviews w04-1, w11-2).
 fn valid_projects_dir(dir: &str) -> bool {
+    let profile_own = || {
+        dir.strip_suffix("/projects")
+            .and_then(|d| d.rsplit_once("/.claude-profiles/"))
+            .is_some_and(|(_, name)| crate::validate::claude_profile(name).is_ok())
+    };
     dir.starts_with('/')
         && dir.len() <= 4096
-        && dir.ends_with("/.claude/projects")
+        && (dir.ends_with("/.claude/projects") || profile_own())
         && !dir.chars().any(|c| c.is_control())
         && !dir.split('/').any(|c| c == ".." || c == ".")
 }
@@ -554,6 +571,7 @@ pub fn transcript_path_expr(
     crate::validate::claude_session_id(claude_session_id).map_err(|e| e.message)?;
     let root = match root {
         TranscriptRoot::Home => HOME_PROJECTS.to_string(),
+        TranscriptRoot::Profiles => PROFILE_PROJECTS.to_string(),
         TranscriptRoot::Dir(d) if valid_projects_dir(d) => crate::shell::quote(d),
         TranscriptRoot::Dir(d) => return Err(format!("refusing transcript directory {d:?}")),
     };
@@ -587,7 +605,8 @@ pub fn transcript_probe_script(
 /// PURE: the shell words, quoted and validated, where `claude_session_id`'s
 /// transcript may be: the path a conversation row recorded (when it still
 /// validates), then the glob under every project of the host's
-/// `$HOME/.claude/projects`. Shared by the transcript probe and the
+/// `$HOME/.claude/projects`, then the same under every login profile's own
+/// `projects`. Shared by the transcript probe and the
 /// summary run (work graph M13.4c).
 pub fn transcript_candidates(
     stored_path: Option<&str>,
@@ -607,6 +626,11 @@ pub fn transcript_candidates(
     }
     paths.push(transcript_path_expr(
         TranscriptRoot::Home,
+        None,
+        claude_session_id,
+    )?);
+    paths.push(transcript_path_expr(
+        TranscriptRoot::Profiles,
         None,
         claude_session_id,
     )?);
@@ -2248,7 +2272,7 @@ mod tests {
         assert!(p.modes[0].ok, "{:?}", p.modes);
         let calls = probe_calls(&fake);
         let want = format!(
-            r#"for f in '/home/it'\''s/.claude/projects'/'-p-o-r'/'{CID}.jsonl' "$HOME"/.claude/projects/*/'{CID}.jsonl'; do"#
+            r#"for f in '/home/it'\''s/.claude/projects'/'-p-o-r'/'{CID}.jsonl' "$HOME"/.claude/projects/*/'{CID}.jsonl' "$HOME"/.claude-profiles/*/projects/*/'{CID}.jsonl'; do"#
         );
         assert!(calls[0].starts_with(&want), "{}", calls[0]);
     }
@@ -2267,6 +2291,26 @@ mod tests {
         assert_eq!(
             transcript_path_expr(Dir("/home/u/.claude/projects"), Some("x"), CID).unwrap(),
             format!("'/home/u/.claude/projects'/'x'/'{CID}.jsonl'")
+        );
+        // A login profile's own projects directory (reviews w04-1, w11-2).
+        assert_eq!(
+            transcript_path_expr(
+                Dir("/home/u/.claude-profiles/tech_chuck/projects"),
+                Some("x"),
+                CID
+            )
+            .unwrap(),
+            format!("'/home/u/.claude-profiles/tech_chuck/projects'/'x'/'{CID}.jsonl'")
+        );
+        let stored = format!("/home/u/.claude-profiles/tech_chuck/projects/-p/{CID}.jsonl");
+        let cands = transcript_candidates(Some(&stored), CID).unwrap();
+        assert_eq!(
+            cands,
+            [
+                format!("'/home/u/.claude-profiles/tech_chuck/projects'/'-p'/'{CID}.jsonl'"),
+                format!("\"$HOME\"/.claude/projects/*/'{CID}.jsonl'"),
+                format!("\"$HOME\"/.claude-profiles/*/projects/*/'{CID}.jsonl'"),
+            ]
         );
         // Not a UUID.
         for id in [
@@ -2292,6 +2336,9 @@ mod tests {
             "relative/.claude/projects",
             "/h/../.claude/projects",
             "/h/./.claude/projects",
+            "/h/.claude-profiles/projects",
+            "/h/.claude-profiles/a b/projects",
+            "/h/.claude-profiles/p/other",
         ] {
             assert!(
                 transcript_path_expr(Dir(dir), None, CID).is_err(),
@@ -2345,6 +2392,14 @@ mod tests {
         let script = transcript_probe_script(None, CID).unwrap();
         assert_eq!(run(script.clone()).await, TranscriptProbe::Absent);
         std::fs::write(proj.join(format!("{CID}.jsonl")), "{}").unwrap();
+        assert_eq!(run(script.clone()).await, TranscriptProbe::Present);
+        // Under a login profile's own projects directory, with no stored
+        // path: found by the second glob (reviews w04-1, w11-2).
+        std::fs::remove_file(proj.join(format!("{CID}.jsonl"))).unwrap();
+        let own = home.path().join(".claude-profiles/tech_chuck/projects/-p");
+        std::fs::create_dir_all(&own).unwrap();
+        assert_eq!(run(script.clone()).await, TranscriptProbe::Absent);
+        std::fs::write(own.join(format!("{CID}.jsonl")), "{}").unwrap();
         assert_eq!(run(script).await, TranscriptProbe::Present);
     }
 
