@@ -51,7 +51,7 @@ fn a_repeated_decision_at_the_cap_is_still_one_card_not_an_error() {
     let m = mission(&s);
     let card = |d: String| NewCard {
         decision_id: Box::leak(d.into_boxed_str()),
-        source: "loop",
+        source: "planner",
         kind: "ask",
         ..Default::default()
     };
@@ -63,6 +63,15 @@ fn a_repeated_decision_at_the_cap_is_still_one_card_not_an_error() {
         s.add_card(m, &card("new".into())).unwrap_err().code,
         codes::E_LIMIT
     );
+    // Review w28-3: the loop's own ask (an item's, a brake's) is never
+    // refused at the cap.
+    let ask = NewCard {
+        decision_id: "loop:ask:0:1",
+        source: "loop",
+        kind: "ask",
+        ..Default::default()
+    };
+    assert!(s.add_card(m, &ask).unwrap().is_some());
 }
 
 #[test]

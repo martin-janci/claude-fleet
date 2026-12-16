@@ -187,12 +187,19 @@ pub fn plan_steps_deciding(
     let budget_left = (p.max_tasks as i64 - input.counts.total).max(0);
     let mut slots = (input.max_parallel as i64 - input.counts.open).max(0);
     let mut spent = 0i64;
+    // Whether any node's step was dropped for the attempt budget, in any
+    // arm (review w28-4): a failed item with retries left or a finished
+    // one waiting for its review or test gets no step either.
+    let over_budget = std::cell::Cell::new(false);
     let take = |slots: &mut i64, spent: &mut i64| -> bool {
         if *slots > 0 && *spent < budget_left {
             *slots -= 1;
             *spent += 1;
             true
         } else {
+            if *spent >= budget_left {
+                over_budget.set(true);
+            }
             false
         }
     };
@@ -298,6 +305,14 @@ pub fn plan_steps_deciding(
             }
             _ => {}
         }
+    }
+    if over_budget.get() && !budget_asked {
+        steps.push(Step::new(
+            "ask",
+            None,
+            None,
+            format!("the mission used its {} attempts", p.max_tasks),
+        ));
     }
     // A finite mission whose members are all done completes, once its own
     // done_when (on the root) holds.
@@ -470,10 +485,14 @@ fn verify_steps(
             .filter(|c| c.state == "fail")
             .map(|c| format!("{}: {}", c.line, c.detail))
             .collect();
-        let by_run = v
-            .checks
-            .iter()
-            .any(|c| c.state == "fail" && matches!(c.kind.as_str(), "review" | "test" | "ci"));
+        // A retry the loop applies for the planner's answer to this ask
+        // (`decided`: the retry cap lifted to `u32::MAX`) takes a line a
+        // person failed too, with their reason as its context (review
+        // w22-3): only a fresh plan asks about it.
+        let by_run = max_retries == u32::MAX
+            || v.checks
+                .iter()
+                .any(|c| c.state == "fail" && matches!(c.kind.as_str(), "review" | "test" | "ci"));
         if by_run && (impls.len() as u32) <= max_retries {
             if take() {
                 out.push(

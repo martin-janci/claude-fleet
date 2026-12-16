@@ -177,7 +177,25 @@ pub fn check_line(
 ) -> Result<CondCheck, IpcError> {
     let cond = parse_cond(line);
     let kind = cond.kind();
-    if let Some(r) = recorded.iter().find(|r| r.line == line) {
+    // A person's check of a review, test or CI line holds for the work it
+    // was made on (review w28-5, the `gate::run_evidence` rule): an
+    // implement run started after it redid that work, so the line is
+    // judged from its runs again.
+    let redone_after = |at: i64| -> Result<bool, IpcError> {
+        Ok(match cond {
+            Cond::Review | Cond::Test(_) | Cond::Ci(_) => s
+                .latest_item_task(item.id, "implement")?
+                .is_some_and(|t| t.created_at > at),
+            Cond::Person => false,
+        })
+    };
+    let recorded = recorded
+        .iter()
+        .find(|r| r.line == line)
+        .map(|r| redone_after(r.at).map(|redone| (!redone).then_some(r)))
+        .transpose()?
+        .flatten();
+    if let Some(r) = recorded {
         let mut c = check(
             line,
             kind,

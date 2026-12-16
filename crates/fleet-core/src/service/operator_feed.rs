@@ -585,6 +585,59 @@ pub fn mission_condition(id: i64, name: &str, reason: &str) -> Condition {
     }
 }
 
+/// PURE: [`mission_condition`] told apart by the card it waits on (review
+/// w28-6): a paused mission waits on its brake ("it paused: <why>", fleet's
+/// own words), a `question` whose oldest open ask is the loop's on fleet's
+/// question about a task, and only a planner's ask on its planner. Each
+/// cause has its own key, so a planner question that turns into a brake is
+/// told again.
+pub fn mission_condition_of(
+    m: &crate::store::MissionRow,
+    reason: &str,
+    cards: &[crate::store::CardRow],
+) -> Condition {
+    use crate::service::attention::{is_brake_card, BRAKE_QUESTION_PREFIX};
+    let (id, name) = (m.id, m.name.as_str());
+    let open = || cards.iter().filter(|c| c.state == "open");
+    if reason == "question" && m.state == "paused" {
+        let why = open()
+            .filter(|c| is_brake_card(c))
+            .min_by_key(|c| c.created_at)
+            .and_then(|c| {
+                c.payload
+                    .as_ref()?
+                    .get("question")?
+                    .as_str()
+                    .map(str::to_string)
+            })
+            .and_then(|q| q.strip_prefix(BRAKE_QUESTION_PREFIX).map(str::to_string))
+            .unwrap_or_else(|| "a brake fired".into());
+        return Condition {
+            key: format!("m{id}:brake"),
+            text: format!(
+                "mission #{id} \"{name}\" waits on a person: it paused: {why}; a person resumes it \
+                 or raises its budget"
+            ),
+        };
+    }
+    if reason == "question" {
+        let loop_asks = open()
+            .filter(|c| c.kind == "ask")
+            .min_by_key(|c| c.created_at)
+            .is_some_and(|c| c.source == "loop");
+        if loop_asks {
+            return Condition {
+                key: format!("m{id}:loop_ask"),
+                text: format!(
+                    "mission #{id} \"{name}\" waits on a person: fleet asks what to do about \
+                     one of its tasks (a failure, a check, or a run it cannot start)"
+                ),
+            };
+        }
+    }
+    mission_condition(id, name, reason)
+}
+
 /// PURE: the autofix lines. A live finding whose fix needs a person (or
 /// that has no fix fleet can run, or whose automatic fix stopped working)
 /// is a problem, as is a safe fix fleet will not run by itself
@@ -876,8 +929,9 @@ fn conditions(
         if crate::service::work::orchestrate::fill_spend(s, &mut m, now).is_err() {
             continue;
         }
-        if let Some(w) = m.waiting_on {
-            out.push(mission_condition(m.id, &m.name, w.reason.as_str()));
+        if let Some(w) = m.waiting_on.as_ref() {
+            let cards = s.mission_cards(m.id, 200).unwrap_or_default();
+            out.push(mission_condition_of(&m, w.reason.as_str(), &cards));
         }
     }
     // F15: what Control handed out that went wrong on its own.
