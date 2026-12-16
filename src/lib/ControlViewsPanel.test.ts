@@ -16,7 +16,7 @@ import { expectAccessible } from './a11y_check';
 import { openInControl } from './control_room';
 import { siblingsFold } from './prefs';
 import { tick } from 'svelte';
-import { findings, fixedRecently, type Finding } from './autofix';
+import { findings, findingsError, fixedRecently, type Finding } from './autofix';
 
 // Redesign step 9.4: the Views panel beside Control's chat.
 
@@ -279,6 +279,7 @@ describe('Problems & fixes (autofix)', () => {
   afterEach(() => {
     findings.set([]);
     fixedRecently.set([]);
+    findingsError.set(null);
   });
 
   it('keeps the findings hidden with Later in their own fold', () => {
@@ -294,6 +295,15 @@ describe('Problems & fixes (autofix)', () => {
     const row = getByTestId('control-problems-fixed-row');
     expect(row.textContent).toContain('Update the agent on mercury · 2 tries');
     expect(row.textContent).toContain('host mercury');
+  });
+
+  it('review r17-9: a failed read says so and keeps what fleet last knew', async () => {
+    findings.set([base]);
+    findingsError.set({ code: 'E_HUB_UNREACHABLE', message: 'hub unreachable' });
+    const { getByTestId } = render(ControlViewsPanel);
+    await tick();
+    expect(getByTestId('control-problems-error').textContent).toContain('Could not read problems from the hub');
+    expect(getByTestId('control-problems').textContent).toContain('The agent on mercury is behind');
   });
 
   it('Check now asks the hub to look again at once (review w09-6)', async () => {

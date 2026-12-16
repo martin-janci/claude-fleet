@@ -25,7 +25,22 @@ export interface ClientAction {
   host: string;
 }
 
-export type FindingState = 'open' | 'verifying' | 'apply_failed' | 'dismissed' | 'cleared';
+/** `retired`: no longer checked (its host or session is gone, or the
+ *  check was turned off); an apply can answer it, the list never holds it. */
+export type FindingState = 'open' | 'verifying' | 'apply_failed' | 'dismissed' | 'cleared' | 'retired';
+
+/** The states the list holds: everything else (cleared, retired) is over. */
+const LIVE: readonly FindingState[] = ['open', 'verifying', 'apply_failed', 'dismissed'];
+export function isLive(f: Pick<Finding, 'state'>): boolean {
+  return LIVE.includes(f.state);
+}
+
+/** How long the hub re-checks a fix before it calls it failed: mirrors
+ *  `AUTOFIX_VERIFY_SECS` (crates/fleet-core/src/service/autofix/sync.rs). */
+export const VERIFY_SECS = 600;
+/** How long a fix may still be running after it started, as FixCard's
+ *  `running` reads it. */
+export const RUNNING_SECS = 60;
 
 export interface Finding {
   id: number;
@@ -117,10 +132,15 @@ function take(r: Result<Findings>): Result<Findings> {
   return r;
 }
 
-function replace(row: Finding) {
-  const live = row.state !== 'cleared';
-  findings.set([...get(findings).filter((x) => x.id !== row.id), ...(live ? [row] : [])].sort((a, b) => a.first_seen_at - b.first_seen_at || a.id - b.id));
-  if (!live && row.attempts > 0) fixedRecently.set([row, ...get(fixedRecently).filter((x) => x.id !== row.id)]);
+/** Put the hub's answer for `asked` in the list. The answer may be another
+ *  row (review r17-3: the problem came back as a new episode while the fix
+ *  ran, and the hub retired the old one), so both ids go. Only a cleared row
+ *  that a fix ran on lists as fixed; a retired one was not fixed (r17-10). */
+function replace(row: Finding, asked: number = row.id) {
+  const live = isLive(row);
+  const drop = (x: Finding) => x.id !== row.id && x.id !== asked;
+  findings.set([...get(findings).filter(drop), ...(live ? [row] : [])].sort((a, b) => a.first_seen_at - b.first_seen_at || a.id - b.id));
+  if (row.state === 'cleared' && row.attempts > 0) fixedRecently.set([row, ...get(fixedRecently).filter(drop)]);
 }
 
 /** Fix: the hub runs the fix and re-checks. The row comes back as it now
@@ -128,14 +148,14 @@ function replace(row: Finding) {
  *  `apply_failed` with the reason. */
 export async function applyFinding(id: number): Promise<Result<Finding>> {
   const r = await invokeCmd<Finding>('autofix_apply', { id });
-  if (r.ok && r.value) replace(r.value);
+  if (r.ok && r.value) replace(r.value, id);
   return r;
 }
 
 /** Later: hide it for a day. */
 export async function dismissFinding(id: number): Promise<Result<Finding>> {
   const r = await invokeCmd<Finding>('autofix_dismiss', { id, until: null });
-  if (r.ok && r.value) replace(r.value);
+  if (r.ok && r.value) replace(r.value, id);
   return r;
 }
 
@@ -188,18 +208,59 @@ export function autoWords(f: Finding, nowSecs: number): string | null {
   return `Fleet tries this fix again by itself in ~${mins} min.`;
 }
 
+/** A clock time, "14:32", for the card's lines. */
+function clock(secs: number): string {
+  return new Date(secs * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+const COULD_NOT_CHECK = 'could not check: ';
+
 /** The state of a finding in a few words, for the card's status line. */
-export function stateWords(f: Finding): string | null {
+export function stateWords(f: Finding, nowSecs: number = Date.now() / 1000): string | null {
+  const err = f.last_error?.trim() || null;
   switch (f.state) {
     case 'verifying':
-      return 'Fix applied — checking that it worked…';
+      // Review r17-6 (r08-2): the fix's own re-check already ran by the time
+      // a row sits here, so say so, and until when fleet keeps looking.
+      if (f.last_attempt_at == null) return 'Fix applied — checking that it worked…';
+      if (nowSecs - f.last_attempt_at < RUNNING_SECS) return 'Fix running — checking that it worked…';
+      return `The fix ran, but fleet still sees the problem. It checks again until ${clock(f.last_attempt_at + VERIFY_SECS)}.`;
     case 'apply_failed':
-      return f.last_error ? `The fix did not work: ${f.last_error}` : 'The fix did not work.';
+      return err ? `The fix did not work: ${err}` : 'The fix did not work.';
+    case 'open':
+      // Review r17-2: an open row with a note is not a fresh finding. Either a
+      // fix ran and nobody could check it, or the last try was not run.
+      if (!err) return null;
+      if (err.startsWith(COULD_NOT_CHECK)) return `A fix ran, but fleet could not check that it worked: ${err.slice(COULD_NOT_CHECK.length)}`;
+      return f.attempts > 0 ? `A fix ran, but fleet could not confirm it: ${err}` : `The last try did not run: ${err}`;
     case 'dismissed':
       return 'Hidden until later.';
     case 'cleared':
       return 'Resolved.';
+    case 'retired':
+      return 'No longer checked.';
     default:
       return null;
   }
+}
+
+/** The AI's answer words in stuck.ai's evidence (review r17-12), as a person
+ *  reads them. A hub that already words them passes through unchanged. */
+const AI_STEP_WORDS: Record<string, string> = {
+  enter: 'press Enter',
+  recreate: 'restart Claude Code',
+  wait: 'wait, it is recovering',
+  needs_person: 'a person has to answer',
+};
+
+/** One "What fleet saw" line, with any raw AI answer word put in words. */
+export function evidenceWords(line: string): string {
+  const m = /^(the AI's suggested step[^:]*: )([a-z_]+)$/.exec(line);
+  return m && AI_STEP_WORDS[m[2]] ? m[1] + AI_STEP_WORDS[m[2]] : line;
+}
+
+/** The session a `session:<id>` subject names, or null. */
+export function subjectSession(subject: string): number | null {
+  const m = /^session:(\d+)$/.exec(subject);
+  return m ? Number(m[1]) : null;
 }

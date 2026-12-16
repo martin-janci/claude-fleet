@@ -21,10 +21,14 @@ import {
   loadFindings,
   operatorFinding,
   autoWords,
+  applyFinding,
+  evidenceWords,
   stateWords,
   subjectWords,
   type Finding,
 } from './autofix';
+import { sessions } from './sessions';
+import { session } from './hosts_fixture';
 
 const inv = mockedInvoke as ReturnType<typeof vi.fn>;
 
@@ -104,6 +108,56 @@ describe('the findings store', () => {
     expect(stateWords(finding({ state: 'apply_failed', last_error: 'boom' }))).toBe('The fix did not work: boom');
     expect(stateWords(finding())).toBeNull();
   });
+
+  it('review r17-2: an open row with a note says a fix ran, or that the last try did not run', () => {
+    expect(stateWords(finding({ attempts: 1, last_error: 'could not check: mercury is unreachable' }))).toBe(
+      'A fix ran, but fleet could not check that it worked: mercury is unreachable',
+    );
+    expect(stateWords(finding({ last_error: 'that session moved on; nothing was sent' }))).toBe(
+      'The last try did not run: that session moved on; nothing was sent',
+    );
+  });
+
+  it('review r17-6: a verifying row says the fix ran, fleet still sees it, and until when it checks', () => {
+    const v = finding({ state: 'verifying', attempts: 1, last_attempt_at: 1000 });
+    expect(stateWords(v, 1010)).toContain('Fix running');
+    const later = stateWords(v, 1100)!;
+    expect(later).toMatch(/^The fix ran, but fleet still sees the problem\. It checks again until .+\.$/);
+    const until = new Date(1600 * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    expect(later).toContain(until);
+  });
+
+  it('review r17-12: the AI’s answer word reads as plain words', () => {
+    expect(evidenceWords("the AI's suggested step (83% sure): needs_person")).toBe("the AI's suggested step (83% sure): a person has to answer");
+    expect(evidenceWords("the AI's suggested step: recreate")).toBe("the AI's suggested step: restart Claude Code");
+    expect(evidenceWords('the screen asks for a login')).toBe('the screen asks for a login');
+  });
+});
+
+describe('apply answers (review r17-3, r17-10)', () => {
+  it('an answer for a new episode replaces the old card: one card, not listed as fixed', async () => {
+    live = [finding()];
+    await loadFindings();
+    inv.mockImplementation(async (cmd: string) => {
+      if (cmd === 'autofix_apply') return finding({ id: 9, state: 'verifying', attempts: 0, first_seen_at: 5 });
+      return null;
+    });
+    await applyFinding(7);
+    expect(get(findings).map((f) => f.id)).toEqual([9]);
+    expect(get(fixedRecently)).toEqual([]);
+  });
+
+  it('a retired answer drops the finding and is not listed as fixed', async () => {
+    live = [finding()];
+    await loadFindings();
+    inv.mockImplementation(async (cmd: string) => {
+      if (cmd === 'autofix_apply') return finding({ state: 'retired', attempts: 1 });
+      return null;
+    });
+    await applyFinding(7);
+    expect(get(findings)).toEqual([]);
+    expect(get(fixedRecently)).toEqual([]);
+  });
 });
 
 describe('autoWords (review w09-4)', () => {
@@ -163,6 +217,51 @@ describe('FixCard', () => {
     await r.rerender({ finding: failed });
     expect(screen.queryByTestId('fix-card-status')).toBeNull();
     expect(screen.getAllByText(/boom/)).toHaveLength(1);
+  });
+
+  it('review r17-1: a refused fix says why and leaves the card as it was', async () => {
+    live = [finding()];
+    await loadFindings();
+    inv.mockImplementation(async (cmd: string, args: unknown) => {
+      calls.push({ cmd, args });
+      if (cmd === 'autofix_findings') return { findings: live, fixed, can_apply: true };
+      if (cmd === 'autofix_apply') throw { code: 'E_INVALID', message: 'that session moved on since its screen was read; nothing was sent' };
+      return null;
+    });
+    render(FixCard, { props: { finding: live[0] } });
+    await fireEvent.click(screen.getByTestId('fix-card-fix'));
+    await fireEvent.click(await screen.findByTestId('fix-card-confirm'));
+    await waitFor(() => expect(screen.getByTestId('fix-card-failure').textContent).toContain('that session moved on'));
+    expect(get(findings).map((f) => f.id)).toEqual([7]);
+    // The row is read again, so the list is the hub's.
+    await waitFor(() => expect(calls.filter((c) => c.cmd === 'autofix_findings').length).toBeGreaterThan(1));
+    expect(screen.getByTestId('fix-card-fix')).toBeTruthy();
+  });
+
+  it('review r17-8: the failure goes once the row moves on', async () => {
+    live = [finding()];
+    await loadFindings();
+    inv.mockImplementation(async (cmd: string) => {
+      if (cmd === 'autofix_findings') return { findings: live, fixed, can_apply: true };
+      if (cmd === 'autofix_apply') throw { code: 'E_SSH', message: 'ssh: connect to host mercury port 22: Connection refused' };
+      return null;
+    });
+    const r = render(FixCard, { props: { finding: live[0] } });
+    await fireEvent.click(screen.getByTestId('fix-card-fix'));
+    await fireEvent.click(await screen.findByTestId('fix-card-confirm'));
+    await screen.findByTestId('fix-card-failure');
+    await r.rerender({ finding: finding({ state: 'verifying', attempts: 1, last_attempt_at: 50 }) });
+    expect(screen.queryByTestId('fix-card-failure')).toBeNull();
+  });
+
+  it('review r17-12: a session’s problem offers to open the session', () => {
+    sessions.set([session('mercury', 'fleet-12', { id: 12 })]);
+    try {
+      render(FixCard, { props: { finding: finding({ kind: 'stuck.ai', subject: 'session:12', fix: null }) } });
+      expect(screen.getByTestId('fix-card-open-session').textContent).toBe('Open session');
+    } finally {
+      sessions.set([]);
+    }
   });
 
   it('offers no Fix or Later on a device that may not apply', async () => {

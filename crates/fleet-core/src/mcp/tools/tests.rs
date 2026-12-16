@@ -23556,6 +23556,9 @@ async fn autofix_lists_the_operator_finding_and_a_trusted_device_fixes_it() {
         .unwrap(),
     );
     assert_eq!(applied["state"], "cleared");
+    // r01-7 / r08-1: the answer is the row as `explain` shows it, so a
+    // card never reads a missing `auto_runs` as "fleet runs this by itself".
+    assert_eq!(applied["auto_runs"], false);
 }
 
 #[tokio::test]

@@ -804,7 +804,7 @@
         "level": "none"
       },
       "default": "2",
-      "help": "Automatic restores one session may get per 24 hours, failed ones included. Past it the session waits for a person.",
+      "help": "Automatic restores one session may get per 24 hours, failed ones included. Past it fleet stops; if this loss's own restores failed that often, it waits for a person.",
       "key": "recovery.max_attempts",
       "kind": {
         "max": 20,
@@ -3663,6 +3663,47 @@
       "value": "off"
     },
     {
+      "ai": "suggest",
+      "danger": {
+        "level": "none"
+      },
+      "default": "off",
+      "help": "When Jev's turn outcome (in Assist) reads a screen as stuck that no rule knows, ask what gets it moving. Sends the screen's end, so reply-text consent is needed too. Assist offers a restart on its conversation for you to press; other answers are advice.",
+      "key": "decide.jev.stuck_triage",
+      "kind": {
+        "options": [
+          "off",
+          "shadow",
+          "assist"
+        ],
+        "type": "choice"
+      },
+      "label": "Jev: how to get a stuck screen moving",
+      "modified": false,
+      "option_labels": [
+        [
+          "off",
+          "Off"
+        ],
+        [
+          "shadow",
+          "Shadow: record only"
+        ],
+        [
+          "assist",
+          "Assist: propose a fix"
+        ]
+      ],
+      "restart": "none",
+      "scope": "fleet",
+      "tags": [
+        "experimental",
+        "ai"
+      ],
+      "unit": "none",
+      "value": "off"
+    },
+    {
       "ai": "never",
       "danger": {
         "level": "confirm",
@@ -3689,10 +3730,10 @@
       "ai": "never",
       "danger": {
         "level": "confirm",
-        "message": "Claude's own text from sessions outside every organisation will be sent to TypeSafe too: the turn outcome and a routine run's outcome (the end of a session's screen, a few lines), the summary check (up to 80 KB of a session's transcript: prompts, replies and tool lines), mission triage (a worker's own summary), the duplicate check (an agent's reasons for a proposed task) and quick answer (an agent's reasons on a chat form)."
+        "message": "Claude's own text from sessions outside every organisation will be sent to TypeSafe too: the turn outcome and a routine run's outcome (the end of a session's screen, a few lines), the summary check (up to 80 KB of a session's transcript: prompts, replies and tool lines), mission triage (a worker's own summary), the duplicate check (an agent's reasons for a proposed task), quick answer (an agent's reasons on a chat form) and stuck-screen triage (the same end of a session's screen, when it reads as stuck)."
       },
       "default": "false",
-      "help": "Also send Claude's own text from sessions in no organisation, on top of the sessions themselves, for whichever of the turn outcome, a routine run's outcome, the summary check, mission triage, the duplicate check and quick answer is on. The confirmation says what each sends.",
+      "help": "Also send Claude's own text from sessions in no organisation, on top of the sessions themselves, for whichever of the turn outcome, a routine run's outcome, the summary check, mission triage, the duplicate check, quick answer and stuck-screen triage is on. The confirmation says what each sends.",
       "key": "decide.jev.unassigned_reply",
       "kind": {
         "type": "bool"
@@ -5579,6 +5620,11 @@
             {
               "hint": "A killed session due back on a loaded host, or after a failed recovery: resume now, wait or move.",
               "key": "decide.jev.restore_timing",
+              "type": "field"
+            },
+            {
+              "hint": "A stuck screen no rule knows: offers a restart for you to press; other answers are advice.",
+              "key": "decide.jev.stuck_triage",
               "type": "field"
             },
             {
@@ -8006,10 +8052,10 @@
             "text": "sends replies to Jev",
             "when": "true"
           },
-          "confirm": "Claude's text from this org's sessions (redacted) will be sent to TypeSafe when Decisions (Jev) is on, for each of these use cases that is on: the turn outcome and a routine run's outcome (the end of a session's screen, a few lines), the summary check (up to 80 KB of a session's transcript: prompts, replies and tool lines), mission triage (a worker's own summary), the duplicate check (an agent's reasons for a proposed task) and quick answer (an agent's reasons on a chat form).",
+          "confirm": "Claude's text from this org's sessions (redacted) will be sent to TypeSafe when Decisions (Jev) is on, for each of these use cases that is on: the turn outcome and a routine run's outcome (the end of a session's screen, a few lines), the summary check (up to 80 KB of a session's transcript: prompts, replies and tool lines), mission triage (a worker's own summary), the duplicate check (an agent's reasons for a proposed task), quick answer (an agent's reasons on a chat form) and stuck-screen triage (the same end of a session's screen, when it reads as stuck).",
           "default": false,
           "edit": "jev_reply",
-          "help": "On top of Jev above: let Claude's text from this org's sessions, redacted and with code replaced by placeholders, go to TypeSafe's decision model for each of these use cases that is on: the turn outcome and a routine run's outcome (the end of a session's screen, a few lines), the summary check (up to 80 KB of a session's transcript: prompts, replies and tool lines), mission triage (a worker's own summary), the duplicate check (an agent's reasons for a proposed task) and quick answer (an agent's reasons on a chat form). Off by default (D48).",
+          "help": "On top of Jev above: let Claude's text from this org's sessions, redacted and with code replaced by placeholders, go to TypeSafe's decision model for each of these use cases that is on: the turn outcome and a routine run's outcome (the end of a session's screen, a few lines), the summary check (up to 80 KB of a session's transcript: prompts, replies and tool lines), mission triage (a worker's own summary), the duplicate check (an agent's reasons for a proposed task), quick answer (an agent's reasons on a chat form) and stuck-screen triage (the same end of a session's screen, when it reads as stuck). Off by default (D48).",
           "id": "jev_reply_allowed",
           "label": "Also allow Claude's own text (outcomes, checks, triage, agents' reasons)",
           "on_off": true,

@@ -93,7 +93,7 @@ Scope says where a value lives: *fleet* is one value for the whole fleet, kept o
 |---|---|---|---|---|
 | `recovery.auto_restore` | `true` | on / off | fleet | Resume a session when its host killed the process (out of memory), its tmux server stopped or the host rebooted, noted on its timeline. Control is restarted, or moved to another host once its own has been silent for five minutes, and told. |
 | `recovery.grace_secs` | `60` | seconds, `0` = at once | fleet | How long after a session is lost before it is brought back, so a reboot is recognised as one and the memory that ran out can settle. |
-| `recovery.max_attempts` | `2` | 0–20, `0` = never | fleet | Automatic restores one session may get per 24 hours, failed ones included. Past it the session waits for a person. |
+| `recovery.max_attempts` | `2` | 0–20, `0` = never | fleet | Automatic restores one session may get per 24 hours, failed ones included. Past it fleet stops; if this loss's own restores failed that often, it waits for a person. |
 | `recovery.max_mem_pressure` | `20` | 1–100% | fleet | Memory pressure on a host at or over which killed sessions wait to be brought back. The host's out-of-memory killer acts at 50 by default; restoring near it only feeds the next kill. |
 
 ## Agents
@@ -294,8 +294,9 @@ Scope says where a value lives: *fleet* is one value for the whole fleet, kept o
 | `decide.jev.resume_or_new` | `off` | `off` / `shadow` / `assist` | fleet | Proposing, in New session, whether to resume a past session of the same work or start fresh. A single recent past session decides without Jev. Shadow only records; assist suggests. Experimental. |
 | `decide.jev.limit_switch` | `off` | `off` / `shadow` / `assist` | fleet | Asking which login an out-of-credit session should resume under when it is switched automatically. The login with the most headroom is used either way; Jev's pick is recorded beside it so the two can be compared. Experimental. |
 | `decide.jev.restore_timing` | `off` | `off` / `shadow` / `assist` | fleet | Asking whether a killed session due back on a loaded host, or one whose recovery failed, should resume now, wait or move. Off: wait while loaded. Assist follows the answer, never past the low-memory floor; a move is only noted. Experimental. |
+| `decide.jev.stuck_triage` | `off` | `off` / `shadow` / `assist` | fleet | When Jev's turn outcome (in Assist) reads a screen as stuck that no rule knows, ask what gets it moving. Sends the screen's end, so reply-text consent is needed too. Assist offers a restart on its conversation for you to press; other answers are advice. Experimental. |
 | `decide.jev.unassigned` | `false` | on / off | fleet | Also send sessions and tickets that belong to no organisation. Experimental. Asks to confirm. |
-| `decide.jev.unassigned_reply` | `false` | on / off | fleet | Also send Claude's own text from sessions in no organisation, on top of the sessions themselves, for whichever of the turn outcome, a routine run's outcome, the summary check, mission triage, the duplicate check and quick answer is on. The confirmation says what each sends. Experimental. Asks to confirm. |
+| `decide.jev.unassigned_reply` | `false` | on / off | fleet | Also send Claude's own text from sessions in no organisation, on top of the sessions themselves, for whichever of the turn outcome, a routine run's outcome, the summary check, mission triage, the duplicate check, quick answer and stuck-screen triage is on. The confirmation says what each sends. Experimental. Asks to confirm. |
 | `decide.jev.timeout_ms` | `1500` | 100–30000 ms | fleet | How long one call may take. A call is never retried. |
 | `decide.jev.breaker_failures` | `5` | 1–100 | fleet | Failed calls in a row that open the circuit breaker. |
 | `decide.jev.breaker_open_secs` | `300` | 10–86400 seconds | fleet | How long an open breaker refuses calls. |
