@@ -2115,6 +2115,12 @@ impl SshExec for LocalExec {
 /// shows "couldn't reach the host" rather than ssh's raw line under a tmux
 /// code; `None` for any other exit. Only for a REMOTE run: a local script
 /// may exit 255 itself.
+///
+/// `E_SSH` ("nothing ran") only when ssh says it never got in (a connect
+/// failure, [`crate::ssh_diag::classify::connect_failure_kind`]). Any other
+/// 255, "Connection to h closed by remote host." or a ServerAlive timeout,
+/// dropped a session that may have run the command: `E_SSH_TIMEOUT`, which
+/// the clients word as "it may have gone through" (review w23-1).
 pub fn host_unreached(host: &str, out: &Output) -> Option<IpcError> {
     (out.status.code() == Some(255)).then(|| {
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -2123,7 +2129,14 @@ pub fn host_unreached(host: &str, out: &Output) -> Option<IpcError> {
         // opens with nor a login banner (review w06-3).
         let why = crate::ssh_diag::failure_line(out.status.code(), &stderr)
             .unwrap_or_else(|| stderr.trim().to_string());
-        IpcError::new(codes::E_SSH, format!("ssh to {host} failed: {why}"))
+        if crate::ssh_diag::classify::connect_failure_kind(&stderr).is_some() {
+            IpcError::new(codes::E_SSH, format!("ssh to {host} failed: {why}"))
+        } else {
+            IpcError::new(
+                codes::E_SSH_TIMEOUT,
+                format!("the connection to {host} dropped; the command may have run: {why}"),
+            )
+        }
     })
 }
 
@@ -2207,6 +2220,34 @@ pub fn control_dir_is_private(dir: &std::path::Path) -> bool {
 mod tests {
     use super::*;
 
+    /// Review w23-4: `run_shell_reached` turns an unreached remote host
+    /// into `E_SSH`, a dropped session into `E_SSH_TIMEOUT`, and leaves a
+    /// local script's own 255 alone.
+    #[tokio::test]
+    async fn run_shell_reached_words_ssh_failures_and_spares_local() {
+        use crate::ssh_fake::{FakeSsh, Match, Reply};
+        let fake = FakeSsh::new();
+        fake.unreachable("h1");
+        let e = run_shell_reached(&fake, "h1", "true", Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, codes::E_SSH, "{}", e.message);
+        fake.on_host(
+            "h2",
+            Match::Any,
+            Reply::fail(255, "Connection to h2 closed by remote host.\n"),
+        );
+        let e = run_shell_reached(&fake, "h2", "true", Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, codes::E_SSH_TIMEOUT, "{}", e.message);
+        fake.on_host("local", Match::Any, Reply::fail(255, "my own exit"));
+        let out = run_shell_reached(&fake, "local", "exit 255", Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(out.status.code(), Some(255));
+    }
+
     /// Review w06-3: a changed host key reads as one line naming the kind,
     /// as the host's probe words it, not as ssh's `@@@` banner.
     #[cfg(unix)]
@@ -2238,6 +2279,12 @@ mod tests {
         )
         .unwrap();
         assert!(e.message.contains("No route to host"), "{}", e.message);
+        assert_eq!(e.code, codes::E_SSH);
+        // Review w23-1: a session that dropped after the command started
+        // may have run it.
+        let e = host_unreached("mac", &out("Connection to mac closed by remote host.\n")).unwrap();
+        assert_eq!(e.code, codes::E_SSH_TIMEOUT, "{}", e.message);
+        assert!(codes::may_have_run(&e.code));
         assert!(host_unreached(
             "mac",
             &Output {

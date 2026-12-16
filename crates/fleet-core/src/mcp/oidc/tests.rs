@@ -739,4 +739,9 @@ fn a_start_refused_for_its_own_address_costs_the_hub_nothing() {
     assert!(start_budget(&rate, "203.0.113.7", interval).is_err());
     // ...and did not take the hub-wide slot: another person's start passes.
     assert!(start_budget(&rate, "198.51.100.9", interval).is_ok());
+    // Review w23-5: a third address refused by the hub-wide spacing is not
+    // charged for it, and starts once the slot frees.
+    assert!(start_budget(&rate, "192.0.2.44", interval).is_err());
+    std::thread::sleep(GLOBAL_START_INTERVAL + Duration::from_millis(50));
+    assert!(start_budget(&rate, "192.0.2.44", interval).is_ok());
 }

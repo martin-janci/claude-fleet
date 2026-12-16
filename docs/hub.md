@@ -891,9 +891,12 @@ the same loop, just in the foreground, under whatever supervises it instead.)
   writes to the child and closes.
 - **Reconnecting.** It reconnects after any drop, waiting up to 60 s with
   jitter. A connection the hub has accepted resets that wait. It answers the
-  hub's heartbeat, which the hub sends every 30 s. It gives up on a hub that
-  has been silent for three heartbeats. The hub drops an agent that misses
-  two.
+  hub's heartbeat, which the hub sends every 30 s. After a heartbeat with
+  nothing from the hub it pings the hub, so a connection whose far end is
+  gone fails at once. It gives up on a hub that has been silent for three
+  heartbeats, and redials at once after the machine was asleep (its log
+  then says so rather than blaming the hub). The hub drops an agent that
+  misses two.
 - **Stopping.** Stopping or restarting the service (SIGTERM, or Ctrl-C under
   `run`) kills every command still running and refuses new ones, then exits
   within 10 s. The unit uses `KillMode=process`, so systemd itself stops

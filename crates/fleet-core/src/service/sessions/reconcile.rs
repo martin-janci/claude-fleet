@@ -854,9 +854,42 @@ struct Down {
 struct DownHosts(
     std::sync::Mutex<std::collections::HashMap<String, Down>>,
     std::sync::OnceLock<i64>,
+    /// The reconcile tick's period in seconds, `0` while unknown.
+    std::sync::atomic::AtomicI64,
 );
 
+/// Tell the down-host watch how often hosts are probed
+/// (`reconcile.interval_secs`), so a gap between two failed probes counts
+/// as sleep only when it is well past that period (review w22-2).
+pub(crate) fn note_probe_period(secs: u64) {
+    down_hosts().set_period(secs);
+}
+
 impl DownHosts {
+    fn set_period(&self, secs: u64) {
+        self.2.store(
+            i64::try_from(secs).unwrap_or(i64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// How far apart two failed probes may be and still be one watch:
+    /// [`WATCH_GAP_SECS`], or three probe periods plus a probe's timeout
+    /// when the probes are spaced further than that. With a fixed 180 s a
+    /// `reconcile.interval_secs` of 300 restarted the watch on every probe,
+    /// and no dead host was ever reported (review w22-2).
+    fn watch_gap(&self) -> i64 {
+        let period = self.2.load(std::sync::atomic::Ordering::Relaxed);
+        if period <= 0 {
+            return WATCH_GAP_SECS;
+        }
+        WATCH_GAP_SECS.max(
+            period
+                .saturating_mul(3)
+                .saturating_add(HOST_PROBE_TIMEOUT.as_secs() as i64),
+        )
+    }
+
     /// `agent_offline`: the probe failed because no agent is connected,
     /// which a redial may fix within [`AGENT_REDIAL_GRACE_SECS`].
     fn note_down(&self, alias: &str, error: &str, agent_offline: bool, now: i64) -> DownLog {
@@ -871,7 +904,7 @@ impl DownHosts {
         });
         // Nobody probed for longer than a few ticks: this process was not
         // watching (a closed lid), so the silence it observed starts again.
-        if now - d.seen > WATCH_GAP_SECS {
+        if now - d.seen > self.watch_gap() {
             d.watched_since = now;
         }
         d.seen = now;
@@ -2968,6 +3001,22 @@ mod down_log_tests {
             ),
             Some(20)
         );
+    }
+
+    /// Review w22-2: with probes 300 s apart (`reconcile.interval_secs`)
+    /// the watch is unbroken, so a dead host's silence grows; a sleep far
+    /// past the period still restarts it.
+    #[test]
+    fn a_slow_probe_period_is_not_read_as_sleep() {
+        let d = DownHosts::default();
+        d.set_period(300);
+        let ssh = |at| d.note_down("ctl", "timed out", false, at);
+        ssh(1000);
+        ssh(1300);
+        ssh(1600);
+        assert_eq!(d.since("ctl"), Some(1000));
+        ssh(1600 + 32_400);
+        assert_eq!(d.since("ctl"), Some(1600 + 32_400));
     }
 
     /// A hub restart or a reset socket leaves an agent host without its

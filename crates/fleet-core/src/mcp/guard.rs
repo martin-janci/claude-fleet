@@ -2439,6 +2439,21 @@ impl RateLimiter {
             .len()
     }
 
+    /// Whether [`Self::check`] would allow `key` now, recording nothing.
+    pub fn peek(&self, key: &str, interval: Duration) -> Result<(), Duration> {
+        let now = Instant::now();
+        let b = self
+            .last
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match b.entries.get(key) {
+            Some(prev) if now.saturating_duration_since(*prev) < interval => {
+                Err(interval - now.saturating_duration_since(*prev))
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub fn check_at(&self, key: &str, now: Instant, interval: Duration) -> Result<(), Duration> {
         self.check_at_capped(key, now, interval, usize::MAX)
     }

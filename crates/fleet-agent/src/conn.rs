@@ -543,6 +543,11 @@ pub enum SessionEnd {
     Closed(String),
     /// [`SILENT_BEATS`] beats with nothing from the hub.
     HubSilent,
+    /// A beat came long after the last one: this machine was asleep, and
+    /// the hub has dropped the connection meanwhile (review w23-3: this
+    /// used to read as `HubSilent`, which sent the operator looking at the
+    /// hub or the network).
+    Suspended,
     /// The hub sent something that is not a hub frame; the agent closed it.
     Protocol(String),
     /// Either side's protocol version was out of the other's range — the
@@ -564,6 +569,7 @@ impl std::fmt::Display for SessionEnd {
         match self {
             Self::Closed(why) => write!(f, "connection closed: {why}"),
             Self::HubSilent => write!(f, "nothing from the hub for {SILENT_BEATS} heartbeats"),
+            Self::Suspended => write!(f, "this machine was asleep; reconnecting"),
             Self::Protocol(why) => write!(f, "the hub broke the protocol: {why}"),
             Self::VersionRefused(why) => write!(f, "protocol version refused: {why}"),
             Self::Superseded(why) => write!(
@@ -833,7 +839,11 @@ where
                     }
                 }
                 if !alive {
-                    break SessionEnd::HubSilent;
+                    break if slept {
+                        SessionEnd::Suspended
+                    } else {
+                        SessionEnd::HubSilent
+                    };
                 }
             }
         }
@@ -844,7 +854,10 @@ where
     inflight.lock().unwrap_or_else(|e| e.into_inner()).clear();
     match &end {
         SessionEnd::Closed(_) | SessionEnd::Superseded(_) => writer.abort(),
-        SessionEnd::HubSilent | SessionEnd::Protocol(_) | SessionEnd::VersionRefused(_) => {
+        SessionEnd::HubSilent
+        | SessionEnd::Suspended
+        | SessionEnd::Protocol(_)
+        | SessionEnd::VersionRefused(_) => {
             let code = match &end {
                 SessionEnd::VersionRefused(_) => CloseCode::from(VERSION_REFUSED_CLOSE_CODE),
                 _ => CloseCode::Policy,
@@ -2818,6 +2831,28 @@ mod tests {
         // connection that reached `pair()` at all: a compliant hub always
         // welcomes it first, and that alone is something heard.
         assert!(served.heard_any);
+    }
+
+    /// Review w14-1 / w23-3: a silent beat writes a ping to the hub, so a
+    /// connection whose far end is gone errs at once instead of after
+    /// three beats.
+    #[tokio::test]
+    async fn a_silent_beat_pings_the_hub() {
+        let mut p = pair().await;
+        assert!(p.beat().await, "still riding the barrier's own life signal");
+        assert!(p.beat().await, "one silent beat");
+        let pinged = tokio::time::timeout(PATIENCE, async {
+            loop {
+                match p.hub.next().await {
+                    Some(Ok(Message::Ping(_))) => return true,
+                    Some(Ok(_)) => continue,
+                    _ => return false,
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(pinged, "the agent pinged the hub after a silent beat");
     }
 
     #[tokio::test]

@@ -58,6 +58,10 @@ pub enum Cause {
     /// The agent is connected and answers with a frame this hub cannot
     /// read (`E_AGENT_PROTOCOL`): a version skew, not an absent agent.
     AgentProtocol,
+    /// The agent's connection ended while a probe was in flight
+    /// (`registry::lost_mid_request`): a crash or a path that resets, not
+    /// a version skew (review w22-4).
+    AgentDropping,
     Dns,
     Timeout,
     Refused,
@@ -73,6 +77,7 @@ impl Cause {
         match self {
             Cause::AgentOffline => "agent_offline",
             Cause::AgentProtocol => "agent_protocol",
+            Cause::AgentDropping => "agent_dropping",
             Cause::Dns => "dns",
             Cause::Timeout => "timeout",
             Cause::Refused => "refused",
@@ -136,6 +141,10 @@ pub fn cause(transport: &str, code: Option<&str>, message: Option<&str>) -> Caus
         return Cause::AgentOffline;
     }
     if code == codes::E_AGENT_PROTOCOL {
+        // `lost_mid_request`: the connection went, the frames were fine.
+        if message.is_some_and(|m| m.contains("ended mid-request")) {
+            return Cause::AgentDropping;
+        }
         return Cause::AgentProtocol;
     }
     match message.and_then(|m| stored_kind(m).or_else(|| ssh_kind(m))) {
@@ -281,6 +290,12 @@ fn explain(
              That is usually a version skew between the agent and the hub: update the agent on \
              {alias} to the hub's version. Restarting it brings the same binary back, so fleet \
              does not."
+        ),
+        Cause::AgentDropping => format!(
+            "{alias}'s fleet-agent connects, but its connection keeps dropping in the middle \
+             of the hub's requests. Either the agent crashes while answering (look at its log \
+             on {alias}: `journalctl --user -u fleet-agent`), or something on the network path \
+             resets the connection (a proxy, a NAT or VPN timeout)."
         ),
         Cause::AgentOffline => {
             let way_in = if ssh {
@@ -428,6 +443,9 @@ pub fn scan(cx: &ScanCx) -> Vec<Finding> {
             (Cause::AgentOffline, _) => format!("{alias}'s fleet agent is not connected"),
             (Cause::AgentProtocol, _) => {
                 format!("{alias}'s fleet agent answers in a way this hub cannot read")
+            }
+            (Cause::AgentDropping, _) => {
+                format!("{alias}'s fleet agent connection drops during requests")
             }
             (Cause::Dns | Cause::Timeout, Some(_)) => {
                 format!("{alias} is unreachable: its VPN or private network looks down")
@@ -868,11 +886,26 @@ mod tests {
             .any(|e| e.contains("has never answered")));
     }
 
+    /// Review w22-4: a connection lost mid-probe is not a version skew.
+    #[test]
+    fn a_connection_lost_mid_request_is_not_a_version_skew() {
+        let lost = crate::agent::registry::lost_mid_request("h");
+        assert_eq!(
+            cause("agent", Some(&lost.code), Some(&lost.message)),
+            Cause::AgentDropping
+        );
+        assert_eq!(
+            cause("agent", Some(codes::E_AGENT_PROTOCOL), Some("bad frame")),
+            Cause::AgentProtocol
+        );
+    }
+
     #[test]
     fn every_cause_has_words_a_person_can_act_on() {
         for c in [
             Cause::AgentOffline,
             Cause::AgentProtocol,
+            Cause::AgentDropping,
             Cause::Dns,
             Cause::Timeout,
             Cause::Refused,

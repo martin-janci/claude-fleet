@@ -922,21 +922,25 @@ fn not_configured() -> Response {
     )
 }
 
-/// The budget of one `/auth/oidc/start`: the address's own spacing first,
-/// then the hub-wide one. In that order a start its own address's budget
-/// refuses takes no hub-wide slot: charged the other way round, one address
-/// asking twice a second held the hub-wide slot for good and every other
-/// person's sign-in answered 429 (review w15-4).
+/// The budget of one `/auth/oidc/start`, shaped as `/pair`'s: the hub-wide
+/// spacing is peeked first, then the address's own is charged, then the
+/// hub-wide slot. A start its own address's budget refuses takes no
+/// hub-wide slot (charged the other way round, one address asking twice a
+/// second held it for good, review w15-4), and a start the hub-wide budget
+/// refuses costs its address nothing, so it can start as soon as the slot
+/// frees (review w23-5).
 fn start_budget(
     rate: &crate::mcp::guard::RateLimiter,
     key: &str,
     attempt_interval: Duration,
 ) -> Result<(), Duration> {
+    let global = attempt_interval.min(GLOBAL_START_INTERVAL);
+    rate.peek("oidc-start:*", global)?;
     rate.check(
         &format!("oidc-start:{key}"),
         attempt_interval.min(ATTEMPT_INTERVAL),
     )?;
-    rate.check("oidc-start:*", attempt_interval.min(GLOBAL_START_INTERVAL))
+    rate.check("oidc-start:*", global)
 }
 
 fn too_many(left: Duration) -> Response {
