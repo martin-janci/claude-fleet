@@ -20,7 +20,7 @@
     diagnoseLink,
     SIGNAL_LOST_AFTER_MS,
   } from './hub_connection';
-  import { checkForUpdate, desktopUpdate, installUpdate } from './updates';
+  import { checkForUpdate, desktopUpdate, installUpdate, updateProgress, type DesktopUpdate } from './updates';
   import { openUrl } from '@tauri-apps/plugin-opener';
   import { push, pushError } from './toasts';
   import Loader from './Loader.svelte';
@@ -62,13 +62,16 @@
   const signalLost = $derived(lost !== null && $lostSince !== null && now - $lostSince >= SIGNAL_LOST_AFTER_MS);
 
   // Review w89-2: "Update this app" gets a way to do it.
-  const canInstall = $derived(
-    $desktopUpdate?.status === 'update_available' && $desktopUpdate.install === 'in_place',
-  );
+  // A hub ahead of this app decides `update_required`, with a target when a
+  // release fits: that installs like `update_available` does (review w09-1).
+  const offered = (u: DesktopUpdate | null | undefined): boolean =>
+    !!u && (u.status === 'update_available' || u.status === 'update_required') && !!u.version;
+  const canInstall = $derived(offered($desktopUpdate) && $desktopUpdate?.install === 'in_place');
   let checking = $state(false);
   async function updateApp() {
     if (canInstall) {
-      void installUpdate();
+      const r = await installUpdate();
+      if (!r.ok) pushError(r.error, 'Update failed');
       return;
     }
     checking = true;
@@ -81,7 +84,7 @@
       return;
     }
     const u = r.value;
-    if (u.status !== 'update_available') {
+    if (!offered(u)) {
       push({ kind: 'info', message: 'No newer version of this app yet', sub: `This is ${u.installed}.` });
     } else if (u.install !== 'in_place') {
       const url = u.download_url;
@@ -142,8 +145,18 @@
         {#if retrying}
           <Button size="sm" disabled={pressed} testid="hub-retry-now" onclick={() => void retry()}>Retry now</Button>
         {:else if c.state === 'hub_too_new'}
-          <Button size="sm" disabled={checking} testid="hub-update-app" onclick={() => void updateApp()}
-            >{canInstall ? 'Update now' : checking ? 'Checking…' : 'Check for updates'}</Button
+          <Button
+            size="sm"
+            disabled={checking || $updateProgress !== null}
+            testid="hub-update-app"
+            onclick={() => void updateApp()}
+            >{$updateProgress !== null
+              ? 'Downloading…'
+              : canInstall
+                ? 'Update now'
+                : checking
+                  ? 'Checking…'
+                  : 'Check for updates'}</Button
           >
         {/if}
       {/snippet}

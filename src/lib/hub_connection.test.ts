@@ -168,6 +168,11 @@ describe('why the link is down (the transport\'s words, read)', () => {
     expect(diagnoseLink('', HUB)).toBeNull();
   });
 
+  it("the hub's own 503 that names its fix is not read as a restart (review w05-6)", () => {
+    expect(diagnoseLink('the hub answered 503 to GET /events: events are not enabled on this server', HUB)).toBeNull();
+    expect(diagnoseLink('the hub answered 503 to GET /events: error code: 503', HUB)!.cause).toBe('hub_restarting');
+  });
+
   it('a Cloudflare 530 is the tunnel, never "the hub is restarting"', () => {
     expect(diagnoseLink('the hub answered 530 to GET /events: error code: 1033', HUB)!.fix).toContain('cloudflared');
   });
@@ -349,6 +354,34 @@ describe('when the link was lost (step 3.14)', () => {
     );
     await fireEvent.click(screen.getByTestId('hub-update-app'));
     await vi.waitFor(() => expect(get(toasts).some((t) => t.message === 'No newer version of this app yet')).toBe(true));
+  });
+
+  it('a required update that can install in place is "Update now", and a failed install is said (review w09-1)', async () => {
+    const { toasts } = await import('./toasts');
+    const { desktopUpdate, updateProgress } = await import('./updates');
+    toasts.set([]);
+    desktopUpdate.set(null);
+    hubConnection.set(hubTooNew);
+    render(HubConnectionBanner, { props: { hubUrl: null } });
+    const required = { status: 'update_required', installed: '0.6.4', install: 'in_place', version: '0.6.5', download_url: null };
+    inv().mockImplementation(async (cmd: string) => {
+      if (cmd === 'update_check') return required;
+      if (cmd === 'update_install') throw { code: 'E_NETWORK', message: 'offline' };
+      return null;
+    });
+    const b = screen.getByTestId('hub-update-app');
+    expect(b.textContent).toContain('Check for updates');
+    await fireEvent.click(b);
+    await vi.waitFor(() => expect(screen.getByTestId('hub-update-app').textContent).toContain('Update now'));
+    expect(get(toasts).some((t) => t.message === 'No newer version of this app yet')).toBe(false);
+    await fireEvent.click(screen.getByTestId('hub-update-app'));
+    await vi.waitFor(() => expect(get(toasts).some((t) => t.message.includes('Update failed'))).toBe(true));
+    // While it downloads the button says so and takes no second press.
+    updateProgress.set({ downloaded: 1, total: 10 });
+    await vi.waitFor(() => expect(screen.getByTestId('hub-update-app').textContent).toContain('Downloading'));
+    expect(screen.getByTestId('hub-update-app').hasAttribute('disabled')).toBe(true);
+    updateProgress.set(null);
+    desktopUpdate.set(null);
   });
 
   it('a skew shows no loader', () => {

@@ -352,7 +352,7 @@
     if (at == null) return;
     for (const s of paused) {
       const t = atOf(s);
-      if (t != null) waitOut(s.id, t);
+      if (t != null) waitOut(s.id, t, s.account_uuid);
     }
     // Wait sends nothing (review w03-4): the rows read "Waiting until …" and
     // are ready again once the limit resets; a turn the limit cut off stays
