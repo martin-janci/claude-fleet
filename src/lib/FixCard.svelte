@@ -12,21 +12,47 @@
   import ConfirmDialog from './ConfirmDialog.svelte';
   import AddAccountDialog from './AddAccountDialog.svelte';
   import { push } from './toasts';
-  import { applyFinding, autoWords, canApplyFixes, dismissFinding, stateWords, subjectWords, type Finding } from './autofix';
+  import {
+    applyFinding,
+    autoWords,
+    canApplyFixes,
+    dismissFinding,
+    evidenceWords,
+    loadFindings,
+    RUNNING_SECS,
+    stateWords,
+    subjectSession,
+    subjectWords,
+    type Finding,
+  } from './autofix';
+  import { sessions } from './sessions';
+  import { displayName } from './attention';
+  import { focusSession } from './session_focus';
 
   let { finding, compact = false }: { finding: Finding; compact?: boolean } = $props();
 
   let open = $state(false);
   let confirming = $state(false);
   let busy = $state(false);
-  let failure = $state<string | null>(null);
+  // Review r17-8 (r08-7): a failure is about the row as it stood when the
+  // press happened (or as the answer left it). Once the row moves on (a pass
+  // re-checked it, another device acted), the alert goes with it.
+  let failure = $state<{ text: string; rows: string[] } | null>(null);
   let loginOn = $state<string | null>(null);
 
+  const rowKey = (f: Finding) => `${f.state}:${f.last_attempt_at ?? ''}:${f.attempts}`;
+  const shownFailure = $derived(failure && failure.rows.includes(rowKey(finding)) ? failure.text : null);
   const fix = $derived(finding.fix ?? null);
   const status = $derived(stateWords(finding));
+  // Review r17-12: a session's problem (a stuck screen) is looked at in the
+  // session itself; offer it when this window has that session.
+  const sessionRow = $derived.by(() => {
+    const id = subjectSession(finding.subject);
+    return id == null ? null : ($sessions.find((s) => s.id === id) ?? null);
+  });
   const autoLine = $derived(autoWords(finding, Date.now() / 1000));
   const running = $derived(
-    finding.state === 'verifying' && finding.last_attempt_at != null && Date.now() / 1000 - finding.last_attempt_at < 60,
+    finding.state === 'verifying' && finding.last_attempt_at != null && Date.now() / 1000 - finding.last_attempt_at < RUNNING_SECS,
   );
   const fixLabel = $derived(finding.state === 'apply_failed' ? 'Try again…' : 'Fix…');
 
@@ -35,23 +61,33 @@
     if (busy) return;
     busy = true;
     failure = null;
+    const pressed = rowKey(finding);
     const r = await applyFinding(finding.id);
     busy = false;
     if (!r.ok) {
-      failure = errorText(r.error);
+      // Review r17-1: a refused fix (nothing ran) answers an error with its
+      // reason, and the row stays as it was. A row that moved on meanwhile
+      // (E_INVALID: already cleared; E_NOTFOUND) is re-read now.
+      failure = { text: errorText(r.error), rows: [pressed] };
+      if (r.error.code === 'E_INVALID' || r.error.code === 'E_NOTFOUND') void loadFindings();
       return;
     }
-    if (r.value.state === 'cleared') push({ kind: 'success', message: `Fixed: ${finding.title ?? finding.kind}` });
-    else if (r.value.state === 'apply_failed') failure = r.value.last_error ?? 'The fix did not work.';
+    const what = finding.title ?? finding.kind;
+    if (r.value.state === 'cleared') push({ kind: 'success', message: `Fixed: ${what}` });
+    else if (r.value.state === 'retired')
+      push({ kind: 'info', message: `No longer checked: ${what}. Its host or session is gone, or the check is off.` });
+    else if (r.value.state === 'apply_failed')
+      failure = { text: r.value.last_error ?? 'The fix did not work.', rows: [pressed, rowKey(r.value)] };
   }
 
   async function later() {
     if (busy) return;
     busy = true;
     failure = null;
+    const pressed = rowKey(finding);
     const r = await dismissFinding(finding.id);
     busy = false;
-    if (!r.ok) failure = errorText(r.error);
+    if (!r.ok) failure = { text: errorText(r.error), rows: [pressed] };
   }
 </script>
 
@@ -76,7 +112,7 @@
     <div class="details" data-testid="fix-card-details">
       {#if finding.evidence.length}
         <p class="label">What fleet saw</p>
-        <ul>{#each finding.evidence as e, i (i)}<li>{e}</li>{/each}</ul>
+        <ul>{#each finding.evidence as e, i (i)}<li>{evidenceWords(e)}</li>{/each}</ul>
       {/if}
       {#if fix}
         <p class="label">What the fix does{fix.reversible ? '' : ' (cannot be undone)'}</p>
@@ -85,16 +121,17 @@
     </div>
   {/if}
   <!-- Review w19-10: the progress is announced; a failed fix says its error
-       once, in the alert, not again in the status line. -->
-  {#if status && !(failure && finding.state === 'apply_failed')}<p
+       once, in the alert, not again in the status line (nor a refusal, whose
+       note an open row carries, r17-1/r17-2). -->
+  {#if status && !(shownFailure && (finding.state === 'apply_failed' || finding.state === 'open'))}<p
       class="status"
-      class:warn={finding.state === 'apply_failed'}
+      class:warn={finding.state === 'apply_failed' || (finding.state === 'open' && !!finding.last_error)}
       role="status"
       data-testid="fix-card-status"
     >
       {status}
     </p>{/if}
-  {#if failure}<p class="status warn" role="alert" data-testid="fix-card-failure">{failure}</p>{/if}
+  {#if shownFailure}<p class="status warn" role="alert" data-testid="fix-card-failure">{shownFailure}</p>{/if}
   {#if autoLine}<p class="meta" data-testid="fix-card-auto">{autoLine}</p>{/if}
   <div class="actions">
     {#if fix}
@@ -113,6 +150,14 @@
     {:else if finding.action?.action === 'login'}
       <button type="button" class="btn btn--primary" data-testid="fix-card-login" onclick={() => (loginOn = finding.action!.host)}
         >Log in on {finding.action.host}</button
+      >
+    {/if}
+    {#if sessionRow}
+      <button
+        type="button"
+        class="btn"
+        data-testid="fix-card-open-session"
+        onclick={() => sessionRow && focusSession(sessionRow.id, displayName(sessionRow, true))}>Open session</button
       >
     {/if}
     {#if $canApplyFixes && finding.state !== 'dismissed'}
