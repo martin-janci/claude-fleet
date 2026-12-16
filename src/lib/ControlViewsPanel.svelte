@@ -49,7 +49,7 @@
   import { openRuns } from './automation';
   import LimitActions from './LimitActions.svelte';
   import FixCard from './FixCard.svelte';
-  import { fixedRecently, fixedWords, hiddenFindings, openFindings, scanFindings, subjectWords, watchFindings } from './autofix';
+  import { findingsError, fixedRecently, fixedWords, hiddenFindings, openFindings, scanFindings, subjectWords, watchFindings } from './autofix';
   import { push } from './toasts';
   import { onMount } from 'svelte';
   import { confirmQueue } from './confirms';
@@ -83,6 +83,7 @@
 
   // Problems & fixes (autofix): kept fresh while the panel is up.
   onMount(() => watchFindings());
+  const findingsReadFailed = $derived($findingsError != null && $findingsError.code !== 'E_HUB_PROTOCOL');
   // Needs you also counts Control's approvals and the missions waiting on
   // the person (review w04-7), not only session rows.
   onMount(() => {
@@ -301,7 +302,10 @@
           <input type="search" placeholder="Search sessions" aria-label="Search sessions" bind:value={query} data-testid="control-views-search" />
         </label>
       </div>
-      {#if $openFindings.length > 0 || $hiddenFindings.length > 0 || $fixedRecently.length > 0}
+      <!-- Review r17-9 (r08-9): a failed read says so and keeps what fleet
+           last knew, rather than hiding the section or passing an old list
+           off as current. A hub without autofix (E_HUB_PROTOCOL) has none. -->
+      {#if $openFindings.length > 0 || $hiddenFindings.length > 0 || $fixedRecently.length > 0 || findingsReadFailed}
         <section class="problems" aria-label="Problems & fixes" data-testid="control-problems">
           <h3 class="problems-title">
             Problems &amp; fixes{#if $openFindings.length > 0}{' '}<span class="count">{$openFindings.length}</span>{/if}
@@ -309,6 +313,11 @@
               >{checking ? 'Checking…' : 'Check now'}</button
             >
           </h3>
+          {#if findingsReadFailed && $findingsError}
+            <p class="problems-error" role="status" data-testid="control-problems-error">
+              Could not read problems from the hub ({errorText($findingsError, { read: true })}); showing what fleet last knew.
+            </p>
+          {/if}
           {#each $openFindings as f (f.id)}
             <FixCard finding={f} compact={true} />
           {/each}
@@ -637,6 +646,11 @@
     gap: var(--space-2);
     padding: var(--space-2) var(--space-3);
     border-bottom: 1px solid var(--border);
+  }
+  .problems-error {
+    margin: 0;
+    font-size: var(--text-xs);
+    color: var(--fg-muted);
   }
   .problems-title {
     margin: 0;
