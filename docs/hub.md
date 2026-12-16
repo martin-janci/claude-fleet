@@ -3562,6 +3562,9 @@ at startup; whether the fleet has that host is answered live, since hosts
 come and go while the hub runs. The setting is saved like the others, so a
 later bare `serve` keeps it. Changing it does not move a running operator:
 kill the old `fleet-operator` session first, then press the button again.
+A host a person chose with **Login** in Control's header (`operator_login`)
+comes before this setting while that host can take Control (reachable, in
+no org); docs/accounts.md → *Control's own login*.
 
 The configured host is the operator's *home*, not its only place. When the
 home is missing or its last probe failed, `ensure_operator` starts the agent

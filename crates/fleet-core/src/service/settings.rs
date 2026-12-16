@@ -1130,7 +1130,7 @@ pub const SPECS: &[Spec] = &[
         "true",
         Kind::Bool,
         "Move Control off a spent login",
-        "When Control's account hits its limit or its login is signed out, resume Control's conversation under another signed-in login with headroom: on its host first, then on another host.",
+        "When Control's account hits its limit or its login is signed out, resume Control's conversation under another signed-in login with headroom: on its host first, then on another host. Not while Control runs on a login you chose for it (Login in Control's header).",
     ),
     Spec::new(
         CONTROL_SWEEP,

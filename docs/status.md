@@ -334,7 +334,19 @@ Control is resumed under another login on its host (same conversation), else
 moved to another host (a new conversation, as the host-down move); a move
 whose session does not start gives the running Control its token back, so a
 failed move costs it nothing (#1134; docs/accounts.md → *Control's own
-login*). The feed
+login*). A person can choose Control's host and login by hand instead
+(**Login** in Control's header, `operator_login`, #1159): a birth lands
+there while it can take Control, the configured home (`--operator-host`)
+comes second, and a Control running on the chosen login is not switched at
+its limit; the choice is the fleet admin's (Control itself may only read
+it) and is stored only once the restart or move worked (review
+2026-12-15). Control's header also has **Restart** (#1155), and a
+terminal whose tmux session is gone offers Restart instead of a dead pane
+(#1158). Login profiles that keep their own `projects/` directory: fleet
+finds their transcripts (#1160), moves them (#1161) and copies the
+conversation along on a login switch, a fork into a new worktree and
+Remove login (review 2026-12-15; docs/accounts.md → *Login profiles*);
+it does not detect or repair that layout. The feed
 also reports an account hitting and leaving its limit and account switches
 done or failed.
 
