@@ -844,8 +844,10 @@ impl Store {
     /// (`last_touch_at`, which fleet's own prompts do not stamp), or opened
     /// (`last_viewed_at` after the run started; a `nothing` run is stamped
     /// viewed when it is read as such, so for it only a look over an hour
-    /// after it closed counts). Nor is one a safe-kill is under way for.
-    /// Nor a row that is no longer the run's (w05-1): a session id is
+    /// after it closed counts). Nor is one a safe-kill is under way for,
+    /// nor one waiting on a person's answer (a `blocked` status or an open
+    /// form, review w27-4: an `E_RUN_WAITING` run's fix is "Answer its
+    /// question"). Nor a row that is no longer the run's (w05-1): a session id is
     /// reused once its row is deleted, so a row this routine did not start,
     /// or one a later run started, is another session (as `run_session`).
     /// The runs of a deleted routine (`routine_id` NULL, migration 166) are
@@ -881,7 +883,9 @@ impl Store {
                 AND COALESCE(l.idle_since, CASE WHEN l.state = 'failed' THEN l.finished_at END) \
                     <= ?1 - CASE WHEN l.state = 'failed' THEN ?4 ELSE 0 END \
                 AND l.last_activity_at <= ?1 - CASE WHEN l.state = 'failed' THEN ?4 ELSE 0 END \
-                AND COALESCE(l.claude_status, '') <> 'working' \
+                AND COALESCE(l.claude_status, '') NOT IN ('working', 'blocked') \
+                AND NOT EXISTS (SELECT 1 FROM form_requests f \
+                                 WHERE f.session_id = l.sid AND f.state = 'pending') \
                 AND l.pinned_at IS NULL AND l.safe_kill_state IS NULL AND l.kind <> 'external' \
                 AND COALESCE(l.last_touch_at, 0) <= l.run_started \
                 AND (l.last_viewed_at IS NULL OR l.last_viewed_at <= l.run_started \
@@ -907,7 +911,8 @@ impl Store {
     /// it retried, so a run is retried at most once. Another skip ran
     /// nothing and does not end the wait (review w85-6). A failure a second run
     /// cannot fix is not retried (w06-2): the time cap or budget it hit, a
-    /// signed-out login, an account the project forbids. Oldest first.
+    /// signed-out login, an account the project forbids, a killed session
+    /// (w27-1). Oldest first.
     pub fn routine_runs_to_retry(
         &self,
         since: i64,
@@ -918,7 +923,7 @@ impl Store {
              WHERE rr.state = 'failed' \
                AND (COALESCE(rr.finished_at, rr.started_at) >= ?1 \
                     OR (rr.error_code = ?3 AND COALESCE(rr.finished_at, rr.started_at) >= ?2)) \
-               AND COALESCE(rr.error_code, '') NOT IN (?4, ?5, ?6, ?7, ?8) \
+               AND COALESCE(rr.error_code, '') NOT IN (?4, ?5, ?6, ?7, ?8, ?9, ?10) \
                AND r.enabled = 1 AND r.retry_once = 1 \
                AND (rr.trigger_ref IS NULL OR rr.trigger_ref NOT LIKE 'retry:%') \
                AND NOT EXISTS (SELECT 1 FROM routine_runs n \
@@ -938,6 +943,10 @@ impl Store {
                 crate::ipc_error::codes::E_ACCOUNT_FORBIDDEN,
                 // Its question is still open in its session (review w85-1).
                 crate::service::routines::fix::E_RUN_WAITING,
+                // A person killed its session to stop it (review w27-1).
+                crate::service::routines::fix::E_RUN_KILLED,
+                // Stopped at its turn after 24 hours (review w27-5).
+                crate::service::routines::fix::E_RUN_STALE_HARD,
             ],
             run,
         )?;

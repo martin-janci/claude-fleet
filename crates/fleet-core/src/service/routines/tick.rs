@@ -10,7 +10,8 @@
 
 use super::fix::{
     turn_code, E_NO_SESSION, E_PROMPT_NOT_DELIVERED, E_PROMPT_NOT_QUEUED, E_RUN_BUDGET,
-    E_RUN_STALE, E_RUN_TIME_CAP, E_RUN_WAITING, E_SESSION_LOST, E_SESSION_REMOVED,
+    E_RUN_KILLED, E_RUN_STALE, E_RUN_STALE_HARD, E_RUN_TIME_CAP, E_RUN_WAITING, E_SESSION_LOST,
+    E_SESSION_REMOVED,
 };
 use super::{
     decide, is_fleet_event, record_skip, repo_matches, stored_kind, trace, usd, Decision, EVENTS,
@@ -819,6 +820,30 @@ fn close(
     super::outcome::on_close(s, id, now)
 }
 
+/// A session is being killed: close each open run it is the session of as
+/// `E_RUN_KILLED` (review w27-1), before the kill ghosts and reaps its row.
+/// Settled later, the run read as a lost or removed session, a fault that
+/// `retry_once` started again. Best-effort: logged, never refused.
+pub(crate) fn on_session_killed(s: &Store, session_id: i64, now: i64) {
+    let runs = match s.running_routine_runs() {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(session_id, error = %e.message, "[routines] reading open runs on a kill failed");
+            return;
+        }
+    };
+    for run in runs.iter().filter(|r| r.session_id == Some(session_id)) {
+        let cost = match super::run_session(s, run) {
+            Ok(Some(row)) => row.usage.usage_cost_micros,
+            Ok(None) => continue,
+            Err(_) => run.cost_micros,
+        };
+        if let Err(e) = fail(s, run.id, E_RUN_KILLED, "its session was killed", cost, now) {
+            tracing::warn!(run = run.id, error = %e.message, "[routines] closing a killed run failed");
+        }
+    }
+}
+
 /// [`close`] a run failed, with its error code.
 fn fail(
     s: &Store,
@@ -1008,12 +1033,17 @@ fn settle_run(
         && (now - run.started_at > RUN_STALE_HARD_SECS
             || !session_working(&row, s.session_reconciled_at(sid)?, now))
     {
-        let why = if now - run.started_at > RUN_STALE_HARD_SECS {
-            "it was still at its turn after 24 hours; its turn was stopped"
+        // The 24 h bound has its own code (review w27-5): a Claude still at
+        // its turn would loop the same way in a retry.
+        let (code, why) = if now - run.started_at > RUN_STALE_HARD_SECS {
+            (
+                E_RUN_STALE_HARD,
+                "it was still at its turn after 24 hours; its turn was stopped",
+            )
         } else {
-            "no turn finished in 6 hours"
+            (E_RUN_STALE, "no turn finished in 6 hours")
         };
-        fail(s, run.id, E_RUN_STALE, why, cost, now)?;
+        fail(s, run.id, code, why, cost, now)?;
         // w06-3: closed, the run no longer holds `overlap: skip` off its
         // checkout, so its session must not go on in it either.
         stop.push((row.host_alias.clone(), row.tmux_name.clone()));
@@ -1784,6 +1814,33 @@ pub(super) async fn tick_event(deps: &Deps, r: &RoutineRow, now: i64) -> Result<
     res
 }
 
+/// While Pause all holds, each event routine's cursor follows the newest
+/// event, unjudged (review w27-2): on resume a routine does not fire on the
+/// backlog, oldest first, as `set_enabled` and `save` already keep it from
+/// firing on what happened while it was off. Best-effort.
+fn skip_paused_events(s: &Store) {
+    let routines = match s.event_routines() {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::debug!(error = %e.message, "[routines] reading event routines while paused failed");
+            return;
+        }
+    };
+    for r in routines {
+        match super::start_cursor(s, r.event.as_deref()) {
+            Ok(at) if at > r.event_cursor => {
+                if let Err(e) = s.set_routine_event_cursor(r.id, at) {
+                    tracing::debug!(routine = r.id, error = %e.message, "[routines] moving a paused cursor failed");
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::debug!(routine = r.id, error = %e.message, "[routines] reading the newest event failed")
+            }
+        }
+    }
+}
+
 /// One pass of the scheduler.
 pub async fn tick_once(deps: &Deps, now: i64) {
     let next = Some(TICK_EVERY);
@@ -1795,6 +1852,7 @@ pub async fn tick_once(deps: &Deps, now: i64) {
         .and_then(|s| {
             settle(&s, now, &mut stop)?;
             if !crate::service::loops::gate_in("routines", &s, next) {
+                skip_paused_events(&s);
                 return Ok(None);
             }
             // The controller is never closed unattended (`kill_session`
@@ -1806,9 +1864,32 @@ pub async fn tick_once(deps: &Deps, now: i64) {
                 CLOSES_PER_PASS,
             )?;
             close.retain(|(_, h, t)| controller.as_ref() != Some(&(h.clone(), t.clone())));
+            // A queued or Send later prompt would go with the row, and an
+            // open task loses its worker or requester: the idle killer and
+            // tidy keep such sessions, so does this close (review w35-1).
+            let queued: std::collections::HashSet<i64> =
+                s.sessions_with_deferred_prompts()?.into_iter().collect();
+            let tasked: std::collections::HashSet<i64> = s
+                .open_tasks()?
+                .into_iter()
+                .flat_map(|t| [t.worker_session_id, t.requester_session_id])
+                .flatten()
+                .collect();
+            close.retain(|(sid, _, _)| !queued.contains(sid) && !tasked.contains(sid));
             for (sid, _, _) in &close {
                 // Written first: the kill reaps the row moments later.
                 let _ = s.insert_session_event(*sid, "gc_killed", Some(CLOSED_DETAIL));
+                // The event goes with the reaped row; the journal keeps it
+                // (review w35-2).
+                if let Some(row) = s.get_session_by_id(*sid)? {
+                    crate::service::gc::journal_gc_close(
+                        &s,
+                        row.claude_session_id.as_deref(),
+                        &row.host_alias,
+                        &row.tmux_name,
+                        CLOSED_DETAIL,
+                    );
+                }
             }
             Ok(Some((s.routines_due(now)?, s.event_routines()?, close)))
         })
