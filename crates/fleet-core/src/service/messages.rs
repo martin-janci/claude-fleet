@@ -309,7 +309,7 @@ pub async fn send_message_scoped(
             ));
         } else {
             let header = pane_header(id, &from_row.tmux_name, &from_row.host_alias, &args.body);
-            match sessions::send_system_prompt(
+            match sessions::send_system_prompt_in_lane(
                 &to_row.host_alias,
                 &to_row.tmux_name,
                 &header,

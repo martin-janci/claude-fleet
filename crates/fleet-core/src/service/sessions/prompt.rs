@@ -1015,6 +1015,45 @@ pub async fn send_system_prompt(
     .await
 }
 
+/// [`send_system_prompt`] in the session's typing lane (review w32-1), for
+/// a caller that does not hold it already: a fleet reminder, a nudge or a
+/// message header never lands inside, or glued onto, a queued prompt's
+/// paste-then-Enter. Checked again on the row read in the lane: a session
+/// at a dialog or stuck is refused (`E_INVALID_STATE`), since Enter would
+/// answer the dialog. A caller already in the lane (inside
+/// `deferred::send_direct`) calls [`send_system_prompt`] itself.
+pub async fn send_system_prompt_in_lane(
+    host_alias: &str,
+    tmux_name: &str,
+    prompt: &str,
+    submit: bool,
+    store: &Mutex<Store>,
+    ssh: &Arc<SshClient>,
+) -> Result<(), IpcError> {
+    let id = crate::ipc_error::lock(store)?
+        .get_session(tmux_name, host_alias)?
+        .map(|r| r.id)
+        .ok_or_else(|| {
+            IpcError::new(
+                codes::E_NOTFOUND,
+                format!("session {tmux_name} not found on {host_alias}"),
+            )
+        })?;
+    let _lane = super::deferred::typing_lane(store, id).await;
+    if let Some(row) = crate::ipc_error::lock(store)?.get_session_by_id(id)? {
+        if submit && (row.claude_status.as_deref() == Some("blocked") || row.stuck_kind.is_some()) {
+            return Err(IpcError::new(
+                codes::E_INVALID_STATE,
+                format!(
+                    "session {tmux_name} is waiting on {}; nothing was typed",
+                    row.stuck_kind.as_deref().unwrap_or("a dialog")
+                ),
+            ));
+        }
+    }
+    send_system_prompt(host_alias, tmux_name, prompt, submit, store, ssh).await
+}
+
 // --- broadcast_prompt (fan-out to matching work sessions) ------------------
 
 /// Filter narrowing which work sessions a broadcast targets. Any field left

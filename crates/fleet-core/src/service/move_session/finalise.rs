@@ -114,6 +114,14 @@ pub(super) async fn finalise_source(
                 ),
             ));
         }
+        // The source's typing lane is held from the re-point of its queued
+        // prompts through its kill and the row's delete (review w32-3): a
+        // `queue_prompt` for the source in that window (it still reads
+        // `running`) waits, then reads a gone or ghost row and is refused,
+        // instead of inserting on the source id after the re-point and being
+        // deleted with the row. Nothing in the kill takes this lane.
+        let _source_lane =
+            crate::service::sessions::deferred::typing_lane(store, a.source_row_id).await;
         // Snapshot the source's lifetime usage and usage cursor before the
         // kill drops its row.
         let (source_usage, source_cursor) = store

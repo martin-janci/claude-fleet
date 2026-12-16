@@ -326,6 +326,19 @@ pub async fn refresh_orphans(
             Err(e) => tracing::warn!("[prs] refresh {url}: {e}"),
         }
     }
+    // An orphan's row has no live session whose row event would tell an
+    // open Pull requests page (review w30-6): one cheap `work:changed`
+    // (`what: "prs"`, ids only) says the PR list moved.
+    if changed > 0 {
+        if let Ok(s) = lock(store) {
+            s.emit_work_changed(crate::events::WorkChanged {
+                what: "prs".into(),
+                task_id: None,
+                rule_id: None,
+                view_id: None,
+            });
+        }
+    }
     changed
 }
 
