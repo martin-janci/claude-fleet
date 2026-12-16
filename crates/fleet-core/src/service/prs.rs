@@ -192,6 +192,46 @@ fn orphans_checked() -> &'static Mutex<std::collections::HashMap<String, i64>> {
     CHECKED.get_or_init(Default::default)
 }
 
+/// Most open orphans one pass looks at.
+const ORPHAN_CANDIDATES: u32 = 500;
+
+/// PURE: the orphans this pass reads, and `checked` brought up to date. The
+/// ones read longest ago first (never read: first of all, the stalest row
+/// leading), none read inside [`ORPHAN_STALE_SECS`], at most
+/// [`ORPHANS_PER_PASS`].
+///
+/// `checked` is the order, not only a skip (review w07-3): an unchanged
+/// row keeps its old `updated_at`, so it stays at the head of the
+/// candidates. Forgetting its read after [`ORPHAN_STALE_SECS`] made the
+/// same fifteen stalest rows take every pass, and the sixteenth was never
+/// read. An entry goes only when its PR is no longer a candidate.
+fn pick_orphans(
+    candidates: Vec<(String, String)>,
+    checked: &mut std::collections::HashMap<String, i64>,
+    now: i64,
+) -> Vec<(String, String)> {
+    checked.retain(|url, _| candidates.iter().any(|(u, _)| u == url));
+    let mut due: Vec<(i64, usize, (String, String))> = candidates
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            let at = checked.get(&c.0).copied();
+            at.is_none_or(|at| now - at >= ORPHAN_STALE_SECS)
+                .then(|| (at.unwrap_or(i64::MIN), i, c))
+        })
+        .collect();
+    due.sort_by_key(|(at, i, _)| (*at, *i));
+    let picks: Vec<(String, String)> = due
+        .into_iter()
+        .take(ORPHANS_PER_PASS)
+        .map(|(_, _, c)| c)
+        .collect();
+    for (url, _) in &picks {
+        checked.insert(url.clone(), now);
+    }
+    picks
+}
+
 /// The reconcile tick's hook: at most every [`ORPHAN_REFRESH_EVERY_SECS`],
 /// detached and single-flight, [`refresh_orphans`].
 pub fn maybe_refresh_orphans(
@@ -231,7 +271,7 @@ pub async fn refresh_orphans(
     now: i64,
 ) -> usize {
     let candidates = match lock(store).map_err(|e| e.to_string()).and_then(|s| {
-        s.orphan_open_pull_requests(now - ORPHAN_STALE_SECS, 50)
+        s.orphan_open_pull_requests(now - ORPHAN_STALE_SECS, ORPHAN_CANDIDATES)
             .map_err(|e| e.to_string())
     }) {
         Ok(rows) => rows,
@@ -240,19 +280,11 @@ pub async fn refresh_orphans(
             return 0;
         }
     };
-    let picks: Vec<(String, String)> = {
-        let mut checked = orphans_checked().lock().unwrap_or_else(|p| p.into_inner());
-        checked.retain(|_, at| now - *at < ORPHAN_STALE_SECS);
-        let picks: Vec<_> = candidates
-            .into_iter()
-            .filter(|(url, _)| !checked.contains_key(url))
-            .take(ORPHANS_PER_PASS)
-            .collect();
-        for (url, _) in &picks {
-            checked.insert(url.clone(), now);
-        }
-        picks
-    };
+    let picks = pick_orphans(
+        candidates,
+        &mut orphans_checked().lock().unwrap_or_else(|p| p.into_inner()),
+        now,
+    );
     let mut changed = 0;
     for (url, host) in picks {
         if crate::service::pr_shepherd::merge::validate_pr_url(&url).is_err() {
@@ -302,6 +334,34 @@ mod tests {
     use super::*;
     use crate::service::outcome::PrEvidence;
     use crate::store::PrSeenBy;
+
+    /// Review w07-3: twenty open PRs whose sessions are gone and that never
+    /// change. Every one is read, not the fifteen stalest for ever.
+    #[test]
+    fn every_unchanged_orphan_gets_its_turn() {
+        let candidates: Vec<(String, String)> = (1..=20)
+            .map(|n| (format!("https://github.com/o/r/pull/{n}"), "h".to_string()))
+            .collect();
+        let mut checked = std::collections::HashMap::new();
+        let mut reads: std::collections::HashMap<String, usize> = Default::default();
+        for pass in 0..8 {
+            let now = 10_000 + pass * ORPHAN_REFRESH_EVERY_SECS;
+            let picks = pick_orphans(candidates.clone(), &mut checked, now);
+            assert!(picks.len() <= ORPHANS_PER_PASS);
+            for (url, _) in picks {
+                *reads.entry(url).or_default() += 1;
+            }
+        }
+        for (url, _) in &candidates {
+            assert!(reads.get(url).is_some_and(|n| *n >= 1), "{url}: {reads:?}");
+        }
+        // The stalest rows come round again only after the rest were read.
+        assert_eq!(reads["https://github.com/o/r/pull/1"], 2);
+        // A PR that left the candidates (merged, or refreshed by a session)
+        // is forgotten.
+        pick_orphans(candidates[..3].to_vec(), &mut checked, 99_000);
+        assert_eq!(checked.len(), 3);
+    }
 
     fn seed(s: &Store, n: i64, state: &str, session_id: i64, project_id: Option<i64>, at: i64) {
         let ev = PrEvidence {
