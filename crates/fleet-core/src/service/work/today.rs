@@ -32,6 +32,9 @@ pub const STALE_AFTER_SECS: i64 = 3 * 86_400;
 pub const DEFAULT_WINDOW_SECS: i64 = 86_400;
 /// At most this many groups and shipped entries, each.
 pub const TODAY_MAX: usize = 200;
+/// How many pages of `TODAY_MAX` ended links Today reads for its Shipped
+/// list at most, before the caller's fence (review w37-4).
+const TODAY_SHIPPED_PAGES: i64 = 10;
 
 pub const BUCKET_WAITING: &str = "waiting";
 pub const BUCKET_IN_PROGRESS: &str = "in_progress";
@@ -500,8 +503,22 @@ pub fn today(
     // which name one link the caller already reached by id"; the read fence
     // is `scope_links_for`, which runs the person half over every link that
     // survived the org one.
-    let mut links = s.recent_ended_work_links(since, TODAY_MAX as i64)?;
-    orgs::scope_links_for(&s, view, &mut links)?;
+    //
+    // Review w37-4: the cut comes after the filters. Only shipped work
+    // links are read, and in pages until `TODAY_MAX` the caller may see (or
+    // the end), so teammates' links do not use up the caller's places.
+    let mut links = Vec::new();
+    for page in 0..TODAY_SHIPPED_PAGES {
+        let limit = TODAY_MAX as i64;
+        let mut got = s.recent_shipped_work_links(since, limit, page * limit)?;
+        let last = (got.len() as i64) < limit;
+        orgs::scope_links_for(&s, view, &mut got)?;
+        links.extend(got);
+        if last || links.len() >= TODAY_MAX {
+            break;
+        }
+    }
+    links.truncate(TODAY_MAX);
     let mut ended = Vec::new();
     for link in links {
         if link.role != "work" || link.snap_pr_url.is_none() {
