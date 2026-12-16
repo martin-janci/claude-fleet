@@ -92,6 +92,18 @@ pub enum FixPlan {
         tmux_name: String,
         profile: String,
     },
+    /// Restart a session whose screen J2 read as stuck and no pane rule
+    /// knows, because the decision model said Claude Code crashed or is
+    /// wedged (`decide::stuck_triage`, run `run_id`). Always a person's
+    /// press. Refused when the session is Control's own, started another
+    /// turn (`turn_seq`), is no longer read as stuck, a rule now knows the
+    /// screen, or a turn is running. (The model's "press Enter" stays words
+    /// on the finding: the screen read hides an unsent draft, r13-1.)
+    AiRecreate {
+        session_id: i64,
+        turn_seq: i64,
+        run_id: i64,
+    },
     /// Restart the `fleet-agent` service of an agent host whose agent is
     /// not connected, over SSH (`host_unreachable::RESTART_AGENT_SCRIPT`):
     /// the one fix that reaches a host past its own transport. Refused once
@@ -99,6 +111,10 @@ pub enum FixPlan {
     RestartAgent {
         host: String,
     },
+    /// A plan this build does not know (a newer hub wrote it). Read so the
+    /// finding still lists; applying it is refused.
+    #[serde(other)]
+    Unknown,
 }
 
 /// A step the app takes for a finding that has no fix fleet can run: a
@@ -160,7 +176,15 @@ pub struct ScanCx {
     pub sessions: Vec<SessionRow>,
     /// The registered controller `(host, tmux_name)`: never sent keys.
     pub controller: Option<(String, String)>,
+    /// Control's own operator session `(host, tmux_name)`
+    /// (`operator::operator_ref`): never sent keys, restarted or switched
+    /// to another login by a fix either.
+    pub operator: Option<(String, String)>,
     pub playbooks: PlaybookConfig,
+    /// Detector 3: the decision model's usable answers about sessions J2
+    /// read as stuck that no pane rule knows (`decide::stuck_triage`), one
+    /// per such session's current turn.
+    pub ai_triage: Vec<crate::service::decide::stuck_triage::Triage>,
     /// Detector 2: the hub's MCP URL, `None` when it cannot be read.
     pub mcp_url: Option<String>,
     /// Detector 2: the last probe of each host's global MCP entry.

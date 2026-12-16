@@ -87,7 +87,10 @@ impl FleetTools {
                 let r = apply_one(&self.store, &exec, id, &actor_of(&caller), &live, now)
                     .await
                     .map_err(to_mcp_err)?;
-                ok_json(&api::FindingView::from(&r))
+                // As `explain` shows it: with whether, and when, fleet tries
+                // again by itself, read now (the fix may have run a while).
+                let s = lock(&self.store).map_err(to_mcp_err)?;
+                ok_json(&api::get(&s, r.id, crate::store::now_unix()).map_err(to_mcp_err)?)
             }
             "dismiss" => {
                 autofix_writer(&caller)?;

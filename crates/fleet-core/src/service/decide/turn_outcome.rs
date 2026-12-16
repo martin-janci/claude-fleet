@@ -368,6 +368,16 @@ pub async fn ask(ctx: &DecideCtx, input: &TurnInput) -> Asked {
                     Some("blocked") => Some("asked"),
                     _ => None,
                 };
+                // A rule's stuck screen grades an earlier AI restart too.
+                if said == Some("stuck") {
+                    let _ = super::stuck_triage::follow_up(
+                        &s,
+                        input.session_id,
+                        input.turn_seq,
+                        "stuck",
+                        now,
+                    );
+                }
                 if let Some(said) = said {
                     let _ = mark(&s, id, &answer.value, said, now);
                 }
@@ -498,7 +508,33 @@ pub fn spawn_after_stop(store: &Arc<Mutex<Store>>, ssh: &Arc<SshClient>, session
         match tmux.capture_pane(&row.tmux_name).await {
             Ok(tail) => {
                 input.tail = tail;
-                ask(&ctx, &input).await;
+                // A screen read as stuck that no pane rule knows (J2 only
+                // reads a row with no `stuck_kind`): ask what would get it
+                // moving, from the same tail (autofix's `stuck.ai`).
+                if let Asked::Applied { outcome, .. } = ask(&ctx, &input).await {
+                    // A restart the AI proposed for an earlier turn: this
+                    // turn says whether it held.
+                    let now = ctx.now();
+                    if let Ok(s) = ctx.store.lock() {
+                        let _ = super::stuck_triage::follow_up(
+                            &s,
+                            input.session_id,
+                            input.turn_seq,
+                            &outcome,
+                            now,
+                        );
+                    }
+                    if outcome == "stuck" {
+                        super::stuck_triage::ask(
+                            &ctx,
+                            input.session_id,
+                            input.turn_seq,
+                            input.org_id,
+                            &input.tail,
+                        )
+                        .await;
+                    }
+                }
             }
             Err(e) => tracing::debug!(
                 session_id,

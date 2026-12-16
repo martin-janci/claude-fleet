@@ -47,7 +47,17 @@
 //! everything, so the restore did not fail, and one storm must not spend
 //! the budget a later loss needs (2026-10-16: `budget_spent` across a whole
 //! host after two storms). Only the latest restore is given back, so a
-//! host that keeps dropping its tmux server still runs out.
+//! host that keeps dropping its tmux server still runs out. Once
+//! `budget_spent` is written it is written once; when this loss's OWN
+//! restores failed `max_attempts` times the episode is a person's, while a
+//! budget spent by earlier restores that worked lets the rolling window
+//! hand fleet a try again (r12-2). A failed attempt waits
+//! [`retry_backoff`] (2 min, doubling, at most 30) before the next, so one
+//! passing fault does not spend the budget a tick apart. A session whose
+//! login is signed out on its host waits ([`DEFER_SIGNED_OUT`]) rather than
+//! coming back at the sign-in screen, and one that died mid-turn is
+//! recorded as such ([`RESTORED_MID_TURN`]) so Control hears it is back
+//! but not finished. (Autofix rounds 2026-12-16, r04.)
 //!
 //! **A mass loss waits for evidence.** `tmux_server_gone` and
 //! `host_reboot` rows wait at least [`MASS_LOSS_GRACE_SECS`] and, on a host
@@ -140,6 +150,11 @@ pub const MASS_LOSS_REASONS: &[&str] = &["tmux_server_gone", "host_reboot"];
 
 /// Timeline event: the session was brought back. Detail: its `lost_reason`.
 pub const EVENT_RESTORED: &str = "auto_restored";
+
+/// The word an [`EVENT_RESTORED`] detail carries after the lost reason when
+/// a turn was running as the process died (`process_died mid_turn`): the
+/// session is back, idle, with its last turn cut off.
+pub const RESTORED_MID_TURN: &str = "mid_turn";
 /// Timeline event: an attempt failed. Detail: `<lost_reason>: <error>`.
 pub const EVENT_FAILED: &str = "auto_restore_failed";
 /// Timeline event: an attempt was refused. Detail: [`SKIP_BUDGET`].
@@ -185,6 +200,33 @@ pub const DEFER_DAILY_LIMIT: &str = "daily_limit";
 /// block or moves it: it waits, spending no attempt and raising no failure
 /// (review w09-4).
 pub const DEFER_FORBIDDEN: &str = "account_forbidden";
+
+/// [`EVENT_DEFERRED`] detail: the session's login is signed out on its
+/// host (`login_health::signed_out_reason`), so a relaunch would open at
+/// the sign-in screen and be counted as brought back. It waits, with no
+/// attempt spent, until someone signs the login in (autofix rounds r04-2).
+pub const DEFER_SIGNED_OUT: &str = "signed_out";
+
+/// The first wait after a failed restore, before the next try: a fault
+/// that passes in a minute or two (a git remote's 5xx, a dpkg lock, memory
+/// still settling) must not spend the whole budget one tick (~20 s) apart
+/// (r04-5). Doubles with each failure this window, up to
+/// [`RETRY_BACKOFF_MAX_SECS`]; never shorter than `recovery.grace_secs`.
+pub const RETRY_BACKOFF_SECS: i64 = 120;
+
+/// The longest wait between two failed restores of one session.
+pub const RETRY_BACKOFF_MAX_SECS: i64 = 30 * 60;
+
+/// PURE: how long after its last failure a session that failed
+/// `failed_attempts` times waits before the next try.
+pub fn retry_backoff(failed_attempts: u32, cfg: &AutoRestoreConfig) -> i64 {
+    if failed_attempts == 0 {
+        return 0;
+    }
+    let base = RETRY_BACKOFF_SECS.max(cfg.grace_secs);
+    let shift = (failed_attempts - 1).min(8);
+    (base << shift).min(RETRY_BACKOFF_MAX_SECS.max(base))
+}
 
 /// The `recovery.*` settings in force.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -232,6 +274,11 @@ pub struct Candidate {
     pub attempts: u32,
     /// Of those, the failed ones.
     pub failed_attempts: u32,
+    /// When the latest of them failed ([`retry_backoff`] runs from it).
+    pub last_failed_at: Option<i64>,
+    /// [`EVENT_FAILED`] events since `lost_at`: this loss episode's own
+    /// failed restores (the per-episode ceiling counts these, r12-2).
+    pub episode_failures: u32,
     /// `session_restore_failed` events this loss episode (any restore's),
     /// which bound [`TRANSPORT_GRACE_PER_EPISODE`].
     pub row_failures: u32,
@@ -262,6 +309,9 @@ pub struct Candidate {
     /// Its project forbids its login's account, so a relaunch is refused
     /// until a person lifts the block.
     pub forbidden: bool,
+    /// Its login is signed out on its host: a relaunch would only reach
+    /// the sign-in screen ([`DEFER_SIGNED_OUT`]).
+    pub signed_out: bool,
     /// What Jev would be asked (its `baseline` set by the planner).
     pub question: RestoreQuestion,
 }
@@ -321,11 +371,21 @@ pub fn plan(cands: &[Candidate], cfg: &AutoRestoreConfig, now: i64) -> Vec<Plann
         {
             continue;
         }
+        // A spent budget is a ceiling for the whole loss episode, not a
+        // 24 h pause: once the refusal is written (and Control told the
+        // session needs a Restore) fleet does not try again by itself when
+        // the window rolls on (r04-4).
+        // Only when this episode's OWN restores failed that often: a budget
+        // spent by restores that worked (earlier losses the same day)
+        // still lets the window roll on (r12-2).
+        // While the window is still spent the refusal stays written once.
+        if c.skipped.iter().any(|d| d == SKIP_BUDGET)
+            && (c.episode_failures >= cfg.max_attempts || c.attempts >= cfg.max_attempts)
+        {
+            continue;
+        }
         let host_restores = per_host.entry(c.host_alias.as_str()).or_default();
         let (action, ask) = if c.attempts >= cfg.max_attempts {
-            if c.skipped.iter().any(|d| d == SKIP_BUDGET) {
-                continue;
-            }
             (Action::Skip(SKIP_BUDGET), false)
         } else if c.forbidden {
             // Not Jev's to weigh: a relaunch is refused until a person
@@ -334,6 +394,16 @@ pub fn plan(cands: &[Candidate], cfg: &AutoRestoreConfig, now: i64) -> Vec<Plann
         } else if c.daily_limit {
             // Not Jev's to weigh: a relaunch is refused until the reset.
             (Action::Defer(DEFER_DAILY_LIMIT.to_string()), false)
+        } else if c.signed_out {
+            // Not Jev's to weigh either: it would come back at the sign-in
+            // screen and read as recovered. No attempt spent.
+            (Action::Defer(DEFER_SIGNED_OUT.to_string()), false)
+        } else if c
+            .last_failed_at
+            .is_some_and(|t| now - t < retry_backoff(c.failed_attempts, cfg))
+        {
+            // The last try failed a moment ago: give what broke it time.
+            continue;
         } else if let Some(why) = c.load {
             (Action::Defer(why.to_string()), true)
         } else if restores >= MAX_RESTORES_PER_TICK
@@ -688,7 +758,14 @@ fn eligible(row: &SessionRow, controller: Option<&(String, String)>) -> bool {
             .lost_reason
             .as_deref()
             .is_some_and(|r| RESUMABLE_LOST_REASONS.contains(&r))
-        && row.claude_session_id.is_some()
+        && tick_covers(row, controller)
+}
+
+/// The part of [`eligible`] that does not depend on the loss itself:
+/// whether the tick would restore this row once it is lost. State-free on
+/// purpose: the feed reads a `lost` event when the row may be back already.
+pub(crate) fn tick_covers(row: &SessionRow, controller: Option<&(String, String)>) -> bool {
+    row.claude_session_id.is_some()
         && !crate::store::has_no_pane(&row.kind)
         && row.kind != "shell"
         && row.agent != crate::store::AGENT_SHELL
@@ -696,6 +773,28 @@ fn eligible(row: &SessionRow, controller: Option<&(String, String)>) -> bool {
         // ending it; a `failed` one is no reason to leave it lost (w27-5).
         && row.safe_kill_state.as_deref() != Some("requested")
         && !controller.is_some_and(|(h, n)| *h == row.host_alias && *n == row.tmux_name)
+}
+
+fn not_superseded(
+    s: &Store,
+    operator: Option<&crate::service::operator::OperatorRef>,
+    r: &SessionRow,
+) -> bool {
+    let is_operator =
+        operator.is_some_and(|o| o.host_alias == r.host_alias && o.tmux_name == r.tmux_name);
+    is_operator
+        || s.count_session_events_since(r.id, &[EVENT_OPERATOR_MOVED], 0)
+            .unwrap_or(0)
+            == 0
+}
+
+/// Whether the tick brings `row` back by itself once it is lost (the
+/// controller, a row with no conversation, a superseded Control are not):
+/// what the feed tells Control a loss is (r15-3).
+pub(crate) fn tick_restores(s: &Store, row: &SessionRow) -> bool {
+    let controller = s.get_controller().ok().flatten();
+    let operator = crate::service::operator::operator_ref(s);
+    tick_covers(row, controller.as_ref()) && not_superseded(s, operator.as_ref(), row)
 }
 
 /// Asks the decision layer about one planned restore. Injected for tests.
@@ -831,15 +930,7 @@ fn candidates(s: &Store, cfg: &AutoRestoreConfig, now: i64) -> Option<Vec<Candid
             // runs. Resumed when the host came back, it was a second
             // `fleet-operator` whose every MCP call failed. A person's
             // Restore still brings it back; the tick does not.
-            .filter(|r| {
-                let is_operator = operator
-                    .as_ref()
-                    .is_some_and(|o| o.host_alias == r.host_alias && o.tmux_name == r.tmux_name);
-                is_operator
-                    || s.count_session_events_since(r.id, &[EVENT_OPERATOR_MOVED], 0)
-                        .unwrap_or(0)
-                        == 0
-            })
+            .filter(|r| not_superseded(s, operator.as_ref(), r))
             .map(|r| {
                 let lost_at = r.lost_at.unwrap_or(now);
                 let host = hosts.iter().find(|h| h.alias == r.host_alias);
@@ -859,6 +950,21 @@ fn candidates(s: &Store, cfg: &AutoRestoreConfig, now: i64) -> Option<Vec<Candid
                     .saturating_sub(u32::from(refund));
                 let load = host.and_then(|h| host_load(h, cfg, starting_on(&h.alias), now));
                 let held = crate::service::run_login::relaunch_refusal(s, r.id, now);
+                // Only a Claude pane signs in with the host's Claude login
+                // (a Codex or Hermes row does not, r12-3).
+                let signed_out = (r.agent == crate::store::AGENT_CLAUDE)
+                    .then(|| crate::service::sessions::stored_launch(s, r.id).ok())
+                    .flatten()
+                    .and_then(|l| {
+                        crate::service::login_health::signed_out_reason(
+                            s,
+                            &r.host_alias,
+                            l.profile.as_deref(),
+                        )
+                        .ok()
+                        .flatten()
+                    })
+                    .is_some();
                 // A move may name only a healthy, reachable, active host in
                 // the same org as the one the session ran on.
                 let move_to = host
@@ -911,6 +1017,14 @@ fn candidates(s: &Store, cfg: &AutoRestoreConfig, now: i64) -> Option<Vec<Candid
                     }),
                     attempts,
                     failed_attempts,
+                    episode_failures: s
+                        .count_session_events_since(r.id, &[EVENT_FAILED], lost_at)
+                        .unwrap_or(0),
+                    last_failed_at: s
+                        .last_session_event_at(r.id, EVENT_FAILED, now)
+                        .ok()
+                        .flatten()
+                        .filter(|at| *at >= since),
                     row_failures: s
                         .count_session_events_since(r.id, &ROW_RESTORE_FAILED_KINDS, lost_at)
                         .unwrap_or(0),
@@ -940,6 +1054,7 @@ fn candidates(s: &Store, cfg: &AutoRestoreConfig, now: i64) -> Option<Vec<Candid
                     forbidden: held
                         .as_ref()
                         .is_some_and(|e| e.code == codes::E_ACCOUNT_FORBIDDEN),
+                    signed_out,
                     question,
                 }
             })
@@ -1135,7 +1250,15 @@ pub async fn run_with(
                     let cand = cands.iter().find(|c| c.session_id == o.session_id);
                     let reason = cand.map(|c| c.lost_reason.clone()).unwrap_or_default();
                     if o.ok {
-                        record(store, o.session_id, EVENT_RESTORED, &reason);
+                        // A turn was running when the process died: it comes
+                        // back idle with that turn cut off, which is not the
+                        // same as finished (r04-7). The feed reads the mark.
+                        let detail = if cand.is_some_and(|c| c.question.mid_turn) {
+                            format!("{reason} {RESTORED_MID_TURN}")
+                        } else {
+                            reason.clone()
+                        };
+                        record(store, o.session_id, EVENT_RESTORED, &detail);
                         report.restored += 1;
                     } else if o.error.as_deref()
                         == Some(crate::service::sessions::RESTORED_ELSEWHERE)
@@ -1280,6 +1403,8 @@ mod tests {
             operator: false,
             attempts: 0,
             failed_attempts: 0,
+            last_failed_at: None,
+            episode_failures: 0,
             row_failures: 0,
             skipped: vec![],
             deferred_noted: Vec::new(),
@@ -1291,8 +1416,62 @@ mod tests {
             floor: false,
             daily_limit: false,
             forbidden: false,
+            signed_out: false,
             question: question(id),
         }
+    }
+
+    /// r04-4: once `budget_spent` is written this episode, fleet does not
+    /// try again by itself when the 24 h window rolls on.
+    #[test]
+    fn a_spent_budget_holds_for_the_whole_episode() {
+        let cfg = CFG;
+        let mut c = cand(1, "process_died", 0);
+        c.skipped = vec![SKIP_BUDGET.into()];
+        c.attempts = 0;
+        c.episode_failures = cfg.max_attempts;
+        assert!(plan(&[c.clone()], &cfg, 10_000).is_empty());
+        // Spent by restores that worked (earlier losses): the window rolls.
+        c.episode_failures = 0;
+        assert_eq!(
+            actions(&plan(&[c], &cfg, 10_000)),
+            vec![(1, Action::Restore)]
+        );
+    }
+
+    /// r04-5: a failed restore waits before the next try, longer each time.
+    #[test]
+    fn a_failed_restore_waits_before_it_is_tried_again() {
+        let cfg = CFG;
+        let mut c = cand(1, "process_died", 0);
+        c.attempts = 1;
+        c.failed_attempts = 1;
+        c.last_failed_at = Some(1_000);
+        let wait = retry_backoff(1, &cfg);
+        assert!(wait >= RETRY_BACKOFF_SECS);
+        assert!(plan(&[c.clone()], &cfg, 1_000 + wait - 1).is_empty());
+        assert_eq!(
+            actions(&plan(&[c.clone()], &cfg, 1_000 + wait)),
+            vec![(1, Action::Restore)]
+        );
+        assert!(retry_backoff(2, &cfg) > wait, "doubles");
+        assert!(retry_backoff(30, &cfg) <= RETRY_BACKOFF_MAX_SECS.max(cfg.grace_secs));
+        assert_eq!(retry_backoff(0, &cfg), 0);
+    }
+
+    /// r04-2: a session whose login is signed out waits, with no attempt
+    /// spent, rather than coming back at the sign-in screen.
+    #[test]
+    fn a_signed_out_login_defers_without_spending_an_attempt() {
+        let cfg = CFG;
+        let mut c = cand(1, "process_died", 0);
+        c.signed_out = true;
+        let p = plan(&[c], &cfg, 10_000);
+        assert_eq!(
+            actions(&p),
+            vec![(1, Action::Defer(DEFER_SIGNED_OUT.into()))]
+        );
+        assert!(!p[0].ask, "not Jev's to weigh");
     }
 
     fn actions(p: &[Planned]) -> Vec<(i64, Action)> {
@@ -1853,7 +2032,11 @@ mod tests {
         );
         assert_eq!(
             events(&store, ids[0]),
-            vec![(EVENT_RESTORED.to_string(), Some("process_died".to_string()))]
+            vec![(
+                EVENT_RESTORED.to_string(),
+                // No Stop since its last prompt: it died mid-turn (r04-7).
+                Some(format!("process_died {RESTORED_MID_TURN}"))
+            )]
         );
         assert!(
             events(&store, ids[1]).is_empty(),
@@ -1869,8 +2052,16 @@ mod tests {
             fail_with: Some(codes::E_TMUX),
             ..Default::default()
         };
-        for _ in 0..4 {
-            run_with(&store, &fake, &NoAdvice, &CFG, now).await;
+        // Each pass past the backoff a failure starts (r04-5).
+        for i in 0..4 {
+            run_with(
+                &store,
+                &fake,
+                &NoAdvice,
+                &CFG,
+                now + i * RETRY_BACKOFF_MAX_SECS,
+            )
+            .await;
         }
         let ev = events(&store, ids[0]);
         let failed = ev.iter().filter(|(k, _)| k == EVENT_FAILED).count();
@@ -1940,8 +2131,9 @@ mod tests {
             ..Default::default()
         };
         let mut failed = 0;
-        for _ in 0..TRANSPORT_GRACE_PER_EPISODE + 3 {
-            failed += run_with(&store, &fake, &NoAdvice, &CFG, now).await.failed;
+        for i in 0..i64::from(TRANSPORT_GRACE_PER_EPISODE) + 3 {
+            let at = now + i * RETRY_BACKOFF_MAX_SECS;
+            failed += run_with(&store, &fake, &NoAdvice, &CFG, at).await.failed;
             // What the real batch restore writes for the row it failed.
             event_at(&store, ids[0], ROW_RESTORE_FAILED, "timed out", now);
         }

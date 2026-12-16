@@ -19,6 +19,13 @@
 //! with `stuck_kind: trust_prompt`, so a finding stored by an older build
 //! is applied the safe way too.
 //!
+//! `stuck.ai` is the one finding not read off `stuck_kind`: a session J2
+//! (`decide::turn_outcome`, in assist) read as stuck at the end of a turn,
+//! on a screen no pane rule knows. Without a model answer it only says so.
+//! With `decide::stuck_triage`'s answer it offers that step: `recreate` →
+//! restart on its conversation, ALWAYS NeedsApproval and never automatic;
+//! `enter`, `wait` and `needs_person` are said in words. Control's own session and the controller get words only.
+//!
 //! `reconnect` is matched on a substring anywhere in the pane's tail (tool
 //! output that says "Reconnecting to db…" matches too), so its Enter is never
 //! pressed by itself: in a working session, or one at a permission prompt,
@@ -146,6 +153,124 @@ fn switch_login(r: &SessionRow, profile: &str, same_account: bool) -> Fix {
 const CONTROLLER: &str = " This is Control's own session, and fleet never types into it: open it \
                           and answer the prompt yourself.";
 
+/// Control's own sign-in menu: `operator_account` switches Control's login
+/// (it pre-trusts the profile and honours a pinned login); this fix would
+/// do neither.
+const OPERATOR_LOGIN: &str = " This is Control's own session, so fleet offers no login switch \
+                              here: Control's own account switching moves it to a signed-in \
+                              login (never away from a pinned one), or sign in on the host.";
+
+/// `stuck.ai`: a session the decision model read as stuck that no pane
+/// rule knows (see the module doc). `None` for any other session.
+fn ai_finding(cx: &ScanCx, r: &SessionRow) -> Option<Finding> {
+    if !super::apply::ai_stuck(r)
+        || !cx
+            .health
+            .iter()
+            .any(|h| h.alias == r.host_alias && h.reachable)
+    {
+        return None;
+    }
+    let is = |x: &Option<(String, String)>| {
+        x.as_ref()
+            .is_some_and(|(h, t)| h == &r.host_alias && t == &r.tmux_name)
+    };
+    let steered = is(&cx.operator) || is(&cx.controller);
+    let n = name(r);
+    let host = r.host_alias.as_str();
+    let triage = cx
+        .ai_triage
+        .iter()
+        .find(|t| t.session_id == r.id && t.turn_seq == r.turn_seq);
+    let mut evidence = vec![format!(
+        "the AI read of the end of {}'s last turn on {host} says it is stuck; no rule \
+         of fleet's recognises that screen",
+        r.tmux_name
+    )];
+    let pct = |c: Option<f64>| {
+        c.map(|c| format!(" ({:.0}% sure)", c * 100.0))
+            .unwrap_or_default()
+    };
+    let (advice, fix) = match triage {
+        None => (
+            " Open it and look at the screen: fleet has no fix of its own for it.".to_string(),
+            None,
+        ),
+        Some(t) => {
+            evidence.push(format!(
+                "the AI's suggested step{}: {}",
+                pct(t.confidence),
+                t.answer
+            ));
+            match t.answer.as_str() {
+                "enter" => (
+                    " The AI suggests pressing Enter. Look at the screen before you do: \
+                     text typed but not sent would go with it, and Enter answers whatever \
+                     is highlighted. Fleet does not press it for you."
+                        .to_string(),
+                    None,
+                ),
+                "recreate" => (
+                    " The AI reads Claude Code itself as crashed or wedged, and suggests \
+                     restarting the session on its own conversation."
+                        .to_string(),
+                    Some(Fix {
+                        summary: format!("Restart {n} on its conversation (AI suggestion)"),
+                        changes: vec![
+                            "Ends the session's pane and starts Claude Code again in the same \
+                             place, resuming the same conversation."
+                                .to_string(),
+                            "Anything typed into the pane but not sent is lost.".to_string(),
+                        ],
+                        safety: Safety::NeedsApproval,
+                        reversible: false,
+                        auto: false,
+                        plan: FixPlan::AiRecreate {
+                            session_id: r.id,
+                            turn_seq: r.turn_seq,
+                            run_id: t.run_id,
+                        },
+                    }),
+                ),
+                "wait" => (
+                    " The AI reads it as retrying or recovering by itself: give it a few \
+                     minutes before stepping in."
+                        .to_string(),
+                    None,
+                ),
+                _ => (
+                    " The AI reads it as waiting on a person: open it and answer.".to_string(),
+                    None,
+                ),
+            }
+        }
+    };
+    // Said for every answer, not only one with a fix: the advice tells a
+    // person what to press, and here fleet never presses anything.
+    let (advice, fix) = if steered {
+        (format!("{advice}{CONTROLLER}"), None)
+    } else {
+        (advice, fix)
+    };
+    Some(Finding {
+        kind: "stuck.ai".into(),
+        subject: format!("session:{}", r.id),
+        host_alias: Some(host.to_string()),
+        severity: Severity::Degraded,
+        body: FindingBody {
+            title: format!("{n} looks stuck on a screen fleet does not know"),
+            explanation: format!(
+                "{n} ended its last turn on a screen the AI read as stuck (an error, a crash \
+                 or a prompt it cannot leave by itself), and none of fleet's own rules \
+                 recognises it.{advice}"
+            ),
+            evidence,
+            fix,
+            action: None,
+        },
+    })
+}
+
 pub fn scan(cx: &ScanCx) -> Vec<Finding> {
     let mut out = Vec::new();
     for r in &cx.sessions {
@@ -153,6 +278,7 @@ pub fn scan(cx: &ScanCx) -> Vec<Finding> {
             continue;
         }
         let Some(kind) = r.stuck_kind.as_deref() else {
+            out.extend(ai_finding(cx, r));
             continue;
         };
         // An unreachable host's pane text is stale: say nothing about it.
@@ -163,10 +289,14 @@ pub fn scan(cx: &ScanCx) -> Vec<Finding> {
         {
             continue;
         }
-        let controller = cx
-            .controller
-            .as_ref()
-            .is_some_and(|(h, t)| h == &r.host_alias && t == &r.tmux_name);
+        // The registered controller or Control's own operator session
+        // (which can never be the controller): fleet steers neither.
+        let is = |x: &Option<(String, String)>| {
+            x.as_ref()
+                .is_some_and(|(h, t)| h == &r.host_alias && t == &r.tmux_name)
+        };
+        let operator = is(&cx.operator);
+        let controller = operator || is(&cx.controller);
         let n = name(r);
         let host = r.host_alias.as_str();
         let pb = &cx.playbooks;
@@ -289,7 +419,9 @@ pub fn scan(cx: &ScanCx) -> Vec<Finding> {
             ),
             _ => continue,
         };
-        let (explanation, fix) = if controller && fix.is_some() {
+        let (explanation, fix) = if operator && kind == "auth_menu" {
+            (format!("{explanation}{OPERATOR_LOGIN}"), None)
+        } else if controller && fix.is_some() {
             (format!("{explanation}{CONTROLLER}"), None)
         } else {
             (explanation, fix)
@@ -358,6 +490,84 @@ mod tests {
             tmux_name: "work-1".into(),
             stuck_kind: kind.into(),
         }
+    }
+
+    /// A session J2 read as stuck that no rule knows, idle on turn 7.
+    fn ai_cx(answer: Option<&str>) -> ScanCx {
+        let mut c = cx("reconnect");
+        let r = &mut c.sessions[0];
+        r.stuck_kind = None;
+        r.turn_outcome = Some("stuck".into());
+        r.claude_status = Some("idle".into());
+        r.turn_seq = 7;
+        let id = r.id;
+        c.ai_triage = answer
+            .into_iter()
+            .map(|a| crate::service::decide::stuck_triage::Triage {
+                session_id: id,
+                turn_seq: 7,
+                answer: a.into(),
+                confidence: Some(0.8),
+                run_id: 42,
+            })
+            .collect();
+        c
+    }
+
+    /// r07-1: autofix speaks about a screen only the AI read as stuck, and
+    /// only offers what the AI suggested, always for a person to press.
+    #[test]
+    fn an_ai_read_stuck_screen_is_a_finding_and_its_fix_waits_for_a_person() {
+        let f = only(&ai_cx(None));
+        assert_eq!(f.kind, "stuck.ai");
+        assert!(f.body.fix.is_none(), "no suggestion, no fix");
+        let id = ai_cx(None).sessions[0].id;
+        let f = only(&ai_cx(Some("recreate")));
+        let fix = f.body.fix.expect("recreate");
+        assert_eq!(
+            fix.plan,
+            FixPlan::AiRecreate {
+                session_id: id,
+                turn_seq: 7,
+                run_id: 42,
+            }
+        );
+        assert_eq!(fix.safety, Safety::NeedsApproval);
+        assert!(!fix.auto);
+        assert!(f.body.evidence.iter().any(|e| e.contains("80% sure")));
+        // r13-1: Enter stays words: the screen read hides an unsent draft.
+        for answer in ["enter", "wait", "needs_person"] {
+            let f = only(&ai_cx(Some(answer)));
+            assert!(f.body.fix.is_none(), "{answer}");
+        }
+        assert!(only(&ai_cx(Some("enter")))
+            .body
+            .explanation
+            .contains("not sent"));
+        // An answer about another turn is not this screen's.
+        let mut c = ai_cx(Some("recreate"));
+        c.ai_triage[0].turn_seq = 6;
+        assert!(only(&c).body.fix.is_none());
+    }
+
+    #[test]
+    fn the_ai_finding_never_steers_control_and_needs_the_reading() {
+        let mut c = ai_cx(Some("enter"));
+        c.operator = Some(("h1".into(), "work-1".into()));
+        let f = only(&c);
+        assert!(f.body.fix.is_none());
+        assert!(f.body.explanation.contains("Control"));
+        // A rule that knows the screen wins: that is its own finding.
+        let mut c = ai_cx(Some("enter"));
+        c.sessions[0].stuck_kind = Some("reconnect".into());
+        assert_eq!(only(&c).kind, "stuck.reconnect");
+        // A working session, or a host nobody can read: nothing.
+        let mut c = ai_cx(Some("enter"));
+        c.sessions[0].claude_status = Some("working".into());
+        assert!(scan(&c).is_empty());
+        let mut c = ai_cx(Some("enter"));
+        c.health[0].reachable = false;
+        assert!(scan(&c).is_empty());
     }
 
     #[test]
@@ -567,6 +777,48 @@ mod tests {
             assert!(f.body.fix.is_none(), "{kind}");
             assert!(f.body.explanation.contains("Control"), "{kind}");
         }
+    }
+
+    /// r05-3: Control's own operator session can never be the registered
+    /// controller, so the detector knows it by itself: explained, no fix.
+    #[test]
+    fn the_operator_session_is_explained_but_never_sent_keys() {
+        for kind in ["reconnect", "trust_prompt", "press_enter", "oom"] {
+            let mut c = cx(kind);
+            c.operator = Some(("h1".into(), "work-1".into()));
+            c.playbooks = PlaybookConfig {
+                press_enter: true,
+                oom_recreate: true,
+                ..Default::default()
+            };
+            let f = only(&c);
+            assert!(f.body.fix.is_none(), "{kind}");
+            assert!(f.body.explanation.contains("Control"), "{kind}");
+            // Another session on the host is still offered its fix.
+            c.operator = Some(("h1".into(), "ux-agent".into()));
+            assert!(only(&c).body.fix.is_some(), "{kind}");
+        }
+    }
+
+    /// r05-7: Control at the sign-in menu gets no login switch from autofix
+    /// (`operator_account` owns that: it pre-trusts and honours the pin),
+    /// though another login of its account is signed in. The sign-in action
+    /// and the explanation stay.
+    #[test]
+    fn the_operator_at_an_auth_menu_is_offered_no_login_switch() {
+        let mut c = auth_cx(&[("tok", "a", false)]);
+        assert!(switch_to(&c).is_some(), "an ordinary session is offered it");
+        c.operator = Some(("h1".into(), "work-1".into()));
+        let f = only(&c);
+        assert!(f.body.fix.is_none());
+        assert!(f.body.action.is_some(), "signing in is still offered");
+        assert!(
+            f.body
+                .explanation
+                .contains("Control's own account switching"),
+            "{}",
+            f.body.explanation
+        );
     }
 
     #[test]

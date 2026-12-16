@@ -561,7 +561,15 @@ and then tell you; the rest (a new token, a sign-in, typing into a session)
 wait for a trusted device's Apply. Findings show in Needs you → *Problems &
 fixes*, as the `fix` chat block, as a count on the host chip, and in the
 operator feed; fleet-mobile shows them in its Problems & fixes sheet
-(`AutofixSheet`).
+(`AutofixSheet`). A screen the decision model (J2) read as stuck that no
+rule knows is a `stuck.ai` finding; asking the model what gets it moving
+(`decide.jev.stuck_triage`) is built and OFF by default, and its fix (a
+restart on the same conversation) is only ever a person's press. Fleet
+never types into or restarts Control's own session, runs one fix at a time
+per host or session, and a crashed or killed `claude` (SIGABRT, SIGBUS,
+SIGKILL, SIGSEGV) now leaves its pane instead of opening a blank
+conversation; auto-restore backs off after a failed try and waits while
+the login is signed out.
 
 The work graph's M0–M3 are landed (work links anchored on participants,
 group-by-work, and M2's work journal, carry rules, handover brief and resume

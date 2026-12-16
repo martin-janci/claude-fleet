@@ -63,6 +63,29 @@ pub fn is_operator_session(store: &Store, host_alias: &str, tmux_name: &str) -> 
     operator_ref(store).is_some_and(|r| r.host_alias == host_alias && r.tmux_name == tmux_name)
 }
 
+/// Whether `(host_alias, tmux_name)` is a session fleet never steers by
+/// itself (no keystroke, recreate or login switch from a playbook or an
+/// autofix fix): the registered controller, or Control's own operator
+/// session. The operator can never be the controller
+/// ([`refuse_operator_as_controller`]), so a guard that asks only for the
+/// controller never matches Control.
+pub fn is_self_steering(
+    store: &Store,
+    host_alias: &str,
+    tmux_name: &str,
+) -> Result<bool, IpcError> {
+    Ok(self_steering(store)?
+        .iter()
+        .any(|(h, t)| h == host_alias && t == tmux_name))
+}
+
+/// Every `(host, tmux_name)` [`is_self_steering`] answers yes for.
+pub fn self_steering(store: &Store) -> Result<Vec<(String, String)>, IpcError> {
+    let mut out: Vec<(String, String)> = store.get_controller()?.into_iter().collect();
+    out.extend(operator_ref(store).map(|r| (r.host_alias, r.tmux_name)));
+    Ok(out)
+}
+
 /// Record the operator's whereabouts. Called once by `ensure_operator`.
 pub fn set_operator_ref(store: &Store, r: &OperatorRef) -> Result<(), IpcError> {
     store

@@ -2157,6 +2157,11 @@ impl ClaudeLaunch {
     }
 }
 
+/// The exit codes of a `cl` the host killed (128 + SIGABRT, SIGBUS,
+/// SIGKILL, SIGSEGV), as a `case` pattern: [`pane_command_with`] ends the
+/// pane on them rather than launching again.
+pub const KILLED_EXIT_CODES: &str = "134|135|137|139";
+
 /// [`pane_command_for`] with launch options: every `cl` in the chain gets
 /// the same `--model` / `--effort`, so which branch runs makes no difference.
 pub fn pane_command_with(
@@ -2171,15 +2176,28 @@ pub fn pane_command_with(
         launch.flags()
     );
     let profile = launch.profile_prefix();
+    // A first `cl` the host KILLED (the OOM killer, a crash: SIGABRT,
+    // SIGBUS, SIGKILL, SIGSEGV) ends the pane instead of falling through
+    // to the next `cl`: that relaunch would run straight into the shortage
+    // that killed it, past every bound auto-restore keeps, and could open
+    // a blank conversation where the old one was (autofix rounds r04-1 /
+    // r02-1). With the pane gone reconcile records the loss and
+    // auto-restore resumes the conversation, with its grace, load check,
+    // budget and timeline event. A person's own exit (0, or Ctrl-C's 130)
+    // still falls through as before.
+    // Checked after EVERY `cl` (r12-1): a new session's long-lived process
+    // is the `--session-id` one (its minted id has nothing to resume yet),
+    // and the last `cl` of either branch is as killable as the first.
+    let died = format!("rc=$?; case $rc in {KILLED_EXIT_CODES}) exit $rc;; esac;");
     match claude_session_id {
         Some(id) => {
             let id = crate::shell::quote(id);
             format!(
-                "{VOICE_PATH_PREFIX}{profile}{CL_FALLBACK} cl --resume {id} {name} 2>/dev/null || cl --session-id {id} {name} || cl {name}; {tail}"
+                "{VOICE_PATH_PREFIX}{profile}{CL_FALLBACK} cl --resume {id} {name} 2>/dev/null || {{ {died} cl --session-id {id} {name} || {{ {died} cl {name}; {died} }}; }}; {tail}"
             )
         }
         None => format!(
-            "{VOICE_PATH_PREFIX}{profile}{CL_FALLBACK} cl --continue {name} || cl {name}; {tail}"
+            "{VOICE_PATH_PREFIX}{profile}{CL_FALLBACK} cl --continue {name} || {{ {died} cl {name}; {died} }}; {tail}"
         ),
     }
 }
@@ -2818,10 +2836,58 @@ mod tests {
         // doesn't accidentally use `||` and resurrect the "session dies on
         // /exit" bug.
         assert!(
-            cmd.contains("cl --continue --name 'dev-x' || cl --name 'dev-x';"),
+            cmd.contains("cl --continue --name 'dev-x' || {"),
             "got: {cmd}"
         );
+        assert!(cmd.contains(" cl --name 'dev-x'; rc=$?;"), "got: {cmd}");
         assert!(cmd.contains("exec ${SHELL:-/bin/zsh}"), "got: {cmd}");
+    }
+
+    /// r04-1: a `cl` the host killed ends the pane (reconcile records the
+    /// loss, auto-restore resumes it within its bounds) instead of the
+    /// chain launching again into whatever killed it; a person's own exit,
+    /// or a resume that refused, still falls through. Real `sh`, fake `cl`.
+    #[test]
+    fn a_killed_claude_ends_the_pane_instead_of_relaunching() {
+        let cmd = pane_command_with(Some("sid-1"), "dev-x", &ClaudeLaunch::default());
+        let chain = cmd
+            .split_once("cl --resume")
+            .map(|(_, rest)| format!("cl --resume{rest}"))
+            .unwrap()
+            .replace("exec ${SHELL:-/bin/zsh} -l", "echo SHELL");
+        // Every `cl` but call `call` exits 1 (a refused resume); that one
+        // exits `rc`.
+        let run_at = |call: i32, rc: i32| {
+            let script = format!(
+                "n=0; cl() {{ n=$((n+1)); echo \"cl $n $1\"; if [ $n -eq {call} ]; then return {rc}; fi; return 1; }}; {chain}"
+            );
+            let out = std::process::Command::new("sh")
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+            (
+                String::from_utf8_lossy(&out.stdout).trim().to_string(),
+                out.status.code(),
+            )
+        };
+        let all = "cl 1 --resume\ncl 2 --session-id\ncl 3 --name";
+        for killed in [134, 135, 137, 139] {
+            // A killed resume, a killed first life (`--session-id`, a new
+            // session's), a killed fresh start: the pane ends there.
+            assert_eq!(run_at(1, killed), ("cl 1 --resume".into(), Some(killed)));
+            assert_eq!(
+                run_at(2, killed),
+                ("cl 1 --resume\ncl 2 --session-id".into(), Some(killed))
+            );
+            assert_eq!(run_at(3, killed), (all.into(), Some(killed)));
+        }
+        // Refused, or Ctrl-C: the chain goes on, then the shell.
+        for rc in [1, 130] {
+            assert_eq!(run_at(1, rc), (format!("{all}\nSHELL"), Some(0)));
+        }
+        // A person's own exit: straight to the shell.
+        assert_eq!(run_at(1, 0).0, "cl 1 --resume\nSHELL");
+        assert_eq!(run_at(2, 0).0, "cl 1 --resume\ncl 2 --session-id\nSHELL");
     }
 
     #[test]
@@ -2886,7 +2952,7 @@ mod tests {
             "got: {cmd}"
         );
         assert!(
-            cmd.contains("|| cl --name 'dev-x';"),
+            cmd.contains(" cl --name 'dev-x'; rc=$?;"),
             "bare fallback missing: {cmd}"
         );
         assert!(cmd.contains("exec ${SHELL"), "got: {cmd}");

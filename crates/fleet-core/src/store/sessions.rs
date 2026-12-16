@@ -901,6 +901,7 @@ impl Store {
             "UPDATE sessions SET turn_outcome = ?1 \
              WHERE id = ?2 AND turn_seq = ?3 AND claude_status = 'idle' \
                AND turn_outcome IS NULL AND last_stop_at IS NOT NULL \
+               AND (?1 <> 'stuck' OR stuck_kind IS NULL) \
                AND last_hook_at IS last_stop_at",
             rusqlite::params![outcome, id, turn_seq],
         )?;
@@ -1592,7 +1593,10 @@ impl Store {
     /// only rows stamped at or after the probe's start).
     pub fn restore_session(&self, id: i64) -> Result<Option<SessionRow>, rusqlite::Error> {
         self.conn.execute(
+            // A new pane: what the old one showed (a stuck screen, J2's
+            // reading of it) is not this one's (autofix rounds r13-2).
             "UPDATE sessions SET status='running', lost_at=NULL, lost_reason=NULL, \
+             stuck_kind=NULL, stuck_since=NULL, turn_outcome=NULL, \
              last_reconciled_at=?2 WHERE id=?1",
             rusqlite::params![id, super::now_unix()],
         )?;

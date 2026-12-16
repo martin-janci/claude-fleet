@@ -6275,6 +6275,37 @@ fn stop_waiting_on_a_hub_client_abandons_add_project() {
 
 /// The store-backed reads answer from the store. This is the "standalone
 /// behaviour must not change" constraint, asserted per command.
+/// r01-7 / r08-1: standalone, a fix's answer is the row as the list shows
+/// it. Without `auto_runs` the card reads "fleet runs this fix by itself".
+#[test]
+fn standalone_autofix_apply_answers_with_whether_fleet_tries_again() {
+    crate::declare_app_version();
+    let (_dir, st) = store();
+    st.lock()
+        .unwrap()
+        .insert_client_token(
+            fleet_core::service::operator::OPERATOR_CLIENT_NAME,
+            "aa11",
+            "full",
+        )
+        .unwrap();
+    let local = FleetBackend::local();
+    let ssh = Arc::new(fleet_core::ssh::SshClient::new());
+    let found = block_on(commands::autofix::routed::autofix_scan(&local, &st, &ssh)).expect("scan");
+    let id = found
+        .findings
+        .iter()
+        .find(|f| f.kind == "operator_unbound")
+        .expect("the operator token has no person")
+        .id;
+    let row = block_on(commands::autofix::routed::autofix_apply(
+        &local, &st, &ssh, id,
+    ))
+    .expect("apply");
+    assert_eq!(row.state, "cleared");
+    assert_eq!(row.auto_runs, Some(false));
+}
+
 #[test]
 fn standalone_reads_still_come_from_the_local_store() {
     // `app_version::get()` panics until the binary declares its version, and a

@@ -49,7 +49,7 @@ fn a_loss_auto_restore_brings_back_is_not_urgent() {
         ev(1, 2, 100, "lost", Some("host_reboot")),
         ev(2, 3, 100, "lost", Some("killed")),
     ];
-    mark_lost_coming_back(&mut on, true);
+    mark_lost_coming_back(&mut on, true, &|_| true);
     let lines = session_lines(&on, 100);
     assert!(
         lines[0]
@@ -65,7 +65,15 @@ fn a_loss_auto_restore_brings_back_is_not_urgent() {
         .unwrap()
         .needs_control());
     let mut off = vec![ev(1, 2, 100, "lost", Some("host_reboot"))];
-    mark_lost_coming_back(&mut off, false);
+    mark_lost_coming_back(&mut off, false, &|_| true);
+    // r15-3: a loss the tick never restores (the controller) stays urgent.
+    let mut ctl = vec![
+        ev(1, 2, 100, "lost", Some("process_died")),
+        ev(2, 3, 100, "lost", Some("process_died")),
+    ];
+    mark_lost_coming_back(&mut ctl, true, &|id| id != 2);
+    assert_eq!(ctl[0].kind, "lost");
+    assert_eq!(ctl[1].kind, LOST_COMING_BACK);
     assert_eq!(
         classify(&off[0].kind, off[0].detail.as_deref()),
         Some(What::Lost("host_reboot".into()))
@@ -101,6 +109,18 @@ fn each_reported_kind_is_classified_and_the_rest_are_not() {
         Some(What::Lost("process_died".into()))
     );
     assert_eq!(classify("auto_restored", None), Some(What::AutoRestored));
+    assert_eq!(
+        classify("auto_restored", Some("process_died")),
+        Some(What::AutoRestored)
+    );
+    // r04-7: back, but its turn was cut off: Control hears it.
+    let cut = classify("auto_restored", Some("process_died mid_turn")).unwrap();
+    assert_eq!(cut, What::AutoRestoredCut);
+    assert!(cut.needs_control());
+    // r04-2: a signed-out login waits on a person.
+    let w = classify("auto_restore_deferred", Some("signed_out")).unwrap();
+    assert_eq!(w, What::RestoreWaits("signed_out".into()));
+    assert!(w.needs_control());
     assert_eq!(
         classify("auto_restore_skipped", Some("budget_spent")),
         Some(What::NotRestorable)
@@ -587,19 +607,97 @@ fn autofix_lines_say_what_waits_on_a_person_and_what_fleet_fixed() {
             1000 - EVENT_MAX_AGE_SECS - 1,
         ),
     ];
-    let c = autofix_conditions(&live, &fixed, 1000);
+    let c = autofix_conditions(&live, &fixed, 3, 1000);
     let keys: Vec<_> = c.iter().map(|c| c.key.as_str()).collect();
-    assert_eq!(keys, vec!["af1", "af3", "af4", "af10", "af7:fixed"]);
+    assert_eq!(keys, vec!["af1", "af3:failed0", "af4", "af10", "af7:fixed"]);
     assert_eq!(
         c[0].text,
         "problem: The title (host mercury) — fix needs your approval (autofix finding #1)"
     );
-    assert!(c[1].text.contains("automatic fix did not work"));
+    assert!(c[1].text.contains("did not work"));
     assert!(c[2].text.contains("no fix"));
     assert!(c[3]
         .text
         .ends_with("fix waiting for you (autofix finding #10)"));
     assert_eq!(c[4].text, "fixed automatically: The title");
+}
+
+/// r01-8 / r06-3: while fleet still retries, the line says so and asks
+/// nothing of the person; "it needs you" comes only once fleet stopped.
+#[test]
+fn a_failed_automatic_fix_says_whether_fleet_tries_again() {
+    use crate::service::autofix::api::FindingView;
+    use crate::service::autofix::Safety;
+    let failed = |attempts: i64, auto_runs: bool, next: Option<i64>| FindingView {
+        attempts,
+        auto_runs: Some(auto_runs),
+        auto_next_at: next,
+        last_error: Some("ssh: connect to host mercury: timed out\nmore".into()),
+        ..finding_view(3, "apply_failed", Some(a_fix(Safety::Safe, true)), 0)
+    };
+    let c = autofix_conditions(&[failed(1, true, Some(1000 + 540))], &[], 3, 1000);
+    assert_eq!(c[0].key, "af3:retry1");
+    assert_eq!(
+        c[0].text,
+        "problem: The title (host mercury) — the automatic fix did not work yet \
+         (ssh: connect to host mercury: timed out); fleet tries again in about 9 min \
+         (try 2 of 3), nothing for you to do (autofix finding #3)"
+    );
+    assert!(!c[0].text.contains("needs you"));
+    // Due now: no minute count to give.
+    let c = autofix_conditions(&[failed(2, true, Some(1000))], &[], 3, 1000);
+    assert_eq!(c[0].key, "af3:retry2", "a further failed try is news");
+    assert!(c[0]
+        .text
+        .contains("tries again on its next pass (try 3 of 3)"));
+    // Out of tries: said once more, under another key, as needing a person.
+    let c = autofix_conditions(&[failed(3, false, None)], &[], 3, 1000);
+    assert_eq!(c[0].key, "af3:failed3");
+    assert!(c[0]
+        .text
+        .contains("fleet will not try it again by itself, it needs you"));
+    assert!(!c[0].text.contains("tries again"));
+}
+
+/// r06-4 / r08-6: an approved fix that ran and failed is not "needs your
+/// approval" again: it says it failed, why (one short line), under a key
+/// of its own so Control hears of it.
+#[test]
+fn a_failed_approval_fix_says_it_failed_and_why() {
+    use crate::service::autofix::api::FindingView;
+    use crate::service::autofix::Safety;
+    let long = format!("the agent updater was not woken: {}", "x".repeat(300));
+    let v = FindingView {
+        attempts: 1,
+        auto_runs: Some(false),
+        last_error: Some(long),
+        ..finding_view(
+            4,
+            "apply_failed",
+            Some(a_fix(Safety::NeedsApproval, false)),
+            0,
+        )
+    };
+    let c = autofix_conditions(std::slice::from_ref(&v), &[], 3, 1000);
+    assert_eq!(c[0].key, "af4:failed1");
+    assert!(!c[0].text.contains("needs your approval"), "{}", c[0].text);
+    assert!(c[0]
+        .text
+        .contains("the fix was tried and did not work (the agent updater was not woken: xxx"));
+    let reason = c[0].text.split_once(" (the agent").unwrap().1;
+    let reason = reason.split_once("); fleet will not").unwrap().0;
+    assert!(reason.chars().count() <= 120, "{}", reason.chars().count());
+    assert!(reason.ends_with('…'));
+    // No error stored: no empty brackets.
+    let bare = FindingView {
+        last_error: None,
+        ..v
+    };
+    let c = autofix_conditions(&[bare], &[], 3, 1000);
+    assert!(c[0].text.contains("did not work; fleet will not"));
+    // A row whose fix is being checked says nothing.
+    let checking = finding_view(5, "verifying", Some(a_fix(Safety::Safe, true)), 0);
+    assert!(autofix_conditions(&[checking], &[], 3, 1000).is_empty());
 }
 
 #[tokio::test]

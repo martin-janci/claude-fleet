@@ -61,8 +61,9 @@ macro_rules! reply_text_uses {
         "the turn outcome and a routine run's outcome (the end of a session's screen, \
          a few lines), the summary check (up to 80 KB of a session's transcript: \
          prompts, replies and tool lines), mission triage (a worker's own summary), \
-         the duplicate check (an agent's reasons for a proposed task) and quick answer \
-         (an agent's reasons on a chat form)"
+         the duplicate check (an agent's reasons for a proposed task), quick answer \
+         (an agent's reasons on a chat form) and stuck-screen triage (the same end of a \
+         session's screen, when it reads as stuck)"
     };
 }
 pub(crate) use reply_text_uses;
@@ -124,6 +125,9 @@ pub mod start_project;
 #[cfg(test)]
 mod start_project_tests;
 pub mod status_map;
+pub mod stuck_triage;
+#[cfg(test)]
+mod stuck_triage_tests;
 pub mod summary_check;
 #[cfg(test)]
 mod summary_check_tests;
@@ -225,6 +229,9 @@ pub enum Feature {
     /// Whether a session the host killed is resumed now, held back while
     /// its host is loaded, or moved (`service::auto_restore`).
     RestoreTiming,
+    /// What would get a session past a screen J2 read as stuck that no pane
+    /// rule knows (`service::autofix`'s `stuck.ai`; autofix rounds r07-1).
+    StuckTriage,
 }
 
 impl Feature {
@@ -251,6 +258,7 @@ impl Feature {
         Feature::ResumeOrNew,
         Feature::LimitSwitch,
         Feature::RestoreTiming,
+        Feature::StuckTriage,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -277,6 +285,7 @@ impl Feature {
             Feature::ResumeOrNew => "resume_or_new",
             Feature::LimitSwitch => "limit_switch",
             Feature::RestoreTiming => "restore_timing",
+            Feature::StuckTriage => "stuck_triage",
         }
     }
 
@@ -309,6 +318,7 @@ impl Feature {
             Feature::ResumeOrNew => settings::DECIDE_JEV_RESUME_OR_NEW,
             Feature::LimitSwitch => settings::DECIDE_JEV_LIMIT_SWITCH,
             Feature::RestoreTiming => settings::DECIDE_JEV_RESTORE_TIMING,
+            Feature::StuckTriage => settings::DECIDE_JEV_STUCK_TRIAGE,
         }
     }
 
@@ -320,7 +330,10 @@ impl Feature {
     pub fn sends_reply_text(self) -> bool {
         matches!(
             self,
-            Feature::TurnOutcome | Feature::RoutineRunOutcome | Feature::SummaryCheck
+            Feature::TurnOutcome
+                | Feature::RoutineRunOutcome
+                | Feature::SummaryCheck
+                | Feature::StuckTriage
         )
     }
 
@@ -337,6 +350,7 @@ impl Feature {
             Feature::MissionTriage => Some("mission triage"),
             Feature::Duplicate => Some("the duplicate check"),
             Feature::QuickAnswer => Some("quick answer"),
+            Feature::StuckTriage => Some("stuck-screen triage"),
             _ => None,
         }
     }

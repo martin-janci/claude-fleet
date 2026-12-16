@@ -143,6 +143,10 @@ pub enum What {
     /// (review w82-2): a routine line, not a call to propose a Restore.
     LostComingBack(String),
     AutoRestored,
+    /// Brought back automatically, but a turn was running when its process
+    /// died: it now sits idle with that turn cut off (r04-7), which reads as
+    /// finished unless someone says otherwise.
+    AutoRestoredCut,
     /// The automatic restore gave up (the budget is spent, the row cannot
     /// be resumed): a person's Restore is what is left.
     NotRestorable,
@@ -172,7 +176,7 @@ impl What {
             What::Blocked => "blocked",
             What::Failed(_) => "failed",
             What::Lost(_) | What::LostComingBack(_) => "lost",
-            What::AutoRestored => "restored",
+            What::AutoRestored | What::AutoRestoredCut => "restored",
             What::NotRestorable => "not_restorable",
             What::RestoreRetrying => "restore_retrying",
             What::RestoreWaits(_) => "restore_waits",
@@ -193,12 +197,17 @@ impl What {
             | What::LostComingBack(_)
             | What::Merged
             | What::AccountSwitch(true) => false,
-            // A daily limit resets by itself; a forbidden account does not.
-            What::RestoreWaits(w) => w == crate::service::auto_restore::DEFER_FORBIDDEN,
+            // A daily limit resets by itself; a forbidden account and a
+            // signed-out login wait on a person.
+            What::RestoreWaits(w) => {
+                w == crate::service::auto_restore::DEFER_FORBIDDEN
+                    || w == crate::service::auto_restore::DEFER_SIGNED_OUT
+            }
             What::Blocked
             | What::Failed(_)
             | What::Lost(_)
             | What::NotRestorable
+            | What::AutoRestoredCut
             | What::CiFailing
             | What::AccountSwitch(false) => true,
         }
@@ -219,14 +228,23 @@ impl What {
                 crate::service::auto_restore::reason_words(r)
             ),
             What::AutoRestored => "was brought back automatically".into(),
+            What::AutoRestoredCut => "was brought back automatically, but its process died \
+                                      mid-turn: it waits, idle, with that turn cut off (it did \
+                                      not finish)"
+                .into(),
             What::NotRestorable => {
-                "could not be brought back automatically; it needs a Restore".into()
+                "could not be brought back automatically for now; it needs a Restore".into()
             }
             What::RestoreRetrying => {
                 "had an automatic restore attempt fail; fleet tries again".into()
             }
             What::RestoreWaits(w) if w == crate::service::auto_restore::DEFER_FORBIDDEN => {
                 "is lost and is not brought back: its project forbids its account".into()
+            }
+            What::RestoreWaits(w) if w == crate::service::auto_restore::DEFER_SIGNED_OUT => {
+                "is lost and is not brought back yet: its login is signed out on its host; \
+                 sign that login in (or switch the session's login) and fleet restores it"
+                    .into()
             }
             What::RestoreWaits(_) => {
                 "is lost and waits for its account's daily limit to reset".into()
@@ -259,8 +277,8 @@ fn head_word(detail: Option<&str>) -> Option<String> {
 /// does not report.
 pub fn classify(kind: &str, detail: Option<&str>) -> Option<What> {
     use crate::service::auto_restore::{
-        DEFER_DAILY_LIMIT, DEFER_FORBIDDEN, EVENT_DEFERRED, EVENT_FAILED, EVENT_RESTORED,
-        EVENT_SKIPPED,
+        DEFER_DAILY_LIMIT, DEFER_FORBIDDEN, DEFER_SIGNED_OUT, EVENT_DEFERRED, EVENT_FAILED,
+        EVENT_RESTORED, EVENT_SKIPPED, RESTORED_MID_TURN,
     };
     Some(match kind {
         "turn_done" | "task_done" => What::Finished,
@@ -273,12 +291,19 @@ pub fn classify(kind: &str, detail: Option<&str>) -> Option<What> {
         }
         "lost" => What::Lost(detail.unwrap_or("missing").to_string()),
         LOST_COMING_BACK => What::LostComingBack(detail.unwrap_or("missing").to_string()),
+        k if k == EVENT_RESTORED
+            && detail.is_some_and(|d| d.split(' ').any(|w| w == RESTORED_MID_TURN)) =>
+        {
+            What::AutoRestoredCut
+        }
         k if k == EVENT_RESTORED => What::AutoRestored,
         k if k == EVENT_FAILED => What::RestoreRetrying,
         k if k == EVENT_SKIPPED => What::NotRestorable,
         // The load deferrals clear by themselves and are not reported.
         k if k == EVENT_DEFERRED => match head_word(detail) {
-            Some(w) if w == DEFER_FORBIDDEN || w == DEFER_DAILY_LIMIT => What::RestoreWaits(w),
+            Some(w) if w == DEFER_FORBIDDEN || w == DEFER_DAILY_LIMIT || w == DEFER_SIGNED_OUT => {
+                What::RestoreWaits(w)
+            }
             _ => return None,
         },
         k if k == crate::service::account_switch::EVENT_SWITCHED => What::AccountSwitch(true),
@@ -295,12 +320,19 @@ const LOST_COMING_BACK: &str = "lost:auto_restore";
 
 /// PURE: `events`' `lost` events for a reason auto-restore resumes, renamed
 /// [`LOST_COMING_BACK`] while it is on.
-pub fn mark_lost_coming_back(events: &mut [FeedEventRow], auto_restore: bool) {
+pub fn mark_lost_coming_back(
+    events: &mut [FeedEventRow],
+    auto_restore: bool,
+    will_restore: &dyn Fn(i64) -> bool,
+) {
     if !auto_restore {
         return;
     }
     for e in events.iter_mut().filter(|e| {
         e.kind == "lost"
+            // One the tick never restores (the controller, a row with no
+            // conversation) stays urgent (r15-3).
+            && will_restore(e.session_id)
             && e.detail
                 .as_deref()
                 .is_some_and(|d| crate::store::RESUMABLE_LOST_REASONS.contains(&d))
@@ -585,39 +617,90 @@ pub fn mission_condition(id: i64, name: &str, reason: &str) -> Condition {
     }
 }
 
+/// PURE: a failed fix's reason for the feed: the first line of its error,
+/// at most 120 characters.
+fn failure_reason(error: &str) -> Option<String> {
+    const FAILURE_REASON_MAX: usize = 120;
+    let line = error.lines().map(str::trim).find(|l| !l.is_empty())?;
+    Some(if line.chars().count() > FAILURE_REASON_MAX {
+        let cut: String = line.chars().take(FAILURE_REASON_MAX - 1).collect();
+        format!("{}…", cut.trim_end())
+    } else {
+        line.to_string()
+    })
+}
+
 /// PURE: the autofix lines. A live finding whose fix needs a person (or
-/// that has no fix fleet can run, or whose automatic fix stopped working)
-/// is a problem, as is a safe fix fleet will not run by itself
-/// (`auto_runs` is false); a safe fix fleet applied by itself and that
-/// cleared within [`EVENT_MAX_AGE_SECS`] is news. A safe fix still to run,
-/// or one a loop owns (`auto: false`), says nothing yet. Titles are fleet's own words
-/// (the detectors'), never a session's.
+/// that has no fix fleet can run) is a problem, as is a safe fix fleet
+/// will not run by itself (`auto_runs` is false). A fix that was tried and
+/// did not work says so, with fleet's own short reason: "it needs you"
+/// only when fleet will not try again by itself; while a retry is
+/// scheduled the line says when, and which try of `max_attempts` it is. A
+/// safe fix fleet applied by itself and that cleared within
+/// [`EVENT_MAX_AGE_SECS`] is news. A safe fix still to run, or one a loop
+/// owns (`auto: false`), says nothing yet. A failed row's key carries its
+/// state and try, so a failure after "needs your approval", and each
+/// further failed try, is told as news. Titles are fleet's own words (the
+/// detectors'), never a session's; so is the reason (the hub's error, or
+/// what ssh, tmux or systemctl said), never pane text.
 pub fn autofix_conditions(
     live: &[crate::service::autofix::api::FindingView],
     fixed: &[crate::service::autofix::api::FindingView],
+    max_attempts: i64,
     now: i64,
 ) -> Vec<Condition> {
     use crate::service::autofix::Safety;
     let mut out = Vec::new();
     for f in live {
-        if !matches!(f.state.as_str(), "open" | "apply_failed") {
-            continue;
-        }
         let title = f.title.as_deref().unwrap_or(&f.kind);
         let subject = crate::service::autofix::api::subject_words(&f.subject);
-        let tail = match &f.fix {
-            Some(x) if x.safety == Safety::NeedsApproval => "fix needs your approval",
-            Some(x) if x.auto && f.state == "apply_failed" => {
-                "the automatic fix did not work; it needs you"
+        let (key, tail) = match (f.state.as_str(), &f.fix) {
+            ("apply_failed", Some(_)) => {
+                let why = f
+                    .last_error
+                    .as_deref()
+                    .and_then(failure_reason)
+                    .map(|r| format!(" ({r})"))
+                    .unwrap_or_default();
+                if f.auto_runs == Some(true) {
+                    let when = match f.auto_next_at.map(|t| (t - now + 59) / 60) {
+                        Some(m) if m > 0 => format!("in about {m} min"),
+                        _ => "on its next pass".to_string(),
+                    };
+                    (
+                        format!("af{}:retry{}", f.id, f.attempts),
+                        format!(
+                            "the automatic fix did not work yet{why}; fleet tries again {when} \
+                             (try {} of {max_attempts}), nothing for you to do",
+                            f.attempts + 1
+                        ),
+                    )
+                } else {
+                    (
+                        format!("af{}:failed{}", f.id, f.attempts),
+                        format!(
+                            "the fix was tried and did not work{why}; fleet will not try it \
+                             again by itself, it needs you"
+                        ),
+                    )
+                }
             }
-            // Automatic fixes are off (or paused, or out of tries): a safe
-            // fix that will not run by itself waits like any other.
-            Some(x) if x.auto && f.auto_runs == Some(false) => "fix waiting for you",
-            Some(_) => continue,
-            None => "fleet has no fix for it; it needs you",
+            ("open" | "apply_failed", fix) => (
+                format!("af{}", f.id),
+                match fix {
+                    Some(x) if x.safety == Safety::NeedsApproval => "fix needs your approval",
+                    // Automatic fixes are off (or paused, or out of tries): a
+                    // safe fix that will not run by itself waits like any other.
+                    Some(x) if x.auto && f.auto_runs == Some(false) => "fix waiting for you",
+                    Some(_) => continue,
+                    None => "fleet has no fix for it; it needs you",
+                }
+                .to_string(),
+            ),
+            _ => continue,
         };
         out.push(Condition {
-            key: format!("af{}", f.id),
+            key,
             text: format!(
                 "problem: {title} ({subject}) — {tail} (autofix finding #{})",
                 f.id
@@ -856,7 +939,13 @@ fn conditions(
         out.extend(host_conditions(&h.alias, h.reachable, disk, mem));
     }
     if let Ok(found) = crate::service::autofix::api::list(s, None, false, now) {
-        out.extend(autofix_conditions(&found.findings, &found.fixed, now));
+        let max_attempts = crate::service::autofix::apply::Config::read(s).max_attempts;
+        out.extend(autofix_conditions(
+            &found.findings,
+            &found.fixed,
+            max_attempts,
+            now,
+        ));
     }
     // Accounts at their limit and signed-out logins (control review F9).
     out.extend(crate::service::account_feed::conditions(s, &hosts, now));
@@ -964,6 +1053,12 @@ pub async fn run_with(
         mark_lost_coming_back(
             &mut events,
             settings::get_bool(&s, settings::RECOVERY_AUTO_RESTORE),
+            &|id| {
+                s.get_session_by_id(id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|r| crate::service::auto_restore::tick_restores(&s, &r))
+            },
         );
         fold(&mut state, &events, now);
         let now_raised = conditions(&s, &follows, now);

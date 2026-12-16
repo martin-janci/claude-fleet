@@ -6818,6 +6818,39 @@ fn boot_a_pid(pid: Option<i64>) -> crate::tmux::HostIdentity {
     }
 }
 
+/// r15-1 / r19-2: the server went with its only pane, whose agent had
+/// live hooks: a killed agent (`process_died`), not a mass loss.
+#[tokio::test]
+async fn a_lone_pane_whose_agent_died_reads_process_died_not_server_gone() {
+    let store = Mutex::new(Store::open_in_memory().expect("store"));
+    store.lock().unwrap().upsert_host("mefistos").unwrap();
+    let deps = identity_deps(
+        "mefistos",
+        vec![tmux_session("x")],
+        Some(boot_a_pid(Some(1))),
+        vec![agent_for_session("x", "cid-x")],
+    );
+    reconcile_sessions_with(&store, &deps).await.unwrap();
+    {
+        let s = store.lock().unwrap();
+        s.mark_sessions_reconciled("mefistos", &["x".to_string()], 1)
+            .unwrap();
+        s.conn_ref()
+            .execute(
+                "UPDATE sessions SET last_hook_at = 1, created_at = 1 WHERE tmux_name = 'x'",
+                [],
+            )
+            .unwrap();
+    }
+    let deps = identity_deps("mefistos", vec![], Some(boot_a_pid(None)), vec![]);
+    reconcile_sessions_with(&store, &deps).await.unwrap();
+    let s = store.lock().unwrap();
+    let row = s.get_session("x", "mefistos").unwrap().expect("row kept");
+    assert_eq!(row.status, "ghost");
+    assert_eq!(row.lost_reason.as_deref(), Some("process_died"));
+    assert_eq!(row.claude_session_id.as_deref(), Some("cid-x"));
+}
+
 /// Acceptance criterion 1: a host that stays reachable but whose tmux server
 /// vanished (a plain `sudo systemctl restart tmux`-style loss, no reboot)
 /// keeps its sessions' rows — ghosted, `lost_reason='tmux_server_gone'`,
