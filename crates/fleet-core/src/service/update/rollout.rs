@@ -229,7 +229,9 @@ pub fn tally(s: &Store, r: &UpdateRolloutRow) -> Result<WaveTally, IpcError> {
         t.in_wave += 1;
         if o.version == r.version {
             t.installed += 1;
-        } else if FAILED_PHASES.contains(&o.phase.as_str()) && failed_this_rollout(s, r, &o)? {
+        } else if (FAILED_PHASES.contains(&o.phase.as_str()) && failed_this_rollout(s, r, &o)?)
+            || failed_event_this_rollout(s, r, &o.target)?
+        {
             t.failed += 1;
         }
     }
@@ -257,6 +259,31 @@ fn failed_this_rollout(
         .filter(|e| e.attempt == attempt)
         .find_map(|e| e.to_version);
     Ok(to.is_none_or(|v| v == r.version))
+}
+
+/// Whether `target` reported a failure of an attempt at `r.version` since
+/// the rollout began, read from its events (review w34-4): after a
+/// rollback the updater goes back to `idle`, and its next check overwrites
+/// the observed phase, so a wave tallied an hour later saw no failure and
+/// advanced a broken release.
+fn failed_event_this_rollout(
+    s: &Store,
+    r: &UpdateRolloutRow,
+    target: &str,
+) -> Result<bool, IpcError> {
+    let events = s.update_events(target, 50)?;
+    Ok(events.iter().any(|e| {
+        if e.at < r.created_at || !FAILED_PHASES.contains(&e.phase.as_str()) {
+            return false;
+        }
+        // The attempt's target version, as `failed_this_rollout` reads it:
+        // one that names none is counted.
+        let to = events
+            .iter()
+            .filter(|x| !e.attempt.is_empty() && x.attempt == e.attempt)
+            .find_map(|x| x.to_version.clone());
+        to.is_none_or(|v| v == r.version)
+    }))
 }
 
 /// What [`advance`] did to one rollout.

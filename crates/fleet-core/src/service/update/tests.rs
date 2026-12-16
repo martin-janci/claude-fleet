@@ -1635,6 +1635,16 @@ async fn a_failing_wave_halts_the_rollout_and_says_so() {
         NOW,
     )
     .unwrap();
+    // Review w34-4: it rolled back and checks in again, idle: its observed
+    // phase no longer says failed, and its failure still counts.
+    check(
+        &store,
+        &client(in_wave[1], TokenMode::Full, None),
+        &desktop_req("0.3.3"),
+        &k,
+        NOW + 60,
+    )
+    .unwrap();
     {
         let s = lock(&store).unwrap();
         let r = s.update_rollout_active("desktop").unwrap().unwrap();
@@ -1812,6 +1822,14 @@ async fn automatic_installs_wait_for_the_window_and_offers_do_not() {
     assert_eq!(ask(three_am).status, Status::UpdateAvailable);
     settings::set(&lock(&store).unwrap(), settings::UPDATE_WINDOW, "").unwrap();
     assert_eq!(ask(NOW).status, Status::UpdateAvailable);
+    assert_eq!(ask(NOW).mode, Mode::Automatic);
+    // Review w34-6: an install of 0.3.4 that did not take on this desktop
+    // is offered again, not installed unasked at every launch.
+    let mut failed = desktop_report("x", UpdatePhase::Failed, "0.3.3");
+    failed.to = Some(Version::parse("0.3.4").unwrap());
+    report(&store, &client(1, TokenMode::Full, None), &failed, NOW).unwrap();
+    let d = ask(NOW + 60);
+    assert_eq!((d.status, d.mode), (Status::UpdateAvailable, Mode::Notify));
 }
 
 // ── per-org policy (S9) ──
@@ -2266,6 +2284,38 @@ async fn update_now_pins_as_required_and_names_the_agents_to_wake() {
     let e = update_now(&store, "desktop", "", Some("0.3.3"), &k, NOW).unwrap_err();
     assert_eq!(e.code, codes::E_INVALID, "{}", e.message);
     assert!(e.message.contains("roll back"), "{}", e.message);
+    // Review w44-6: one desktop past the pin and another below it: refused
+    // naming both, with no rollback advice...
+    check(
+        &store,
+        &client(2, TokenMode::Full, None),
+        &desktop_req("0.3.2"),
+        &k,
+        NOW,
+    )
+    .unwrap();
+    let e = update_now(&store, "desktop", "", Some("0.3.3"), &k, NOW).unwrap_err();
+    assert_eq!(e.code, codes::E_INVALID, "{}", e.message);
+    assert!(e.message.contains("one by one"), "{}", e.message);
+    assert!(!e.message.contains("roll back"), "{}", e.message);
+    // ...and a desktop silent for over a month is not counted.
+    let old = NOW - 31 * 86_400;
+    lock(&store)
+        .unwrap()
+        .conn_ref()
+        .execute(
+            "UPDATE update_observed SET reported_at = ?1, last_checked_at = ?1 \
+             WHERE component = 'desktop' AND version = '0.3.4'",
+            [old],
+        )
+        .unwrap();
+    let r = update_now(&store, "desktop", "", Some("0.3.3"), &k, NOW);
+    assert!(
+        r.as_ref().is_ok_and(|r| r.pin.version == "0.3.3"),
+        "{:?}",
+        r.map(|r| r.pin)
+    );
+    unpin(&store, "desktop", "").unwrap();
 
     // Agents: every agent host, or the one named; never an SSH host.
     let r = update_now(&store, "agent", "", Some("0.3.4"), &k, NOW).unwrap();
