@@ -2245,11 +2245,15 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(e.code, codes::E_SSH_TIMEOUT, "{}", e.message);
-        fake.on_host("local", Match::Any, Reply::fail(255, "my own exit"));
-        let out = run_shell_reached(&fake, "local", "exit 255", Duration::from_secs(5))
-            .await
-            .unwrap();
-        assert_eq!(out.status.code(), Some(255));
+        // `local` runs a real `bash -lc`, not the fake; on Windows that is
+        // whatever shell the runner has, so its exit code is not ours to pin.
+        #[cfg(unix)]
+        {
+            let out = run_shell_reached(&fake, "local", "exit 255", Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert_eq!(out.status.code(), Some(255));
+        }
     }
 
     /// Review w06-3: a changed host key reads as one line naming the kind,
