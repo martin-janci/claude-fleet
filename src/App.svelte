@@ -1270,20 +1270,25 @@
 <QuickSwitcher />
 <ShortcutSheet />
 {#if $newSessionRequest}
-  <NewSessionDialog
-    project={$newSessionRequest.project}
-    initialName={$newSessionRequest.initialName}
-    initialHost={$newSessionRequest.initialHost}
-    initialKind={$newSessionRequest.initialKind}
-    ticket={$newSessionRequest.ticket}
-    autostart={$newSessionRequest.autostart}
-    proposal={$newSessionRequest.proposal}
-    onCreate={(s) => {
-      clearNewSessionRequest();
-      selectSessionExplicitly(s);
-    }}
-    onCancel={clearNewSessionRequest}
-  />
+  <!-- A new request is a new dialog: it snapshots its project, kind and
+       names, so a request that lands on an open one remounts it rather than
+       mixing two projects (review w36-2). -->
+  {#key $newSessionRequest}
+    <NewSessionDialog
+      project={$newSessionRequest.project}
+      initialName={$newSessionRequest.initialName}
+      initialHost={$newSessionRequest.initialHost}
+      initialKind={$newSessionRequest.initialKind}
+      ticket={$newSessionRequest.ticket}
+      autostart={$newSessionRequest.autostart}
+      proposal={$newSessionRequest.proposal}
+      onCreate={(s) => {
+        clearNewSessionRequest();
+        selectSessionExplicitly(s);
+      }}
+      onCancel={clearNewSessionRequest}
+    />
+  {/key}
 {/if}
 
 {#if showWelcome}

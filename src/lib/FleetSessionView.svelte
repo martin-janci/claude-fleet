@@ -22,7 +22,8 @@
   import FleetAttachButton from './FleetAttachButton.svelte';
   import SessionTabs from './SessionTabs.svelte';
   import { detectMac } from './terminal_keys';
-  import { readable, writable } from 'svelte/store';
+  import { derived, writable } from 'svelte/store';
+  import { settingsOpen } from './app_views';
   import { trackViewedSession } from './session_viewed';
 
   let { fleet, session }: { fleet: FleetInfo; session: SessionRow } = $props();
@@ -88,7 +89,17 @@
   $effect(() => {
     void key;
     const at = fleetId;
-    return untrack(() => trackViewedSession(viewedRow, (id) => fleetTouchViewed(at, { id }), undefined, readable(true)));
+    return untrack(() =>
+      trackViewedSession(
+        viewedRow,
+        (id) => fleetTouchViewed(at, { id }),
+        undefined,
+        // Not while Settings covers it; and the visit is the primary's
+        // (review w40-3).
+        derived(settingsOpen, (open) => !open),
+        false,
+      ),
+    );
   });
 
   function pick(t: Tab) {

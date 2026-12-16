@@ -621,6 +621,24 @@ describe('review w01: multi-hub gaps', () => {
     expect(get(fleetRows).get('company')?.sessions.has(12)).toBe(true);
   });
 
+  it('w40-2: a list answer that was out across a remove does not land on the slot', async () => {
+    _setFleetsForTest([fleet(PRIMARY), fleet('company')]);
+    let answer: (v: unknown) => void = () => {};
+    inv.mockImplementation(async (cmd: string) => {
+      if (cmd === 'list_sessions') return new Promise((r) => (answer = r));
+      if (cmd === 'fleets_list') return [fleet(PRIMARY)];
+      return [];
+    });
+    const pending = loadFleetRows('company');
+    await Promise.resolve();
+    expect((await removeFleet('company')).ok).toBe(true);
+    // Another hub takes the label straight away.
+    _setFleetsForTest([fleet(PRIMARY), fleet('company')]);
+    answer([session(31)]);
+    await pending;
+    expect(get(fleetRows).get('company')?.sessions.has(31) ?? false).toBe(false);
+  });
+
   it('w08-4: a removed fleet\'s session keys, failed sends and drafts do not follow its slot', async () => {
     _setFleetsForTest([fleet(PRIMARY), fleet('company')]);
     const old = sessionKey({ id: 5, fleet: 'company' });

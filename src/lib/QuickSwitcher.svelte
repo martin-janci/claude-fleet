@@ -43,7 +43,7 @@
   import { selectedSession, selectSessionExplicitly } from './selection';
   import { openFleetSession, selectedFleetSession, visibleExtraFleets } from './fleets';
   import { anchor } from './fleet_filters';
-  import { requestNewSession } from './new_session_request';
+  import { newSessionRequest, requestNewSession } from './new_session_request';
   import { detectMac } from './terminal_keys';
   import {
     buildEntries,
@@ -914,6 +914,12 @@
     } else if (t.id != null) {
       hide();
       const r = await previewStartWork({ item_id: t.id, with_brief: true });
+      // The switcher hid before the preview: a New session the person opened
+      // meanwhile is theirs, and this one must not replace it (review w36-2).
+      if (get(newSessionRequest) !== null) {
+        push({ kind: 'info', message: `Another New session is open: ${key || 'the ticket'} was not opened.` });
+        return;
+      }
       const jev = r.ok ? projectProposal(r.value) : null;
       const id = preselect('project', jev);
       const hit = id == null ? undefined : $projects.find((p) => p.project.id === Number(id));
