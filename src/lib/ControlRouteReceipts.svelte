@@ -2,7 +2,7 @@
   Redesign step 9.9 (Jev K2): under what the person just sent in Control,
   where it goes: "About Hub federation v2 · Proposed by Jev · Change", or,
   for a message too short or unclear to route, a question with the
-  missions and sessions to pick from. Gap plan G3.9: a receipt about a
+  missions and sessions to pick from (one row: ControlRoutePicker). Gap plan G3.9: a receipt about a
   session offers "↳ Send to <session>", which hands the message on (and
   then reads "↳ Sent to session <name> ↗"); G7.8: one about a mission
   offers "↳ Send to <mission>", which answers its open question with the
@@ -14,6 +14,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import ProposedBy from './ProposedBy.svelte';
+  import ControlRoutePicker from './ControlRoutePicker.svelte';
   import { outbox, type OutboxMessage } from './outbox';
   import { openInControl, openMissionInControl } from './control_room';
   import { CONTROL, choose, dismissReceipt, handOn, handingOn, optionOf, quoteOf, receipts, routeSent, shownOption, targetOf, type Receipt } from './control_route';
@@ -121,16 +122,7 @@
           {#if r.text.trim()}
             <span class="quote" data-testid="control-route-quote" title={r.text}>“{quoteOf(r.text)}”</span>
           {/if}
-          <div class="choices">
-            {#each r.route.targets as t (optionOf(t))}
-              <button type="button" class="choice" data-testid="control-route-choice" onclick={() => pick(r, optionOf(t))}
-                >{t.name}</button
-              >
-            {/each}
-            <button type="button" class="choice" data-testid="control-route-choice-control" onclick={() => pick(r, CONTROL)}
-              >Control itself</button
-            >
-          </div>
+          <ControlRoutePicker targets={r.route.targets} onpick={(option) => pick(r, option)} />
         {/if}
         <button type="button" class="dismiss" data-testid="control-route-dismiss" title="Dismiss" aria-label="Dismiss" onclick={() => dismissReceipt(r.key)}
           >✕</button
@@ -172,7 +164,9 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    max-width: 40ch;
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 24ch;
   }
   .link {
     background: none;
@@ -196,19 +190,5 @@
   }
   .hand-error {
     color: var(--usage-crit);
-  }
-  .choices {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--space-1);
-  }
-  .choice {
-    font: inherit;
-    padding: 2px 8px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border);
-    background: var(--bg-raise);
-    color: var(--fg);
-    cursor: pointer;
   }
 </style>

@@ -133,6 +133,49 @@ describe('Control routing receipts', () => {
     expect(screen.getByTestId('control-route-target').textContent).toBe('About Hub federation v2');
   });
 
+  it('many targets stay one row: three chips, Control itself, and All N opening the rest', async () => {
+    const many = Array.from({ length: 40 }, (_, i) => ({ kind: i < 2 ? 'mission' : 'session', id: i + 1, name: `target-${i + 1}` }));
+    route = { outcome: 'ask', targets: many };
+    render(ControlRouteReceipts, { sessionId: 1 });
+    await send(msg('a', 'yes, that one'));
+    expect(screen.getAllByTestId('control-route-choice').map((c) => c.textContent)).toEqual(['target-1', 'target-2', 'target-3']);
+    const more = screen.getByTestId('control-route-more');
+    expect(more.textContent).toBe('All 40');
+    expect(screen.queryByTestId('control-route-menu')).toBeNull();
+    await fireEvent.click(more);
+    await tick();
+    expect(screen.getAllByTestId('control-route-option')).toHaveLength(40);
+    const filter = screen.getByTestId('control-route-filter');
+    await fireEvent.input(filter, { target: { value: 'target-37' } });
+    await tick();
+    expect(screen.getAllByTestId('control-route-option').map((o) => o.textContent?.trim())).toEqual(['target-37']);
+    expect(screen.queryByTestId('control-route-option-control')).toBeNull();
+    await fireEvent.keyDown(filter, { key: 'Enter' });
+    await tick();
+    expect(screen.getByTestId('control-route-target').textContent).toBe('About target-37');
+    expect(screen.queryByTestId('control-route-menu')).toBeNull();
+  });
+
+  it('four targets or fewer are all chips, with no All N', async () => {
+    route = { outcome: 'ask', targets: [1, 2, 3, 4].map((id) => ({ kind: 'session', id, name: `s-${id}` })) };
+    render(ControlRouteReceipts, { sessionId: 1 });
+    await send(msg('a', 'yes, that one'));
+    expect(screen.getAllByTestId('control-route-choice')).toHaveLength(4);
+    expect(screen.queryByTestId('control-route-more')).toBeNull();
+  });
+
+  it('a short list opens without a filter', async () => {
+    route = { outcome: 'ask', targets: [1, 2, 3, 4, 5].map((id) => ({ kind: 'session', id, name: `s-${id}` })) };
+    render(ControlRouteReceipts, { sessionId: 1 });
+    await send(msg('a', 'yes, that one'));
+    await fireEvent.click(screen.getByTestId('control-route-more'));
+    await tick();
+    expect(screen.queryByTestId('control-route-filter')).toBeNull();
+    await fireEvent.click(screen.getByTestId('control-route-option-control'));
+    await tick();
+    expect(screen.getByTestId('control-route-target').textContent).toBe('For Control itself');
+  });
+
   it('a newer question replaces an unanswered older one, and quotes its message', async () => {
     route = { outcome: 'ask', targets: TARGETS };
     render(ControlRouteReceipts, { sessionId: 1 });
