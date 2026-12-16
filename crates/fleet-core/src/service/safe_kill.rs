@@ -154,10 +154,28 @@ fn make_nonce() -> String {
 /// give fleet a deterministic signal regardless of how Claude phrases the
 /// rest of its reply.
 pub fn build_safe_kill_prompt(nonce: &str) -> String {
+    build_safe_kill_prompt_for(nonce, None)
+}
+
+/// [`build_safe_kill_prompt`] for a session whose pull request `merged_pr`
+/// is already merged (review w20-1). Read literally, "committed on a
+/// feature branch with an open PR" made Claude commit a leftover untracked
+/// file, push (recreating the deleted branch) and open a second PR of
+/// commits that were already merged.
+pub fn build_safe_kill_prompt_for(nonce: &str, merged_pr: Option<&str>) -> String {
+    let merged = match merged_pr {
+        Some(url) => format!(
+            " This branch's pull request {url} is already merged: work that is in it is \
+             preserved. Do not push this branch again and do not open another pull request for \
+             it; leave untracked build or local files (such as `.env.local`) alone. Only work \
+             that is NOT in the merged pull request still has to be preserved, on a new branch."
+        ),
+        None => String::new(),
+    };
     format!(
         "I want to safely remove this session. Make sure ALL work in this \
          worktree is preserved: every change must be either committed and \
-         pushed to the repository's default branch, or committed on a feature branch with an open PR. \
+         pushed to the repository's default branch, or committed on a feature branch with an open PR.{merged} \
          When you are fully done:\n\
          \n\
          - If everything is safely persisted, end your reply with the \
@@ -280,7 +298,7 @@ pub async fn safe_kill_session(
 
     // Read + state-update happens under one lock; the SSH send afterwards is
     // off-lock.
-    let (row, nonce) = {
+    let (row, nonce, merged_pr) = {
         let s = lock(store)?;
         let row = s
             .get_session(&args.tmux_name, &args.host_alias)?
@@ -324,11 +342,18 @@ pub async fn safe_kill_session(
         s.set_safe_kill_requested(row.id, &nonce, now_secs())?;
         // Best-effort timeline entry.
         let _ = s.insert_session_event(row.id, "safe_kill_requested", Some(&nonce));
-        (row, nonce)
+        // Its PR, when fleet has seen it merged (review w20-1).
+        let merged_pr = row.pr_url.clone().filter(|url| {
+            s.pull_request_by_url(url)
+                .ok()
+                .flatten()
+                .is_some_and(|pr| pr.state == "MERGED")
+        });
+        (row, nonce, merged_pr)
     };
     let session_id = row.id;
 
-    let prompt = build_safe_kill_prompt(&nonce);
+    let prompt = build_safe_kill_prompt_for(&nonce, merged_pr.as_deref());
     // Reuse the existing send-keys path. send_prompt validates inputs again
     // (harmless) and records a `prompt_sent` timeline entry. Typed as a
     // direct send: in the session's typing lane, taking its idle moment, so
@@ -1322,6 +1347,22 @@ mod tests {
         let p = build_safe_kill_prompt("deadbeef");
         assert!(p.contains("SAFE_REMOVE_READY_deadbeef"));
         assert!(p.contains("SAFE_REMOVE_FAILED_deadbeef"));
+    }
+
+    /// Review w20-1: a merged PR is not to be pushed or opened again.
+    #[test]
+    fn the_prompt_for_a_merged_pr_asks_for_no_second_push_or_pr() {
+        let url = "https://github.com/acme/app/pull/7";
+        let p = build_safe_kill_prompt_for("deadbeef", Some(url));
+        assert!(p.contains(url), "{p}");
+        assert!(p.contains("already merged"), "{p}");
+        assert!(p.contains("do not open another pull request"), "{p}");
+        assert!(p.contains("SAFE_REMOVE_READY_deadbeef"));
+        assert_eq!(
+            build_safe_kill_prompt_for("deadbeef", None),
+            build_safe_kill_prompt("deadbeef")
+        );
+        assert!(!build_safe_kill_prompt("deadbeef").contains("already merged"));
     }
 
     #[test]

@@ -3679,3 +3679,23 @@ fn a_ticket_of_an_org_is_placed_on_a_host_that_fits_its_org() {
         p.excluded
     );
 }
+
+/// Review w20-2: a GitHub issue's brief asks for the closing keyword; no
+/// other tracker's does, nor a key that is not `owner/repo#n`.
+#[test]
+fn a_github_issue_brief_asks_for_the_closing_keyword() {
+    let line = closing_keyword_line(Some("github"), "acme/app#42").unwrap();
+    assert!(line.contains("`Fixes acme/app#42`"), "{line}");
+    assert!(line.ends_with('\n'));
+    assert_eq!(closing_keyword_line(Some("jira"), "acme/app#42"), None);
+    assert_eq!(closing_keyword_line(None, "acme/app#42"), None);
+    for key in [
+        "PROJ-7",
+        "acme/app#",
+        "acme/app#4 2",
+        "a b/app#1",
+        "acme/app#1`\nrm",
+    ] {
+        assert_eq!(closing_keyword_line(Some("github"), key), None, "{key}");
+    }
+}
