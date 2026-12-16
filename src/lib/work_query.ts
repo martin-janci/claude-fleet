@@ -37,7 +37,10 @@ const STATUS_WORDS: Record<string, Partial<WorkTreeFilters>> = {
   review: { stages: ['in_review'] },
   blocked: { stages: ['blocked'] },
   done: { stages: ['done'] },
-  open: { status: 'open' },
+  // Every stage but done: the same test as the hub's `status: open` (stage
+  // done is status_category done), so it joins the others instead of being
+  // dropped or ANDed with them (review w45-6).
+  open: { stages: ['backlog', 'in_progress', 'in_review', 'blocked'] },
 };
 const IS_WORDS: Record<string, Partial<WorkTreeFilters>> = {
   mine: { mine: true, assignee: undefined },

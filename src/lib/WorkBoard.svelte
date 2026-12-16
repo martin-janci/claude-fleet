@@ -89,6 +89,7 @@
     boardStep,
     displayTitle,
     groupTasksForBoard,
+    listingFilters,
     unplacedNote,
     type BoardLane,
     type TaskNode,
@@ -166,7 +167,12 @@
     const want = liveScope(get(boardScope), sprints);
     const filters = boardFilters(get(workViewFilters), want);
     const key = JSON.stringify([filters, want]);
-    const r = await workTree({ filters, limit: 200, per_task: 3, with_missions: true });
+    const r = await workTree({
+      filters: listingFilters(filters, Math.floor(Date.now() / 1000), typeof want !== 'number'),
+      limit: 200,
+      per_task: 3,
+      with_missions: true,
+    });
     if (mine !== seq) return false;
     loaded = true;
     if (!r.ok) {

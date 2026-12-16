@@ -38,6 +38,7 @@
     displayTitle,
     groupTasksByStatus,
     unplacedCount,
+    listingFilters,
     unplacedNote,
     type StatusSections,
     type TaskNode,
@@ -104,7 +105,7 @@
     const mine = ++seq;
     const filters = { ...get(workViewFilters), archived: true };
     const key = JSON.stringify(filters);
-    const r = await workTree({ filters, limit: 200, per_task: 3 });
+    const r = await workTree({ filters: listingFilters(filters, Math.floor(Date.now() / 1000)), limit: 200, per_task: 3 });
     if (mine !== seq) return false;
     loaded = true;
     if (!r.ok) {

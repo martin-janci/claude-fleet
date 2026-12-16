@@ -441,6 +441,9 @@ describe('WorkBoard with filters that match nothing (review r13)', () => {
         'No sprint (backlog)',
       ]);
       expect(lastFilters().group_by).toBeUndefined();
+      // Review w45-1: one flat page, old Done rows left out by the hub.
+      expect(lastFilters().flat).toBe(true);
+      expect(typeof lastFilters().done_since).toBe('number');
       // Every task: Done is the last week.
       expect(screen.getByTestId('work-board-done-hidden').textContent).toContain('1 older');
 
@@ -449,6 +452,8 @@ describe('WorkBoard with filters that match nothing (review r13)', () => {
       await flush();
       expect(lastFilters()).toMatchObject({ tracker: 1, archived: true, group_by: 'sprint', group: 'sprint:4' });
       expect(lastFilters().status).toBeUndefined();
+      // A sprint's Done is everything it delivered: no Done window.
+      expect(lastFilters().done_since).toBeUndefined();
       expect(get(boardScope)).toBe(4);
       // The sprint's own line, and everything it delivered in Done.
       expect(screen.getByTestId('work-board-sprint').textContent).toContain('Active · 1/2 done');

@@ -19,6 +19,7 @@
   import { openExternal } from './open_external';
   import { openMission } from './missions';
   import { readErrorText } from './work_view';
+  import { changedAny, onWorkChangedDebounced } from './work';
   import type { IpcError } from './result';
   import { listPullRequests, prChecksLabel, prDiffstat, prRef, prStateLabel, type PrFilter, type PullRequestRow } from './prs';
   import {
@@ -157,13 +158,23 @@
   });
 
   /** A PR with no live session is refreshed by the hub's orphan pass, which
-   *  moves no session row: re-read on its cadence while the page is open,
-   *  so a merged one does not stay under Open (review w30-6). */
-  const ORPHAN_REREAD_MS = 10 * 60_000;
+   *  moves no session row: the hub says so with `work:changed {what:"prs"}`
+   *  (review w45-2), and the page re-reads at once. The slow re-read stays
+   *  as a backstop for a hub from before that frame (review w30-6). */
+  const offPrs = onWorkChangedDebounced(
+    (k) => {
+      if (changedAny(k, 'prs', 'resync')) void load();
+    },
+    () => 500,
+    undefined,
+    { prs: true },
+  );
+  const ORPHAN_REREAD_MS = 30 * 60_000;
   const orphanTimer = setInterval(() => void load(), ORPHAN_REREAD_MS);
 
   onMount(() => void load());
   onDestroy(() => {
+    offPrs();
     unsub();
     unsubFleets();
     unsubFleetRows();

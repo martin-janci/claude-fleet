@@ -53,6 +53,20 @@ describe('parseWorkQuery', () => {
     expect(p.patch).toEqual({ stages: ['backlog', 'in_progress'], status: undefined });
   });
 
+  it('status:open is the open stages, so it joins the other words (review w45-6)', () => {
+    expect(parseWorkQuery('status:open ', vocab).patch).toEqual({
+      stages: ['backlog', 'in_progress', 'in_review', 'blocked'],
+      status: undefined,
+    });
+    expect(parseWorkQuery('status:open status:done ', vocab).patch.stages).toEqual([
+      'backlog',
+      'in_progress',
+      'in_review',
+      'blocked',
+      'done',
+    ]);
+  });
+
   it('filters and sorts by priority', () => {
     expect(parseWorkQuery('sort:priority ', vocab).patch).toEqual({ sort: 'priority' });
     expect(parseWorkQuery('priority:High ', vocab).patch).toEqual({ priority: 'high' });

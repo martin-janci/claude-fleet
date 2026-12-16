@@ -9,6 +9,7 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 import { invoke } from '@tauri-apps/api/core';
 import TaskList from './TaskList.svelte';
 import { task } from './work_view_fixture';
+import { DONE_WINDOW_SECS } from './task_list';
 import { workViewFilters, type WorkTreePage } from './work_view';
 import { sessions } from './sessions';
 import { bumpWorkChanged } from './work';
@@ -104,6 +105,11 @@ describe('TaskList', () => {
     const args = (calls('work_tree')[0][1] as { args: { filters: Record<string, unknown> } }).args.filters;
     expect(args.tracker).toBe(1);
     expect(args.archived).toBe(true);
+    // Review w45-1: one flat page, and Done older than the window left out.
+    expect(args.flat).toBe(true);
+    const now = Math.floor(Date.now() / 1000);
+    expect(args.done_since).toBeGreaterThan(now - DONE_WINDOW_SECS - 60);
+    expect(args.done_since).toBeLessThanOrEqual(now - DONE_WINDOW_SECS);
   });
 
   // Review w17-8: filtered-empty has a way out; an empty fleet is a first run.
