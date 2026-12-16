@@ -637,6 +637,7 @@ pub async fn remove_host_with(
         let s = lock(store)?;
         s.delete_host(&args.alias)?;
         rehome_host_settings(&s, &args.alias, None);
+        crate::service::operator_login::forget_pin_on(&s, &args.alias, None);
         crate::service::add_account::sweep_unused_accounts(&s)?
     };
     tunnels.stop(&args.alias);

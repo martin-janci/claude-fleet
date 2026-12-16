@@ -404,7 +404,33 @@ async fn choosing_another_host_moves_control_and_auto_clears_the_choice() {
         pinned(&store.lock().unwrap()).map(|p| (p.host_alias, p.profile)),
         Some(("htz".to_string(), None))
     );
-    clear(&store).unwrap();
+    clear(&store).await.unwrap();
+    assert_eq!(pinned(&store.lock().unwrap()), None);
+}
+
+/// Reviews w21-5, w26-3: Automatic waits for a choice being applied, so
+/// the choice's late pin write cannot undo it.
+#[tokio::test]
+async fn automatic_waits_for_a_choice_in_flight() {
+    let (s, _) = fleet();
+    s.set_setting(
+        SETTING_OPERATOR_LOGIN,
+        r#"{"host_alias":"htz","profile":null}"#,
+    )
+    .unwrap();
+    let store = std::sync::Arc::new(Mutex::new(s));
+    let held = serial().lock().await;
+    let task = tokio::spawn({
+        let store = std::sync::Arc::clone(&store);
+        async move { clear(&store).await.map(|_| ()) }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        pinned(&store.lock().unwrap()).is_some(),
+        "clear waits for the choice in flight"
+    );
+    drop(held);
+    task.await.unwrap().unwrap();
     assert_eq!(pinned(&store.lock().unwrap()), None);
 }
 
@@ -453,5 +479,23 @@ fn a_garbled_pin_reads_as_automatic() {
     assert_eq!(pinned(&s), None);
     s.set_setting(SETTING_OPERATOR_LOGIN, r#"{"host_alias":"  "}"#)
         .unwrap();
+    assert_eq!(pinned(&s), None);
+}
+
+/// The w12-3 leftover: a pin naming a removed login or host goes; one on
+/// another login or host stays.
+#[test]
+fn a_pin_on_a_removed_login_or_host_is_forgotten() {
+    let (s, _) = fleet();
+    let pin = |p: &str| s.set_setting(SETTING_OPERATOR_LOGIN, p).unwrap();
+    pin(r#"{"host_alias":"htz","profile":"work"}"#);
+    forget_pin_on(&s, "htz", Some(Some("other")));
+    forget_pin_on(&s, "mac", None);
+    forget_pin_on(&s, "htz", Some(None));
+    assert!(pinned(&s).is_some());
+    forget_pin_on(&s, "htz", Some(Some("work")));
+    assert_eq!(pinned(&s), None);
+    pin(r#"{"host_alias":"htz","profile":null}"#);
+    forget_pin_on(&s, "htz", None);
     assert_eq!(pinned(&s), None);
 }

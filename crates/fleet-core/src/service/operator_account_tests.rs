@@ -174,6 +174,8 @@ fn the_status_names_controls_login_and_its_limit() {
 #[derive(Default)]
 struct FakeExec {
     calls: Mutex<Vec<String>>,
+    /// The restart answers `E_CONFLICT`: someone else relaunches Control.
+    busy: bool,
 }
 
 #[async_trait::async_trait]
@@ -183,6 +185,12 @@ impl SwitchExec for FakeExec {
             .lock()
             .unwrap()
             .push(format!("restart {host} {tmux} {profile}"));
+        if self.busy {
+            return Err(IpcError::new(
+                crate::ipc_error::codes::E_CONFLICT,
+                "being relaunched",
+            ));
+        }
         Ok(1)
     }
     async fn move_to(
@@ -315,6 +323,36 @@ async fn a_switch_of_control_that_keeps_failing_is_tried_less_often() {
         stamp(&s, NOW + 150);
         assert_eq!(backoff(&s, id, NOW + 200).unwrap(), (0, None));
     }
+}
+
+/// Review w26-2: a Restart of Control already running is not this
+/// switch's failure: no event, no wait.
+#[tokio::test]
+async fn a_switch_that_meets_a_restart_in_flight_records_no_failure() {
+    let (s, id) = fleet();
+    let store = Mutex::new(s);
+    let exec = FakeExec {
+        busy: true,
+        ..Default::default()
+    };
+    let last = Mutex::new(None);
+    assert!(!run_with(&store, &exec, &last, NOW).await.unwrap());
+    assert_eq!(exec.calls.lock().unwrap().len(), 1);
+    assert!(store
+        .lock()
+        .unwrap()
+        .newest_session_event_of(
+            id,
+            &[
+                crate::service::account_switch::EVENT_SWITCH_FAILED,
+                crate::service::account_switch::EVENT_SWITCHED
+            ]
+        )
+        .unwrap()
+        .is_none());
+    assert_eq!(*last.lock().unwrap(), None, "no wait");
+    let exec = FakeExec::default();
+    assert!(run_with(&store, &exec, &last, NOW + 60).await.unwrap());
 }
 
 #[tokio::test]

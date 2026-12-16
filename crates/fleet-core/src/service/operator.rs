@@ -1285,6 +1285,13 @@ pub(crate) struct BirthPlan {
     /// A live operator on this host is left (treated as stranded): a move
     /// off a host that still answers (control review F7, its login spent).
     pub leave: Option<String>,
+    /// A person's choice or the automatic switch named `prefer` (and the
+    /// login with it, [`LiveHost::profile`]): no fallback. An unusable
+    /// `prefer` is refused (`E_HOST_OFFLINE`) before anything is changed,
+    /// and a live Control that is not on `leave` (another birth moved it
+    /// meanwhile) is `E_CONFLICT`, never returned as this move's row
+    /// (reviews w24-2, w21-6, w26-1).
+    pub strict: bool,
 }
 
 /// Start Control on `host` under `profile` (`None` = the host's own),
@@ -1312,6 +1319,7 @@ pub async fn move_operator_to(
     let plan = BirthPlan {
         prefer: Some(host.to_string()),
         leave: Some(from.to_string()),
+        strict: true,
     };
     let row = ensure_operator_with(store, &live, &plan).await?;
     if let Some(old) = old.filter(|o| o.host_alias != row.host_alias) {
@@ -1385,6 +1393,16 @@ type BirthLocks = Mutex<std::collections::HashMap<usize, Arc<tokio::sync::Mutex<
 /// stores from serialising against each other. The map holds one `Arc` per
 /// store ever seen — a few bytes, bounded by the number of stores the
 /// process creates.
+/// Wait for a birth in flight to finish (take and release
+/// [`operator_birth_lock`]), so what is read next names the Control it
+/// started: a person's choice made mid-birth is not stored as "its next
+/// birth lands there" while the birth lands elsewhere (review w26-1).
+pub(crate) async fn wait_for_birth(store: &Mutex<Store>) -> Result<(), IpcError> {
+    let birth = operator_birth_lock(store)?;
+    drop(birth.lock().await);
+    Ok(())
+}
+
 fn operator_birth_lock(store: &Mutex<Store>) -> Result<Arc<tokio::sync::Mutex<()>>, IpcError> {
     static LOCKS: std::sync::OnceLock<BirthLocks> = std::sync::OnceLock::new();
     let map = LOCKS.get_or_init(Default::default);
@@ -1451,6 +1469,15 @@ pub(crate) async fn ensure_operator_with(
                 if !usable || plan.leave.as_deref() == Some(r.host_alias.as_str()) {
                     stranded = Some(r.host_alias);
                 } else if row.lost_at.is_none() {
+                    if plan.strict {
+                        return Err(IpcError::new(
+                            codes::E_CONFLICT,
+                            format!(
+                                "Control was moved to {} meanwhile; choose again",
+                                row.host_alias
+                            ),
+                        ));
+                    }
                     return Ok(row);
                 }
             }
@@ -1538,6 +1565,15 @@ pub(crate) async fn ensure_operator_with(
                 )
             });
         };
+        if let Some(want) = plan.prefer.as_deref().filter(|w| plan.strict && *w != home) {
+            return Err(IpcError::new(
+                codes::E_HOST_OFFLINE,
+                format!(
+                    "Control cannot be started on {want} now: the host must be reachable, \
+                     in no org, with claude installed. Nothing was changed"
+                ),
+            ));
+        }
         if home != preferred || stranded.is_some() {
             tracing::warn!(
                 preferred = %preferred,
@@ -2604,6 +2640,7 @@ mod tests {
         let plan = BirthPlan {
             prefer: Some("htz".into()),
             leave: Some("mefistos".into()),
+            strict: false,
         };
         let err = ensure_operator_with(&store, &host, &plan)
             .await
@@ -2635,6 +2672,47 @@ mod tests {
         assert!(operator_status_with(&store, true).unwrap().ready);
     }
 
+    /// Reviews w24-2, w21-6, w26-1: a strict move (a person's choice, the
+    /// automatic switch) never falls back to another home under the login
+    /// named for the chosen one, and never answers with a Control another
+    /// birth placed meanwhile. Both refuse before anything changes.
+    #[tokio::test]
+    async fn a_strict_move_refuses_rather_than_falls_back() {
+        let store = store_with_an_operator_on("mefistos");
+        probed(&store.lock().unwrap(), "htz", false);
+        let host = FakeHost::new(&store);
+        let plan = BirthPlan {
+            prefer: Some("htz".into()),
+            leave: Some("mefistos".into()),
+            strict: true,
+        };
+        let err = ensure_operator_with(&store, &host, &plan)
+            .await
+            .expect_err("htz cannot take it");
+        assert_eq!(err.code, codes::E_HOST_OFFLINE, "{}", err.message);
+        let count =
+            |n: &std::sync::atomic::AtomicUsize| n.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(count(&host.starts), 0);
+        {
+            let s = store.lock().unwrap();
+            assert_eq!(operator_ref(&s).unwrap().host_alias, "mefistos");
+            assert_eq!(tokens_named_ux_agent(&s)[0].token_sha256, "the-old-sha");
+        }
+
+        // Control is live on mefistos, but the move was planned from zeta.
+        probed(&store.lock().unwrap(), "htz", true);
+        let plan = BirthPlan {
+            prefer: Some("htz".into()),
+            leave: Some("zeta".into()),
+            strict: true,
+        };
+        let err = ensure_operator_with(&store, &host, &plan)
+            .await
+            .expect_err("moved meanwhile");
+        assert_eq!(err.code, codes::E_CONFLICT, "{}", err.message);
+        assert_eq!(count(&host.starts), 0);
+    }
+
     /// A LOST recorded session holds no token: no process runs it, so a
     /// start elsewhere that fails gives it none back (w06-8). Reinstated,
     /// the old full-scope token sat live in a `.mcp.json` nobody read.
@@ -2653,6 +2731,7 @@ mod tests {
         let plan = BirthPlan {
             prefer: Some("htz".into()),
             leave: None,
+            strict: false,
         };
         ensure_operator_with(&store, &host, &plan)
             .await
@@ -2682,6 +2761,7 @@ mod tests {
         let plan = BirthPlan {
             prefer: Some("htz".into()),
             leave: Some("mefistos".into()),
+            strict: false,
         };
         let row = ensure_operator_with(&store, &host, &plan).await.unwrap();
         assert_eq!(row.host_alias, "htz");

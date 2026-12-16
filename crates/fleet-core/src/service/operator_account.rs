@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-use crate::ipc_error::{lock, IpcError};
+use crate::ipc_error::{codes, lock, IpcError};
 use crate::service::placement::{Placement, Want};
 use crate::service::{account_limits, login_health, settings};
 use crate::ssh::SshClient;
@@ -541,7 +541,10 @@ pub async fn run_with(
     if wait_until.is_some_and(|until| now < until) {
         return Ok(false);
     }
-    *last_try.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+    let tried_before = last_try
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(now);
     let (result, to_host, to_profile, moved) = match &p.switch {
         Switch::SameHost { profile } => (
             exec.restart(
@@ -566,6 +569,14 @@ pub async fn run_with(
             true,
         ),
     };
+    // Someone else is relaunching or moving Control right now (a Restart
+    // in its panel, auto-restore): not this switch's failure. No event, no
+    // backoff; the next pass plans again (review w26-2, as w83-3 for
+    // `account_switch`).
+    if result.as_ref().is_err_and(|e| e.code == codes::E_CONFLICT) {
+        *last_try.lock().unwrap_or_else(|e| e.into_inner()) = tried_before;
+        return Ok(false);
+    }
     let mut detail = serde_json::json!({
         "operator": true,
         "from_account": p.account.account_uuid,

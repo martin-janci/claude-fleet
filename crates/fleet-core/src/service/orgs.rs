@@ -1632,6 +1632,8 @@ pub fn admin(
             let host = need(&args.host_alias, name, "host_alias")?;
             let org = need(&args.org_id, name, "org_id")?;
             s.set_host_org(&host, Some(org))?;
+            // Control does not run on an org's host: a pin there goes.
+            crate::service::operator_login::forget_pin_on(s, &host, None);
             serde_json::json!({ "host_alias": host, "org_id": org })
         }
         OrgAction::UnassignHost => {

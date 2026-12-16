@@ -61,6 +61,21 @@ pub fn pinned(s: &Store) -> Option<PinnedLogin> {
         .filter(|p| !p.host_alias.trim().is_empty())
 }
 
+/// Drop the pin when it names `host` and, with `profile` given, that login
+/// on it (`Some(None)` = the host's own): a removed host or login, or a
+/// host given to an org, is no choice to keep (reviews w12-3, w21, w26
+/// leftovers). Births already step past such a pin; this keeps the clients
+/// from showing it as the person's choice. Best effort.
+pub(crate) fn forget_pin_on(s: &Store, host: &str, profile: Option<Option<&str>>) {
+    let Some(pin) = pinned(s) else { return };
+    let named = pin.host_alias == host && profile.is_none_or(|p| pin.profile.as_deref() == p);
+    if named {
+        if let Err(e) = s.delete_setting(SETTING_OPERATOR_LOGIN) {
+            tracing::warn!(host, error = %e, "[operator-login] the pin was not cleared");
+        }
+    }
+}
+
 /// What the clients show: the choice, where Control runs now, and the
 /// logins it could run under.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -172,7 +187,11 @@ pub fn list(store: &Mutex<Store>) -> Result<OperatorLoginView, IpcError> {
 }
 
 /// `operator_login auto`: fleet chooses again. Nothing is restarted.
-pub fn clear(store: &Mutex<Store>) -> Result<OperatorLoginView, IpcError> {
+/// Under [`serial`], so an Automatic pressed while a chosen login is being
+/// applied is the last word, not overwritten when that one stores its pin
+/// (reviews w21-5, w26-3).
+pub async fn clear(store: &Mutex<Store>) -> Result<OperatorLoginView, IpcError> {
+    let _serial = serial().lock().await;
     {
         let s = lock(store)?;
         s.delete_setting(SETTING_OPERATOR_LOGIN)
@@ -247,6 +266,10 @@ pub async fn set_with(
         profile: profile.map(str::to_string),
     };
     let _serial = serial().lock().await;
+    // A birth in flight (a person pressed Start on a killed Control) has
+    // chosen its host already: wait for it, so `live` below is that
+    // Control and not the killed row (review w26-1).
+    crate::service::operator::wait_for_birth(store).await?;
     let keep = || -> Result<(), IpcError> {
         lock(store)?
             .set_setting(
@@ -386,7 +409,7 @@ pub async fn act(
 ) -> Result<OperatorLoginView, IpcError> {
     match args.action.as_str() {
         "list" => list(store),
-        "auto" => clear(store),
+        "auto" => clear(store).await,
         "set" => {
             let Some(host) = args.host_alias.as_deref() else {
                 return Err(IpcError::new(codes::E_VALIDATE, "set needs host_alias"));
