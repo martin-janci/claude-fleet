@@ -432,6 +432,23 @@ describe('outbox: settling into the transcript', () => {
     expect(h.msgs()).toHaveLength(1);
   });
 
+  it('an older turn with the same words, shown by Load older, does not settle a lost send (review w32-5)', async () => {
+    const h = harness({ 1: idle() });
+    // Sent before any read: nothing was counted.
+    h.box.enqueue(A, { kind: 'prompt', text: 'run the tests' });
+    await flush();
+    h.sends[0].done({ ok: false, error: { code: 'E_HUB_UNREACHABLE', message: 'lost', details: { connection_lost: true } } });
+    await flush();
+    expect(h.msgs()[0]).toMatchObject({ state: 'failed', mayHaveRun: true });
+    const old = new Date(Date.now() - 3_600_000).toISOString();
+    const older: Conversation = { ...conv(), turns: [{ prompt: 'run the tests', at: old, ended_at: old, items: [] }] };
+    h.box.settle(A.id, older, { quiet: true, turnSeq: 1 });
+    expect(h.msgs()).toHaveLength(1);
+    const now = new Date().toISOString();
+    h.box.settle(A.id, { ...older, turns: [...older.turns, { prompt: 'run the tests', at: now, ended_at: null, items: [] }] }, { quiet: true, turnSeq: 2 });
+    expect(h.msgs()).toEqual([]);
+  });
+
   it('a repeat of an earlier prompt waits for a NEW turn carrying it', async () => {
     const h = harness({ 1: idle() });
     await sentOne(h, 'continue', 1);

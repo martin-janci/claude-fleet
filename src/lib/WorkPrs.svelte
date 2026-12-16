@@ -156,12 +156,19 @@
     reloadSoon();
   });
 
+  /** A PR with no live session is refreshed by the hub's orphan pass, which
+   *  moves no session row: re-read on its cadence while the page is open,
+   *  so a merged one does not stay under Open (review w30-6). */
+  const ORPHAN_REREAD_MS = 10 * 60_000;
+  const orphanTimer = setInterval(() => void load(), ORPHAN_REREAD_MS);
+
   onMount(() => void load());
   onDestroy(() => {
     unsub();
     unsubFleets();
     unsubFleetRows();
     if (timer) clearTimeout(timer);
+    clearInterval(orphanTimer);
   });
 
   function sessionRow(pr: Item) {

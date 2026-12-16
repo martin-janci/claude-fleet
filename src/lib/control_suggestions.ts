@@ -113,6 +113,10 @@ export function fleetSuggestions(
   const out: Suggestion[] = [];
   for (const s of rows) {
     if (s.lost_at != null || !s.pr_url || s.ci_status !== 'failing') continue;
+    // A merged or closed PR's checks can fail for good: nothing to finish
+    // (review w30-4; the same rule as attention.ts).
+    const st = s.pr_evidence?.state;
+    if (st === 'MERGED' || st === 'CLOSED') continue;
     if (scope && !scope.has(s.id)) continue;
     const pr = prShort(s.pr_url);
     const failing = s.pr_evidence?.checks?.failing?.map((c) => c.name).filter(Boolean) ?? [];

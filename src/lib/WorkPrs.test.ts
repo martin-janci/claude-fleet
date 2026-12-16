@@ -80,6 +80,24 @@ describe('WorkPrs', () => {
     expect(screen.getByTestId('work-pr').dataset.state).toBe('MERGED');
   });
 
+  // Review w30-6: an orphan PR moves no session row; the open page re-reads
+  // on the hub's orphan cadence.
+  it('re-reads every 10 minutes while open, and stops when it goes', async () => {
+    vi.useFakeTimers();
+    try {
+      const { unmount } = render(WorkPrs);
+      await flush();
+      const before = calls().length;
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(calls().length).toBe(before + 1);
+      unmount();
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(calls().length).toBe(before + 1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   // Review w17-7: a failed background refresh keeps the list shown.
   it('a failed refresh keeps the list, with a Retry line', async () => {
     render(WorkPrs);
