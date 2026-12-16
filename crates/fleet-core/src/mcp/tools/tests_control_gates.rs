@@ -76,7 +76,7 @@ fn host_tokens_are_refused_controls_auto_continue_and_diagnose() {
 /// and an org-bound one in the handler, before anything is started.
 #[tokio::test]
 async fn the_operator_tools_are_the_fleet_admins() {
-    for tool in ["ensure_operator", "operator_status"] {
+    for tool in ["ensure_operator", "operator_status", "operator_login"] {
         assert!(guard::NOT_FOR_HOST_TOKENS.contains(&tool), "{tool}");
         assert!(enforce_admin(&host("h"), tool).is_err(), "{tool}");
         assert!(!present::visible_to(&host("h"), tool), "{tool}");
@@ -155,6 +155,77 @@ async fn auto_continue_is_controls_and_its_owners_only() {
             .await
             .unwrap();
     }
+}
+
+/// Reviews w01-1, w15-1, w19-4: Control's login is read by Control and its
+/// owner and chosen by the owner alone. Control's own token is the owner's
+/// org-free device, so only the refusal by name keeps it from pinning
+/// itself.
+#[tokio::test]
+async fn controls_login_is_read_by_control_and_chosen_by_its_owner_only() {
+    use crate::service::operator_login::{pinned, SETTING_OPERATOR_LOGIN};
+    let s = Store::open_in_memory().unwrap();
+    let pin = r#"{"host_alias":"mac","profile":"work"}"#;
+    s.set_setting(SETTING_OPERATOR_LOGIN, pin).unwrap();
+    let t = tools(s);
+    let args = |a: &str| {
+        Parameters(crate::service::operator_login::OperatorLoginArgs {
+            action: a.into(),
+            host_alias: Some("mac".into()),
+            profile: None,
+        })
+    };
+    // Another person's device and an org-bound one: not even the list.
+    for c in [
+        client(8, "phone", None, false),
+        client(9, "work", Some(5), true),
+    ] {
+        for a in ["list", "set", "auto"] {
+            forbidden(
+                t.operator_login(Extension(c.clone()), args(a))
+                    .await
+                    .unwrap_err(),
+            );
+        }
+    }
+    // Control reads it, and is told it may not choose.
+    let op = client(
+        3,
+        crate::service::operator::OPERATOR_CLIENT_NAME,
+        None,
+        true,
+    );
+    let listed = json(
+        &t.operator_login(Extension(op.clone()), args("list"))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(listed["can_choose"], false);
+    assert_eq!(listed["pinned"]["profile"], "work");
+    for a in ["set", "auto"] {
+        let e = t
+            .operator_login(Extension(op.clone()), args(a))
+            .await
+            .unwrap_err();
+        assert!(e.message.contains("Control may only read it"), "{a}");
+        forbidden(e);
+    }
+    assert_eq!(
+        pinned(&t.store.lock().unwrap()).unwrap().profile.as_deref(),
+        Some("work"),
+        "a refused call leaves the person's choice alone"
+    );
+    // The master and the owner's own device choose.
+    for c in [Caller::master(), client(7, "desk", None, true)] {
+        let listed = json(
+            &t.operator_login(Extension(c.clone()), args("list"))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(listed["can_choose"], true, "{c:?}");
+        t.operator_login(Extension(c), args("auto")).await.unwrap();
+    }
+    assert!(pinned(&t.store.lock().unwrap()).is_none());
 }
 
 #[tokio::test]

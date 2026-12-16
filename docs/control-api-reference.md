@@ -575,7 +575,7 @@ Parameters (* required): `base_branch`, `confirm_nonce`, `host_alias`*, `name`*,
 
 ### `operator_login`
 
-The login Control runs under, chosen by hand: action list (the choice, where it runs, the logins it can take), set (host_alias + profile, empty = the host's own: restarts Control there) or auto (fleet chooses again). Not for Control itself.
+The login Control runs under, chosen by hand: action list (the choice, where it runs, the logins it can take), set (host_alias + profile, empty = the host's own: restarts Control there) or auto (fleet chooses again); can_choose says whether the caller may set or auto. Control itself may only list.
 
 Access: the master or a paired device; not a per-host token · deadline 300 s.
 

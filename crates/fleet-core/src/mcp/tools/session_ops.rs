@@ -1259,7 +1259,7 @@ impl FleetTools {
     }
 
     #[tool(
-        description = "The login Control runs under, chosen by hand: action list (the choice, where it runs, the logins it can take), set (host_alias + profile, empty = the host's own: restarts Control there) or auto (fleet chooses again). Not for Control itself."
+        description = "The login Control runs under, chosen by hand: action list (the choice, where it runs, the logins it can take), set (host_alias + profile, empty = the host's own: restarts Control there) or auto (fleet chooses again); can_choose says whether the caller may set or auto. Control itself may only list."
     )]
     pub(super) async fn operator_login(
         &self,
@@ -1276,15 +1276,25 @@ impl FleetTools {
                 "Control's login is Control's and its owner's",
             )));
         }
-        if args.action != "list" && !caller.is_master_or_fleet_admin_device() {
+        // Control's token is the owner's own org-free device, so the admin
+        // test below admits it: refuse it by name. The choice answers for
+        // the person, and Control (or text it read) must not move itself
+        // onto another account (reviews w01-1, w15-1).
+        let may_choose = caller.is_master_or_fleet_admin_device() && !caller.is_operator();
+        if args.action != "list" && !may_choose {
             return Err(to_mcp_err(crate::ipc_error::IpcError::new(
                 crate::ipc_error::codes::E_FORBIDDEN,
-                "Control's login is chosen by the fleet's admin",
+                if caller.is_operator() {
+                    "Control's login is the person's: Control may only read it"
+                } else {
+                    "Control's login is chosen by the fleet's admin"
+                },
             )));
         }
-        let v = crate::service::operator_login::act(&self.store, &self.ssh, &args)
+        let mut v = crate::service::operator_login::act(&self.store, &self.ssh, &args)
             .await
             .map_err(to_mcp_err)?;
+        v.can_choose = may_choose;
         ok_json(&v)
     }
 
