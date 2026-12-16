@@ -498,7 +498,21 @@ pub fn spawn_after_stop(store: &Arc<Mutex<Store>>, ssh: &Arc<SshClient>, session
         match tmux.capture_pane(&row.tmux_name).await {
             Ok(tail) => {
                 input.tail = tail;
-                ask(&ctx, &input).await;
+                // A screen read as stuck that no pane rule knows (J2 only
+                // reads a row with no `stuck_kind`): ask what would get it
+                // moving, from the same tail (autofix's `stuck.ai`).
+                if let Asked::Applied { outcome, .. } = ask(&ctx, &input).await {
+                    if outcome == "stuck" {
+                        super::stuck_triage::ask(
+                            &ctx,
+                            input.session_id,
+                            input.turn_seq,
+                            input.org_id,
+                            &input.tail,
+                        )
+                        .await;
+                    }
+                }
             }
             Err(e) => tracing::debug!(
                 session_id,

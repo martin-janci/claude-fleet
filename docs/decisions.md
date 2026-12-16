@@ -1070,6 +1070,31 @@ nobody.
 Code: `service/decide/restore_timing.rs`, called from
 `service/auto_restore.rs`.
 
+## `stuck_triage` — what gets a stuck screen moving
+
+When J2 (`turn_outcome`, in assist) reads the end of a turn as `stuck` and
+no pane rule knows that screen (`sessions.stuck_kind` is empty), autofix
+reports it as `stuck.ai`. With `decide.jev.stuck_triage` on, the same
+screen tail J2 just read (prepared the same way: ANSI, chrome and code left
+out, at most 40 lines / 2,000 characters, redacted) is asked ONE more
+closed question: `enter`, `recreate`, `wait`, `needs_person` or `unsure`.
+
+- **Consent.** It sends Claude's own screen, so it needs the org's
+  reply-text consent (D48) on top of D31's, like J2.
+- **Nothing typed by the model.** In assist an `enter` or `recreate` answer
+  becomes the `stuck.ai` finding's fix, always `NeedsApproval` and never
+  automatic: a person presses it on the Problems & fixes card. Apply refuses
+  it when the session began another turn, is no longer read as stuck, a
+  rule now knows the screen, or it is Control's own; Enter is never typed
+  while someone is attached. `wait` and `needs_person` are said in words.
+- **One run per turn**, subject `session_turn` `<session id>:<turn_seq>`.
+  A fix from the answer that clears the finding marks the run `confirmed`.
+- **Default.** Off.
+
+Code: `service/decide/stuck_triage.rs`, asked from
+`turn_outcome::spawn_after_stop` right after an applied `stuck`; read by
+`service/autofix/stuck.rs`.
+
 ## Context order for a drafted brief (J4) — a rule, not a Jev use case
 
 The test map's J4 (ranking context for a brief) is **built as a rule, not
@@ -1190,8 +1215,9 @@ redesign's transition plan.
 | `decide.jev.resume_or_new` | `off` | `off` / `shadow` / `assist` | fleet | Proposing, in New session, whether to resume a past session of the same work or start fresh. A single recent past session decides without Jev. Shadow only records; assist suggests. Experimental. |
 | `decide.jev.limit_switch` | `off` | `off` / `shadow` / `assist` | fleet | Asking which login an out-of-credit session should resume under when it is switched automatically. The login with the most headroom is used either way; Jev's pick is recorded beside it so the two can be compared. Experimental. |
 | `decide.jev.restore_timing` | `off` | `off` / `shadow` / `assist` | fleet | Asking whether a killed session due back on a loaded host, or one whose recovery failed, should resume now, wait or move. Off: wait while loaded. Assist follows the answer, never past the low-memory floor; a move is only noted. Experimental. |
+| `decide.jev.stuck_triage` | `off` | `off` / `shadow` / `assist` | fleet | When Jev reads a screen as stuck that no rule knows, asking what gets it moving: Enter, a restart on its conversation, waiting or a person. Sends the screen's end, so reply-text consent is needed too. Assist only proposes the fix; a person presses it. Experimental. |
 | `decide.jev.unassigned` | `false` | on / off | fleet | Also send sessions and tickets that belong to no organisation. Experimental. Asks to confirm. |
-| `decide.jev.unassigned_reply` | `false` | on / off | fleet | Also send Claude's own text from sessions in no organisation, on top of the sessions themselves, for whichever of the turn outcome, a routine run's outcome, the summary check, mission triage, the duplicate check and quick answer is on. The confirmation says what each sends. Experimental. Asks to confirm. |
+| `decide.jev.unassigned_reply` | `false` | on / off | fleet | Also send Claude's own text from sessions in no organisation, on top of the sessions themselves, for whichever of the turn outcome, a routine run's outcome, the summary check, mission triage, the duplicate check, quick answer and stuck-screen triage is on. The confirmation says what each sends. Experimental. Asks to confirm. |
 | `decide.jev.timeout_ms` | `1500` | 100–30000 ms | fleet | How long one call may take. A call is never retried. |
 | `decide.jev.breaker_failures` | `5` | 1–100 | fleet | Failed calls in a row that open the circuit breaker. |
 | `decide.jev.breaker_open_secs` | `300` | 10–86400 seconds | fleet | How long an open breaker refuses calls. |

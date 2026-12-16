@@ -144,6 +144,11 @@
         },
         {
           "type": "field",
+          "key": "decide.jev.stuck_triage",
+          "hint": "A screen Jev reads as stuck that no rule knows: proposes Enter or a restart on its Problems & fixes card; you press it."
+        },
+        {
+          "type": "field",
           "key": "decide.jev.unassigned"
         },
         {

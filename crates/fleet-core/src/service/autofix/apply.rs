@@ -584,6 +584,7 @@ pub fn gather(s: &Store, live_agents: &[(String, String)], now: i64) -> Result<S
         .list_client_tokens(true)?
         .into_iter()
         .partition(|t| t.revoked_at.is_none());
+    let ai_triage = ai_triage_of(s, &sessions);
     Ok(ScanCx {
         now,
         owner: s.personal_owner_id()?,
@@ -594,6 +595,7 @@ pub fn gather(s: &Store, live_agents: &[(String, String)], now: i64) -> Result<S
         sessions,
         controller: s.get_controller()?,
         operator: crate::service::operator::operator_ref(s).map(|r| (r.host_alias, r.tmux_name)),
+        ai_triage,
         playbooks: crate::service::playbooks::PlaybookConfig::from_store(s),
         mcp_url: crate::service::hub::HubBase::read(s)
             .ok()
@@ -608,6 +610,36 @@ pub fn gather(s: &Store, live_agents: &[(String, String)], now: i64) -> Result<S
         revoked_client_tokens,
         operator_sha: s.get_setting(crate::service::operator::SETTING_OPERATOR_TOKEN_SHA)?,
     })
+}
+
+/// Whether `r` is a session J2 read as stuck that no pane rule knows: the
+/// ones `stuck.ai` speaks about.
+pub(super) fn ai_stuck(r: &crate::store::SessionRow) -> bool {
+    r.status == "running"
+        && !crate::store::has_no_pane(&r.kind)
+        && r.stuck_kind.is_none()
+        && r.turn_outcome.as_deref() == Some("stuck")
+        && r.claude_status
+            .as_deref()
+            .is_some_and(|st| crate::store::IDLE_STATUSES.contains(&st))
+}
+
+/// The decision model's usable answer for each [`ai_stuck`] session's
+/// current turn. A read that fails says nothing (the finding then offers
+/// no fix), never fails the pass.
+fn ai_triage_of(
+    s: &Store,
+    sessions: &[crate::store::SessionRow],
+) -> Vec<crate::service::decide::stuck_triage::Triage> {
+    sessions
+        .iter()
+        .filter(|r| ai_stuck(r))
+        .filter_map(|r| {
+            crate::service::decide::stuck_triage::answer_for(s, r.id, r.turn_seq)
+                .ok()
+                .flatten()
+        })
+        .collect()
 }
 
 pub fn body_of(row: &AutofixRow) -> Result<FindingBody, IpcError> {
@@ -737,6 +769,51 @@ async fn execute(store: &Mutex<Store>, exec: &dyn FixExec, plan: &FixPlan) -> Re
                 .await
                 .map_err(Stop::Failed)
         }
+        FixPlan::AiPressEnter {
+            session_id,
+            host,
+            tmux_name,
+            turn_seq,
+            ..
+        } => {
+            let row = still_ai_stuck(store, *session_id, *turn_seq).map_err(Stop::Refused)?;
+            if row.host_alias != *host || row.tmux_name != *tmux_name {
+                return Err(refused(
+                    codes::E_INVALID,
+                    format!(
+                        "that session is now {} on {}, not the {tmux_name} on {host} this \
+                         finding named; nothing was sent (the next pass refreshes it)",
+                        row.tmux_name, row.host_alias
+                    ),
+                ));
+            }
+            match exec
+                .press_enter(&row.host_alias, &row.tmux_name)
+                .await
+                .map_err(Stop::Failed)?
+            {
+                PressEnterOutcome::Sent => Ok(()),
+                PressEnterOutcome::SkippedAttached => Err(refused(
+                    codes::E_INVALID,
+                    "someone is attached to that session, so nothing was typed into it; \
+                     look at the screen there, or apply again once they detach",
+                )),
+            }
+        }
+        FixPlan::AiRecreate {
+            session_id,
+            turn_seq,
+            ..
+        } => {
+            let row = still_ai_stuck(store, *session_id, *turn_seq).map_err(Stop::Refused)?;
+            if row.claude_status.as_deref() == Some("working") {
+                return Err(refused(
+                    codes::E_INVALID,
+                    "that session is running a turn again, so it was not restarted",
+                ));
+            }
+            exec.recreate(*session_id).await.map_err(Stop::Failed)
+        }
         FixPlan::RestartAgent { host } => {
             // Re-read under the guard: an agent that redialled while the
             // finding waited needs no restart, and one would drop the calls
@@ -795,6 +872,35 @@ fn still_stuck(
         return Err(IpcError::new(
             codes::E_INVALID,
             format!("that session no longer shows {stuck_kind}; nothing was sent"),
+        ));
+    }
+    Ok(row)
+}
+
+/// The session an AI-proposed fix targets ([`FixPlan::AiPressEnter`],
+/// [`FixPlan::AiRecreate`]), re-read under the guard: refused when it is
+/// gone, is one fleet never steers (Control's own, the controller), began
+/// another turn than the one the model read, is no longer read as stuck,
+/// or a pane rule now knows its screen (that finding has its own fix).
+fn still_ai_stuck(
+    store: &Mutex<Store>,
+    session_id: i64,
+    turn_seq: i64,
+) -> Result<crate::store::SessionRow, IpcError> {
+    let s = lock(store)?;
+    let row = s
+        .get_session_by_id(session_id)?
+        .ok_or_else(|| IpcError::new(codes::E_NOTFOUND, format!("no session {session_id}")))?;
+    if crate::service::operator::is_self_steering(&s, &row.host_alias, &row.tmux_name)? {
+        return Err(IpcError::new(
+            codes::E_FORBIDDEN,
+            "fleet never types into Control's own session",
+        ));
+    }
+    if row.turn_seq != turn_seq || !ai_stuck(&row) {
+        return Err(IpcError::new(
+            codes::E_INVALID,
+            "that session moved on since its screen was read; nothing was sent",
         ));
     }
     Ok(row)
@@ -968,6 +1074,16 @@ async fn apply_with(
                 &judge_of(&cx, &retire),
                 now,
             )?;
+            // A fix the decision model proposed: tell its run how it went
+            // (a cleared finding confirms it; the rest waits for a pass).
+            if let FixPlan::AiPressEnter { run_id, .. } | FixPlan::AiRecreate { run_id, .. } =
+                &fix.plan
+            {
+                if s.autofix_finding(id)?.is_some_and(|r| r.state == "cleared") {
+                    let _ =
+                        crate::service::decide::stuck_triage::record_fix(&s, *run_id, true, now);
+                }
+            }
             // The episode ended while the fix ran (a pass missed the state
             // once) and the re-scan opened it again: that live row is the
             // answer, not the closed one.
@@ -2650,6 +2766,66 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    /// r07-1: an AI-suggested Enter goes to the turn the AI read, and to
+    /// nothing else: a new turn, a screen no longer read as stuck, or a
+    /// rule that now knows it refuses it, with no attempt spent.
+    #[tokio::test]
+    async fn an_ai_suggested_enter_is_refused_once_the_session_moved_on() {
+        let plan = |sid| FixPlan::AiPressEnter {
+            session_id: sid,
+            host: "h1".into(),
+            tmux_name: "work-1".into(),
+            turn_seq: 0,
+            run_id: 1,
+        };
+        let ai_stuck_row = |store: &Mutex<Store>, sid: i64| {
+            let s = store.lock().unwrap();
+            s.set_session_stuck_for_test(sid, None, Some("idle"));
+            s.conn_ref()
+                .execute(
+                    "UPDATE sessions SET turn_outcome = 'stuck' WHERE id = ?1",
+                    [sid],
+                )
+                .unwrap();
+        };
+        // Still the same stuck screen: Enter is pressed.
+        let (store, id, sid) = stuck_seed("reconnect", plan);
+        ai_stuck_row(&store, sid);
+        let exec = FakeExec::default();
+        apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there)
+            .await
+            .unwrap();
+        assert_eq!(exec.presses.load(Ordering::SeqCst), 1);
+        // A new turn since: refused, nothing sent, nothing spent.
+        let (store, id, sid) = stuck_seed("reconnect", plan);
+        ai_stuck_row(&store, sid);
+        store
+            .lock()
+            .unwrap()
+            .conn_ref()
+            .execute("UPDATE sessions SET turn_seq = 3 WHERE id = ?1", [sid])
+            .unwrap();
+        let exec = FakeExec::default();
+        let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there)
+            .await
+            .unwrap();
+        assert_eq!(exec.presses.load(Ordering::SeqCst), 0);
+        assert_eq!((row.state.as_str(), row.attempts), ("open", 0));
+        assert!(row.last_error.unwrap().contains("moved on"));
+        // A rule now knows the screen: refused too.
+        let (store, id, sid) = stuck_seed("reconnect", plan);
+        ai_stuck_row(&store, sid);
+        store
+            .lock()
+            .unwrap()
+            .set_session_stuck_for_test(sid, Some("reconnect"), Some("idle"));
+        let exec = FakeExec::default();
+        apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there)
+            .await
+            .unwrap();
+        assert_eq!(exec.presses.load(Ordering::SeqCst), 0);
     }
 
     /// r05-3: Control's own operator session is never the registered

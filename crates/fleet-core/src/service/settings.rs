@@ -833,6 +833,10 @@ pub const DECIDE_JEV_LIMIT_SWITCH: &str = "decide.jev.limit_switch";
 /// now, held back while its host is loaded, or moved
 /// (`service::auto_restore`, `decide::restore_timing`).
 pub const DECIDE_JEV_RESTORE_TIMING: &str = "decide.jev.restore_timing";
+/// `stuck_triage`'s mode: what would get a session past a screen Jev read
+/// as stuck when no pane rule knows it (autofix's `stuck.ai`,
+/// `decide::stuck_triage`). Sends the screen tail: reply-text consent too.
+pub const DECIDE_JEV_STUCK_TRIAGE: &str = "decide.jev.stuck_triage";
 /// What a feature's mode may be: the store's `decision_runs.mode` words
 /// (one list; `decide::FeatureMode` and the TS mirror are tied to it by
 /// `the_mode_vocabulary_is_the_stores`). `auto` is not offered: no feature
@@ -2214,6 +2218,15 @@ pub const SPECS: &[Spec] = &[
     .tags(&[Tag::Experimental, Tag::Ai])
     .labels(&[("off", "Off"), ("shadow", "Shadow: record only"), ("assist", "Assist: follow, within limits")]),
     Spec::new(
+        DECIDE_JEV_STUCK_TRIAGE,
+        "off",
+        Kind::Choice(DECIDE_MODES),
+        "Jev: how to get a stuck screen moving",
+        "When Jev reads a screen as stuck that no rule knows, asking what gets it moving: Enter, a restart on its conversation, waiting or a person. Sends the screen's end, so reply-text consent is needed too. Assist only proposes the fix; a person presses it.",
+    )
+    .tags(&[Tag::Experimental, Tag::Ai])
+    .labels(&[("off", "Off"), ("shadow", "Shadow: record only"), ("assist", "Assist: propose a fix")]),
+    Spec::new(
         DECIDE_JEV_UNASSIGNED,
         "false",
         Kind::Bool,
@@ -2229,7 +2242,7 @@ pub const SPECS: &[Spec] = &[
         "Jev: send unassigned replies",
         // Every use case by name (review w12-1); what each one sends is in
         // the confirmation below, longer than a setting's help may be.
-        "Also send Claude's own text from sessions in no organisation, on top of the sessions themselves, for whichever of the turn outcome, a routine run's outcome, the summary check, mission triage, the duplicate check and quick answer is on. The confirmation says what each sends.",
+        "Also send Claude's own text from sessions in no organisation, on top of the sessions themselves, for whichever of the turn outcome, a routine run's outcome, the summary check, mission triage, the duplicate check, quick answer and stuck-screen triage is on. The confirmation says what each sends.",
     )
     .tags(&[Tag::Experimental, Tag::Network])
     .danger(concat!(

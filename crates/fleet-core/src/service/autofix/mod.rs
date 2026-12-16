@@ -92,6 +92,27 @@ pub enum FixPlan {
         tmux_name: String,
         profile: String,
     },
+    /// Press Enter in a session whose screen J2 read as stuck and no pane
+    /// rule knows, because the decision model said Enter gets it moving
+    /// (`decide::stuck_triage`, run `run_id`). Always a person's press.
+    /// Refused when the session is Control's own, started another turn
+    /// (`turn_seq`), is no longer read as stuck, or a rule now knows the
+    /// screen; nothing is typed while someone is attached.
+    AiPressEnter {
+        session_id: i64,
+        host: String,
+        tmux_name: String,
+        turn_seq: i64,
+        run_id: i64,
+    },
+    /// Restart such a session on its own conversation, because the model
+    /// said Claude Code crashed or is wedged. Refused as [`FixPlan::AiPressEnter`]
+    /// is, and while a turn is running.
+    AiRecreate {
+        session_id: i64,
+        turn_seq: i64,
+        run_id: i64,
+    },
     /// Restart the `fleet-agent` service of an agent host whose agent is
     /// not connected, over SSH (`host_unreachable::RESTART_AGENT_SCRIPT`):
     /// the one fix that reaches a host past its own transport. Refused once
@@ -165,6 +186,10 @@ pub struct ScanCx {
     /// to another login by a fix either.
     pub operator: Option<(String, String)>,
     pub playbooks: PlaybookConfig,
+    /// Detector 3: the decision model's usable answers about sessions J2
+    /// read as stuck that no pane rule knows (`decide::stuck_triage`), one
+    /// per such session's current turn.
+    pub ai_triage: Vec<crate::service::decide::stuck_triage::Triage>,
     /// Detector 2: the hub's MCP URL, `None` when it cannot be read.
     pub mcp_url: Option<String>,
     /// Detector 2: the last probe of each host's global MCP entry.

@@ -462,7 +462,11 @@ bullet for the area you are about to change.
   episode of the `(kind, subject)` in `AUTOFIX_BUDGET_WINDOW_SECS`, so a
   flapping state shares one budget) when `autofix.auto_safe` is on; the rest
   wait for a trusted full device's `autofix { apply }`. Cleared rows are
-  pruned after `AUTOFIX_RETENTION_SECS`. The
+  pruned after `AUTOFIX_RETENTION_SECS`. One fix per `(kind, subject)`
+  runs at a time (an in-process claim); a fix refused before it acted
+  gives its attempt back; a failure never undoes a Later; keystroke,
+  recreate and login-switch fixes (and the playbooks) never touch the
+  controller or Control's own operator session. The
   tool is `Access::PersonDevice`: served to a fleet admin's paired person
   devices (the bound operator among them), never to per-host tokens or the
   master; the operator may list, explain and scan but never apply or dismiss.
@@ -477,7 +481,9 @@ bullet for the area you are about to change.
   `playbooks::accept_trust_on`, which reads the pane and confirms only with
   the cursor on the yes row; `stuck.auth_menu` resumes the session under
   another signed-in login on its host through `restart_session { profile }`,
-  by itself only onto a login of the session's own account) and
+  by itself only onto a login of the session's own account; `stuck.ai`, a
+  screen J2 read as stuck that no rule knows, offers the decision model's
+  `stuck_triage` step, Enter or a restart, always for a person to press) and
   `host_unreachable` (`host_unreachable.rs`: why the last probe failed, read
   from `hosts.last_probe_error*` with `ssh_diag`'s wording, and whether the
   host's address is a private one, so a timeout or a name that stops

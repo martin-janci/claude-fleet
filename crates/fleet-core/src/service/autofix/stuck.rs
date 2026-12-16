@@ -19,6 +19,14 @@
 //! with `stuck_kind: trust_prompt`, so a finding stored by an older build
 //! is applied the safe way too.
 //!
+//! `stuck.ai` is the one finding not read off `stuck_kind`: a session J2
+//! (`decide::turn_outcome`, in assist) read as stuck at the end of a turn,
+//! on a screen no pane rule knows. Without a model answer it only says so.
+//! With `decide::stuck_triage`'s answer it offers that step: `enter` →
+//! press Enter, `recreate` → restart on its conversation, each ALWAYS
+//! NeedsApproval and never automatic; `wait` and `needs_person` are said in
+//! words. Control's own session and the controller get words only.
+//!
 //! `reconnect` is matched on a substring anywhere in the pane's tail (tool
 //! output that says "Reconnecting to db…" matches too), so its Enter is never
 //! pressed by itself: in a working session, or one at a permission prompt,
@@ -153,6 +161,131 @@ const OPERATOR_LOGIN: &str = " This is Control's own session, so fleet offers no
                               here: Control's own account switching moves it to a signed-in \
                               login (never away from a pinned one), or sign in on the host.";
 
+/// `stuck.ai`: a session the decision model read as stuck that no pane
+/// rule knows (see the module doc). `None` for any other session.
+fn ai_finding(cx: &ScanCx, r: &SessionRow) -> Option<Finding> {
+    if !super::apply::ai_stuck(r)
+        || !cx
+            .health
+            .iter()
+            .any(|h| h.alias == r.host_alias && h.reachable)
+    {
+        return None;
+    }
+    let is = |x: &Option<(String, String)>| {
+        x.as_ref()
+            .is_some_and(|(h, t)| h == &r.host_alias && t == &r.tmux_name)
+    };
+    let steered = is(&cx.operator) || is(&cx.controller);
+    let n = name(r);
+    let host = r.host_alias.as_str();
+    let triage = cx
+        .ai_triage
+        .iter()
+        .find(|t| t.session_id == r.id && t.turn_seq == r.turn_seq);
+    let mut evidence = vec![format!(
+        "the AI read of the end of {}'s last turn on {host} says it is stuck; no rule \
+         of fleet's recognises that screen",
+        r.tmux_name
+    )];
+    let pct = |c: Option<f64>| {
+        c.map(|c| format!(" ({:.0}% sure)", c * 100.0))
+            .unwrap_or_default()
+    };
+    let (advice, fix) = match triage {
+        None => (
+            " Open it and look at the screen: fleet has no fix of its own for it.".to_string(),
+            None,
+        ),
+        Some(t) => {
+            evidence.push(format!(
+                "the AI's suggested step{}: {}",
+                pct(t.confidence),
+                t.answer
+            ));
+            match t.answer.as_str() {
+                "enter" => (
+                    " The AI suggests pressing Enter. Look at the screen first if you can: \
+                     Enter answers whatever is highlighted."
+                        .to_string(),
+                    Some(Fix {
+                        summary: format!("Press Enter in {n} (AI suggestion)"),
+                        changes: vec![format!(
+                            "Presses Enter once in the session's pane on {host}, as the AI's \
+                             read of the screen suggests. Nothing is typed when someone is \
+                             attached, or when the session moved on since the screen was read."
+                        )],
+                        safety: Safety::NeedsApproval,
+                        reversible: false,
+                        auto: false,
+                        plan: FixPlan::AiPressEnter {
+                            session_id: r.id,
+                            host: host.to_string(),
+                            tmux_name: r.tmux_name.clone(),
+                            turn_seq: r.turn_seq,
+                            run_id: t.run_id,
+                        },
+                    }),
+                ),
+                "recreate" => (
+                    " The AI reads Claude Code itself as crashed or wedged, and suggests \
+                     restarting the session on its own conversation."
+                        .to_string(),
+                    Some(Fix {
+                        summary: format!("Restart {n} on its conversation (AI suggestion)"),
+                        changes: vec![
+                            "Ends the session's pane and starts Claude Code again in the same \
+                             place, resuming the same conversation."
+                                .to_string(),
+                            "Anything typed into the pane but not sent is lost.".to_string(),
+                        ],
+                        safety: Safety::NeedsApproval,
+                        reversible: false,
+                        auto: false,
+                        plan: FixPlan::AiRecreate {
+                            session_id: r.id,
+                            turn_seq: r.turn_seq,
+                            run_id: t.run_id,
+                        },
+                    }),
+                ),
+                "wait" => (
+                    " The AI reads it as retrying or recovering by itself: give it a few \
+                     minutes before stepping in."
+                        .to_string(),
+                    None,
+                ),
+                _ => (
+                    " The AI reads it as waiting on a person: open it and answer.".to_string(),
+                    None,
+                ),
+            }
+        }
+    };
+    let (advice, fix) = if steered && fix.is_some() {
+        (format!("{advice}{CONTROLLER}"), None)
+    } else {
+        (advice, fix)
+    };
+    Some(Finding {
+        kind: "stuck.ai".into(),
+        subject: format!("session:{}", r.id),
+        host_alias: Some(host.to_string()),
+        severity: Severity::Degraded,
+        body: FindingBody {
+            title: format!("{n} looks stuck on a screen fleet does not know"),
+            explanation: format!(
+                "{n} ended its last turn on a screen the AI read as stuck (an error, a crash \
+                 or a prompt it cannot leave by itself), and none of fleet's own rules \
+                 recognises it.{advice}"
+            ),
+            evidence,
+            fix,
+            action: None,
+        },
+    })
+}
+
 pub fn scan(cx: &ScanCx) -> Vec<Finding> {
     let mut out = Vec::new();
     for r in &cx.sessions {
@@ -160,6 +293,7 @@ pub fn scan(cx: &ScanCx) -> Vec<Finding> {
             continue;
         }
         let Some(kind) = r.stuck_kind.as_deref() else {
+            out.extend(ai_finding(cx, r));
             continue;
         };
         // An unreachable host's pane text is stale: say nothing about it.
@@ -371,6 +505,93 @@ mod tests {
             tmux_name: "work-1".into(),
             stuck_kind: kind.into(),
         }
+    }
+
+    /// A session J2 read as stuck that no rule knows, idle on turn 7.
+    fn ai_cx(answer: Option<&str>) -> ScanCx {
+        let mut c = cx("reconnect");
+        let r = &mut c.sessions[0];
+        r.stuck_kind = None;
+        r.turn_outcome = Some("stuck".into());
+        r.claude_status = Some("idle".into());
+        r.turn_seq = 7;
+        let id = r.id;
+        c.ai_triage = answer
+            .into_iter()
+            .map(|a| crate::service::decide::stuck_triage::Triage {
+                session_id: id,
+                turn_seq: 7,
+                answer: a.into(),
+                confidence: Some(0.8),
+                run_id: 42,
+            })
+            .collect();
+        c
+    }
+
+    /// r07-1: autofix speaks about a screen only the AI read as stuck, and
+    /// only offers what the AI suggested, always for a person to press.
+    #[test]
+    fn an_ai_read_stuck_screen_is_a_finding_and_its_fix_waits_for_a_person() {
+        let f = only(&ai_cx(None));
+        assert_eq!(f.kind, "stuck.ai");
+        assert!(f.body.fix.is_none(), "no suggestion, no fix");
+        let id = ai_cx(None).sessions[0].id;
+        for (answer, plan) in [
+            (
+                "enter",
+                FixPlan::AiPressEnter {
+                    session_id: id,
+                    host: "h1".into(),
+                    tmux_name: "work-1".into(),
+                    turn_seq: 7,
+                    run_id: 42,
+                },
+            ),
+            (
+                "recreate",
+                FixPlan::AiRecreate {
+                    session_id: id,
+                    turn_seq: 7,
+                    run_id: 42,
+                },
+            ),
+        ] {
+            let f = only(&ai_cx(Some(answer)));
+            let fix = f.body.fix.expect(answer);
+            assert_eq!(fix.plan, plan);
+            assert_eq!(fix.safety, Safety::NeedsApproval, "{answer}");
+            assert!(!fix.auto, "{answer}");
+            assert!(f.body.evidence.iter().any(|e| e.contains("80% sure")));
+        }
+        for answer in ["wait", "needs_person"] {
+            let f = only(&ai_cx(Some(answer)));
+            assert!(f.body.fix.is_none(), "{answer}");
+        }
+        // An answer about another turn is not this screen's.
+        let mut c = ai_cx(Some("enter"));
+        c.ai_triage[0].turn_seq = 6;
+        assert!(only(&c).body.fix.is_none());
+    }
+
+    #[test]
+    fn the_ai_finding_never_steers_control_and_needs_the_reading() {
+        let mut c = ai_cx(Some("enter"));
+        c.operator = Some(("h1".into(), "work-1".into()));
+        let f = only(&c);
+        assert!(f.body.fix.is_none());
+        assert!(f.body.explanation.contains("Control"));
+        // A rule that knows the screen wins: that is its own finding.
+        let mut c = ai_cx(Some("enter"));
+        c.sessions[0].stuck_kind = Some("reconnect".into());
+        assert_eq!(only(&c).kind, "stuck.reconnect");
+        // A working session, or a host nobody can read: nothing.
+        let mut c = ai_cx(Some("enter"));
+        c.sessions[0].claude_status = Some("working".into());
+        assert!(scan(&c).is_empty());
+        let mut c = ai_cx(Some("enter"));
+        c.health[0].reachable = false;
+        assert!(scan(&c).is_empty());
     }
 
     #[test]
