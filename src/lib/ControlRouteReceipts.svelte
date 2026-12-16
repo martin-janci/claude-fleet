@@ -12,7 +12,7 @@
   they are sent, and routes each one once.
 -->
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import ProposedBy from './ProposedBy.svelte';
   import ControlRoutePicker from './ControlRoutePicker.svelte';
   import { outbox, type OutboxMessage } from './outbox';
@@ -25,6 +25,7 @@
   const seen = new Set<string>();
   let primed = false;
   let changing = $state<string | null>(null);
+  let listEl: HTMLElement | undefined = $state();
   /** Why a hand-on did not happen, per receipt. */
   let handErrors = $state<Record<string, string>>({});
 
@@ -72,17 +73,34 @@
     if (openInControl(t.id, t.name) && r.chosen === null) void choose(r.key, optionOf(t));
   }
 
+  /** Focus `sel` inside receipt `key` once it is drawn. A pick and Change
+   *  each replace the control that had focus; without this it falls to the
+   *  page (review w25-6). */
+  async function focusIn(key: string, sel: string) {
+    await tick();
+    const row = Array.from(listEl?.querySelectorAll<HTMLElement>('[data-testid="control-route-receipt"]') ?? []).find(
+      (el) => el.dataset.key === key,
+    );
+    row?.querySelector<HTMLElement>(sel)?.focus();
+  }
+
   function pick(r: Receipt, option: string) {
     changing = null;
     void choose(r.key, option);
+    void focusIn(r.key, '[data-testid="control-route-change"]');
+  }
+
+  function change(key: string) {
+    changing = key;
+    void focusIn(key, '[data-testid="control-route-choice"], [data-testid="control-route-choice-control"]');
   }
 </script>
 
 {#if $receipts.length > 0}
-  <div class="receipts" data-testid="control-route-receipts">
+  <div class="receipts" data-testid="control-route-receipts" bind:this={listEl}>
     {#each $receipts as r (r.key)}
       {@const text = label(r)}
-      <div class="receipt" data-testid="control-route-receipt" data-outcome={r.route.outcome}>
+      <div class="receipt" data-testid="control-route-receipt" data-outcome={r.route.outcome} data-key={r.key}>
         {#if r.handed}
           <button type="button" class="target link" data-testid="control-route-handed" onclick={() => open(r)}
             >↳ Sent to {r.handed.kind} {r.handed.name} ↗</button
@@ -101,11 +119,11 @@
               proposal={r.route.proposal}
               field="control_route"
               testid="control-route-proposed"
-              onchange={() => (changing = r.key)}
+              onchange={() => change(r.key)}
             />
           {:else}
             <span aria-hidden="true">·</span>
-            <button type="button" class="link" data-testid="control-route-change" onclick={() => (changing = r.key)}
+            <button type="button" class="link" data-testid="control-route-change" onclick={() => change(r.key)}
               >Change</button
             >
           {/if}

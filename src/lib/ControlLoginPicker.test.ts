@@ -207,6 +207,51 @@ describe('ControlLoginPicker', () => {
     expect(invoke).toHaveBeenCalledTimes(1);
   });
 
+  it('a device the hub refuses the list to sees the read-only note, not an error (review w24-1)', async () => {
+    invoke.mockRejectedValueOnce({ code: 'E_FORBIDDEN', message: "Control's login is Control's and its owner's" });
+    render(ControlLoginPicker);
+    await fireEvent.click(screen.getByTestId('control-login'));
+    await settle();
+    expect(screen.queryByTestId('control-login-error')).toBeNull();
+    expect(screen.getByTestId('control-login-readonly')).toBeTruthy();
+    expect(screen.getByTestId('control-login-auto').hasAttribute('disabled')).toBe(true);
+  });
+
+  it('Automatic waits for the list: not known yet is not may-choose (review w24-1)', async () => {
+    let answer: (v: unknown) => void = () => {};
+    invoke.mockImplementationOnce(() => new Promise((res) => (answer = res)));
+    render(ControlLoginPicker);
+    await fireEvent.click(screen.getByTestId('control-login'));
+    await settle();
+    expect(screen.getByTestId('control-login-auto').hasAttribute('disabled')).toBe(true);
+    answer(VIEW);
+    await settle();
+    expect(screen.getByTestId('control-login-auto').hasAttribute('disabled')).toBe(false);
+  });
+
+  it('a refused pick reads the list again, so the menu shows what is true now (review w24-4)', async () => {
+    let lists = 0;
+    invoke.mockImplementation(async (cmd: string, args?: { action?: string }) => {
+      if (args?.action === 'list') {
+        lists++;
+        return lists === 1 ? VIEW : { ...VIEW, choices: [VIEW.choices[1]] };
+      }
+      if (args?.action === 'set') throw { code: 'E_INVALID_STATE', message: 'mac · work is at its limit' };
+      if (cmd === 'operator_status') return { ready: true, session: null, blocked: null };
+      return null;
+    });
+    render(ControlLoginPicker);
+    await fireEvent.click(screen.getByTestId('control-login'));
+    await settle();
+    expect(screen.getAllByTestId('control-login-choice')).toHaveLength(2);
+    await fireEvent.click(screen.getAllByTestId('control-login-choice')[0]);
+    await settle();
+    await settle();
+    expect(lists).toBe(2);
+    expect(screen.getByTestId('control-login-error').textContent).toContain('at its limit');
+    expect(screen.getAllByTestId('control-login-choice').map((b) => b.textContent)).toEqual([expect.stringContaining('htz')]);
+  });
+
   it('ArrowDown on the chip enters the menu', async () => {
     invoke.mockResolvedValueOnce(VIEW);
     render(ControlLoginPicker);

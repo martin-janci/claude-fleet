@@ -3618,10 +3618,12 @@
   /* An open task group is the person asking for room, and a card waiting
      on a decision (a start or kill to confirm, a question) must show its
      buttons: the tray grows, the transcript still keeps its floor
-     (`.thread-area`). */
+     (`.thread-area`). So does Control's open "All N" list, drawn in the
+     tray's flow (review w25-1). */
   .composer-above:has(:global([data-testid='handoff-task-toggle'][aria-expanded='true'])),
   .composer-above:has(:global([data-testid='confirm-cards'])),
-  .composer-above:has(:global(.of-question)) {
+  .composer-above:has(:global(.of-question)),
+  .composer-above:has(:global([data-testid='control-route-menu'])) {
     max-height: clamp(min(10rem, 45%), 60%, 28rem);
   }
   /* Says there is more below while the tray overflows; short, so it hints

@@ -35,9 +35,18 @@
 
   const chip = $derived($operatorPinned ? loginLabel($operatorPinned) : 'Automatic');
   const runningOn = $derived($operatorAccount ? loginLabel($operatorAccount) : null);
+  /** The hub refused the list itself (E_FORBIDDEN): this device may not
+   *  choose, and the menu says so rather than showing an error (w24-1). */
+  let forbidden = $state(false);
+  /** Bumped by each list read and each pick: an answer to an older read is
+   *  dropped, so it cannot put back the pin a pick just changed (w24-1). */
+  let seq = 0;
+
   // Whether this caller may choose at all: a hub older than the field lets
-  // anyone it lists for (reviews w02-8).
-  const canChoose = $derived(view?.can_choose !== false);
+  // anyone it lists for (reviews w02-8). Not known yet (the list is loading
+  // or failed) is not a yes: Automatic would send before the hub said
+  // whether this device may (w24-1).
+  const canChoose = $derived(view !== null && view.can_choose !== false);
 
   const menuItems = () => Array.from(menuEl?.querySelectorAll<HTMLElement>('[role=menuitemradio]:not(:disabled)') ?? []);
 
@@ -46,8 +55,11 @@
     if (!open) return;
     error = null;
     loading = true;
+    const mine = ++seq;
     const r = await listOperatorLogins();
+    if (mine !== seq) return;
     loading = false;
+    forbidden = !r.ok && r.error.code === 'E_FORBIDDEN';
     if (r.ok) {
       view = r.value ?? null;
       // The list is the newest word on the pin and on where Control runs:
@@ -60,7 +72,7 @@
     } else {
       // No stale choices under the error.
       view = null;
-      error = `Could not list logins: ${errorText(r.error)}`;
+      if (!forbidden) error = `Could not list logins: ${errorText(r.error)}`;
     }
     await tick();
     if (!open) return;
@@ -87,6 +99,7 @@
     }
     busy = true;
     error = null;
+    seq++;
     const r = await chooseOperatorLogin(login);
     busy = false;
     if (!open) {
@@ -98,6 +111,12 @@
     }
     if (!r.ok) {
       error = errorText(r.error);
+      // The menu still lists what was true before the pick; the hub may
+      // have moved Control or found that login spent meanwhile (w24-4).
+      const mine = ++seq;
+      const again = await listOperatorLogins();
+      if (mine !== seq || !open || !again.ok) return;
+      view = again.value ?? null;
       return;
     }
     close();
@@ -153,7 +172,7 @@
     aria-haspopup="menu"
     aria-expanded={open}
     title="Which host and account Control signs in with. Automatic: fleet picks the login with the most headroom and moves Control off a spent one."
-    onclick={() => void toggle()}>Login: {busy ? 'switching…' : chip}</button
+    onclick={() => void toggle()}><span class="chip-text">Login: {busy ? 'switching…' : chip}</span></button
   >
   {#if open}
     <div class="pop" data-testid="control-login-menu">
@@ -167,7 +186,7 @@
           aria-checked={!$operatorPinned}
           class="item"
           data-testid="control-login-auto"
-          disabled={busy || !canChoose}
+          disabled={busy || loading || !canChoose}
           onclick={() => void pick(null)}
         >
           <span class="label">Automatic</span>
@@ -210,7 +229,7 @@
       {#if error}<p class="note err" role="alert" data-testid="control-login-error">{error}</p>{/if}
       {#if canChoose}
         <p class="note">A login you choose restarts Control there and is kept, also at its limit.</p>
-      {:else}
+      {:else if view || forbidden}
         <p class="note" data-testid="control-login-readonly">Control's login is chosen by the fleet's admin.</p>
       {/if}
     </div>
@@ -223,8 +242,14 @@
     display: inline-flex;
     flex: none;
   }
+  /* `.btn` is a centred flex box: text-overflow does nothing on its
+     anonymous text, so the text is a child that can shrink (w25-3). */
   .login-chip {
     max-width: 220px;
+    justify-content: flex-start;
+  }
+  .chip-text {
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
