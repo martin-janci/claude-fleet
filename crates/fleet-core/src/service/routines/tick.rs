@@ -1057,11 +1057,9 @@ async fn retry_failed(deps: &Deps, now: i64) -> Result<(), IpcError> {
             }
             // Skips ran nothing: past them (review w85-6), except this
             // run's own retry skipped.
-            let own_retry = format!("retry:{}", run.id);
-            let newest = s
-                .routine_runs(run.routine_id, 50)?
-                .into_iter()
-                .find(|n| n.state != "skipped" || n.trigger_ref.as_deref() == Some(&*own_retry));
+            // One query with the list's own predicate, not a window of
+            // recent runs: fifty skips hid the failed run for good (w08-5).
+            let newest = s.newest_routine_run_past_skips(run.routine_id, Some(run.id), None)?;
             match s.get_routine(run.routine_id)? {
                 Some(r) if newest.is_some_and(|n| n.id == run.id) => r,
                 _ => {
@@ -1167,11 +1165,8 @@ pub(super) fn note_dropped_retry(s: &Store, r: &RoutineRow, new: &RoutineRunRow,
     if !r.retry_once {
         return;
     }
-    let Ok(runs) = s.routine_runs(r.id, 50) else {
-        return;
-    };
-    // Past skips, which ran nothing (review w85-6).
-    let Some(prev) = runs.iter().find(|p| p.id != new.id && p.state != "skipped") else {
+    // Past skips, which ran nothing (review w85-6), however many (w08-5).
+    let Ok(Some(prev)) = s.newest_routine_run_past_skips(r.id, None, Some(new.id)) else {
         return;
     };
     let held = prev.state == "failed"

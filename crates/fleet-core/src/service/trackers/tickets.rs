@@ -1606,6 +1606,33 @@ pub fn ticket_brief_with(
     )
 }
 
+/// The brief's line that asks for GitHub's closing keyword, for a GitHub
+/// issue `owner/repo#n` (review w20-2): without `Fixes …` in the pull
+/// request body the issue stays open after the merge, so the Board's Done
+/// and Today's Shipped never see it. `None` for any other tracker, and for
+/// a key that is not exactly that shape (it is the tracker's text).
+fn closing_keyword_line(provider: Option<&str>, key: &str) -> Option<String> {
+    if provider != Some("github") {
+        return None;
+    }
+    let (repo, number) = key.split_once('#')?;
+    let (owner, name) = repo.split_once('/')?;
+    let word = |w: &str| {
+        !w.is_empty()
+            && w.len() <= 100
+            && w.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    let is_number =
+        !number.is_empty() && number.len() <= 10 && number.bytes().all(|b| b.is_ascii_digit());
+    (word(owner) && word(name) && is_number).then(|| {
+        format!(
+            "Put `Fixes {owner}/{name}#{number}` in the pull request body, so the issue closes \
+             when it merges.\n"
+        )
+    })
+}
+
 /// [`ticket_brief_with`] cut to `max_total` characters (a start keeps the
 /// rest of the brief's budget for the ticket's comments and attachments).
 fn ticket_brief_within(
@@ -1651,6 +1678,11 @@ fn ticket_brief_within(
         .list_trackers()?
         .into_iter()
         .find(|t| Some(t.id) == item.as_ref().and_then(|i| i.tracker_id));
+    if let Some(line) =
+        closing_keyword_line(tracker.as_ref().map(|t| t.provider.as_str()), &plan.key)
+    {
+        out.push_str(&line);
+    }
     // The key may end up in DescribeOffer::Key, which fence_ticket puts in
     // fleet's own notice line: flatten it like every other tracker line does
     // (defuse alone does not fold a newline).

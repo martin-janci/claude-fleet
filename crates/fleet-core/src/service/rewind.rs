@@ -212,7 +212,8 @@ async fn run_shell(
     host_alias: &str,
     script: &str,
 ) -> Result<std::process::Output, IpcError> {
-    crate::ssh::run_shell(
+    // An unreached host is `E_SSH`, not "rewind failed" (review w18-4).
+    crate::ssh::run_shell_reached(
         ssh.as_ref(),
         host_alias,
         script,

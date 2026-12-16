@@ -30,7 +30,7 @@ pub mod triage;
 pub mod waits;
 
 use self::planner::{Command, PlannerOutput};
-use self::steps::{plan_steps_holding, Step, StepInput, AUTO_LEVEL};
+use self::steps::{Step, StepInput, AUTO_LEVEL};
 use super::missions::{changeable, mission_id};
 use super::WorkLinkArgs;
 use crate::cancel::CancellationRegistry;
@@ -210,7 +210,34 @@ fn max_parallel(m: &MissionRow, a: &Autonomy) -> u32 {
 /// The mission's steps over every member (the loop's own view: no caller's
 /// scope narrows what it plans for).
 fn steps_for(s: &Store, m: &MissionRow, a: &Autonomy) -> Result<Vec<Step>, IpcError> {
-    Ok(plan_mission(s, m, a, false)?.0)
+    Ok(plan_mission(s, m, a, false, None)?.0)
+}
+
+/// Whether the loop may apply a planner's implement `run` / `retry` of
+/// `item` now (review w86-2): the item passes the gates the tick's own
+/// plan holds it to: its dependencies, its lane, what other running work
+/// touches, the limit hold. The slots and the attempt budget are
+/// `apply_step`'s to refuse, and the failure question (retries spent, the
+/// same failure twice) is the one the planner just answered: the tick plans
+/// an `ask` there, never a retry, so asking "would the tick retry it"
+/// refused every retry the planner is called for (review w08-1).
+fn loop_may_run(s: &Store, m: &MissionRow, item: i64) -> Result<(), IpcError> {
+    let a = autonomy(s, m, now_unix())?;
+    let planned = plan_mission(s, m, &a, false, Some(item))?
+        .0
+        .iter()
+        .any(|st| st.item_id == Some(item) && matches!(st.kind.as_str(), "run" | "retry"));
+    if planned {
+        return Ok(());
+    }
+    Err(IpcError::new(
+        codes::E_INVALID_STATE,
+        format!(
+            "item {item} cannot run now: it is not ready or failed (unfinished dependencies, \
+             already running or done), its lane is busy, other running work touches what it \
+             changes, or its account is over its limit"
+        ),
+    ))
 }
 
 /// [`steps_for`], and why ready work it leaves out waits (M3,
@@ -220,16 +247,19 @@ fn steps_and_waits(
     m: &MissionRow,
     a: &Autonomy,
 ) -> Result<(Vec<Step>, BTreeSet<&'static str>), IpcError> {
-    plan_mission(s, m, a, true)
+    plan_mission(s, m, a, true, None)
 }
 
 /// The mission's steps, and with `with_waits` their wait causes (only the
-/// tick books them).
+/// tick books them). With `decided`, the plan [`loop_may_run`] reads: that
+/// item's failure asks are lifted (`steps::plan_steps_deciding`) and no
+/// slot is counted.
 fn plan_mission(
     s: &Store,
     m: &MissionRow,
     a: &Autonomy,
     with_waits: bool,
+    decided: Option<i64>,
 ) -> Result<(Vec<Step>, BTreeSet<&'static str>), IpcError> {
     let items = s.mission_items(m.id)?;
     let graph = super::graph::build(s, &ViewScope::internal(), &items)?;
@@ -266,7 +296,7 @@ fn plan_mission(
         HashSet::new()
     };
     let plan = |max_parallel: u32| {
-        plan_steps_holding(
+        steps::plan_steps_deciding(
             &StepInput {
                 mission: m,
                 graph: &graph,
@@ -276,9 +306,14 @@ fn plan_mission(
                 max_parallel,
             },
             &held_tests,
+            decided,
         )
     };
-    let steps = plan(max_parallel(m, a));
+    let steps = plan(if decided.is_some() {
+        u32::MAX
+    } else {
+        max_parallel(m, a)
+    });
     let mut causes: BTreeSet<&'static str> = BTreeSet::new();
     // What a gate held back, for the causes: nothing to compare without them.
     let before = |steps: &[Step]| with_waits.then(|| waits::impl_items(steps));
@@ -692,7 +727,10 @@ async fn apply_step_inner(
                     {
                         return Err(IpcError::new(
                             codes::E_INVALID_STATE,
-                            "a person holds this item",
+                            // Not always a person's hold: the planner's own
+                            // `cancel` or `hold` holds it too (w08-2).
+                            "this item is on hold (a person holds it, or an earlier cancel or \
+                             hold of the planner's did); only a person releases it",
                         ));
                     }
                 }
@@ -1055,22 +1093,7 @@ async fn apply_card(
             // gates: dependencies, touches, the lane rule, the limit hold.
             // A person applying the card decides for themselves.
             if matches!(actor, Actor::Loop) && role == "implement" {
-                let planned = {
-                    let s = lock(&deps.store)?;
-                    let a = autonomy(&s, m, now_unix())?;
-                    steps_for(&s, m, &a)?.iter().any(|st| {
-                        st.item_id == Some(it) && matches!(st.kind.as_str(), "run" | "retry")
-                    })
-                };
-                if !planned {
-                    return Err(IpcError::new(
-                        codes::E_INVALID_STATE,
-                        format!(
-                            "item {it} is not ready to run now: it waits on its dependencies, \
-                             a lane, what other running work touches, or an account limit"
-                        ),
-                    ));
-                }
+                loop_may_run(&*lock(&deps.store)?, m, it)?;
             }
             let step = Step {
                 kind: card.kind.clone(),
@@ -1093,7 +1116,9 @@ async fn apply_card(
                 let s = lock(&deps.store)?;
                 // Review w86-1: held first, as `cancel_task_by_person` does
                 // (w23-2). A cancelled run counts as a failed attempt, so an
-                // item left unheld was retried on the next tick.
+                // item left unheld was retried on the next tick. That holds
+                // for the loop's cancel too, and nothing but a person
+                // releases a hold: the planner's prompt says so (w08-2).
                 s.set_item_hold(it, true, &actor.name())?;
                 let mut n = 0;
                 let mut workers = Vec::new();

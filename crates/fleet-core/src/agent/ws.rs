@@ -727,6 +727,15 @@ fn hello_field(text: &str) -> String {
     fleet_proto::sanitize_for_log(text, HELLO_FIELD_MAX)
 }
 
+/// What a peer's close frame says, when it says anything: its code and its
+/// reason, bounded and stripped for the log. `None` for a bare close or an
+/// ordinary one (1000 / 1001) with no words.
+fn close_said(frame: Option<&CloseFrame>) -> Option<(u16, String)> {
+    let f = frame?;
+    let why = hello_field(&f.reason);
+    (!why.is_empty() || (4000..5000).contains(&f.code)).then_some((f.code, why))
+}
+
 /// Bounded by one heartbeat: an upgrade that never says hello would otherwise
 /// hold a task and a socket for as long as the peer cared to keep the TCP
 /// connection open, without ever appearing in the registry where an operator
@@ -781,7 +790,13 @@ async fn first_hello(
             Some(Ok(Message::Binary(_))) => {
                 return Err("the protocol is text frames; got binary".into())
             }
-            Some(Ok(Message::Close(_))) | None => return Err("closed before hello".into()),
+            Some(Ok(Message::Close(frame))) => {
+                return Err(match close_said(frame.as_ref()) {
+                    Some((code, why)) => format!("closed before hello ({code}): {why}"),
+                    None => "closed before hello".into(),
+                })
+            }
+            None => return Err("closed before hello".into()),
             Some(Err(e)) => return Err(format!("socket error before hello: {e}")),
         }
     }
@@ -1211,7 +1226,19 @@ async fn read_loop(
                             }
                         }
                     }
-                    Message::Close(_) => return,
+                    Message::Close(frame) => {
+                        // The agent says why it ends the connection (the hub
+                        // went silent, a frame it could not read, no welcome
+                        // in time). Dropped, the hub's log showed a host
+                        // connecting and disconnecting for no reason (w14-3).
+                        if let Some((code, why)) = close_said(frame.as_ref()) {
+                            tracing::warn!(
+                                host = %alias, conn = conn_id, code, reason = %why,
+                                "[agent] the agent closed the connection"
+                            );
+                        }
+                        return;
+                    }
                     Message::Binary(_) => {
                         tracing::warn!(
                             host = %alias, conn = conn_id,
@@ -1418,6 +1445,36 @@ fn answered_id(frame: &AgentFrame) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    /// Review w14-3: the agent's close frame carries why it ended the
+    /// connection; the hub reads it instead of dropping it.
+    #[test]
+    fn an_agents_close_reason_is_read() {
+        use super::{close_said, CloseFrame};
+        let frame = |code: u16, reason: &str| CloseFrame {
+            code,
+            reason: reason.to_string().into(),
+        };
+        assert_eq!(
+            close_said(Some(&frame(
+                4001,
+                "no welcome within one heartbeat: update the hub"
+            ))),
+            Some((
+                4001,
+                "no welcome within one heartbeat: update the hub".to_string()
+            ))
+        );
+        assert_eq!(
+            close_said(Some(&frame(4001, ""))),
+            Some((4001, String::new()))
+        );
+        // Control characters never reach the log.
+        let (_, why) = close_said(Some(&frame(1011, "hub\u{1b}[31m silent\n"))).unwrap();
+        assert!(!why.contains('\u{1b}') && !why.contains('\n'), "{why:?}");
+        assert_eq!(close_said(Some(&frame(1000, ""))), None);
+        assert_eq!(close_said(None), None);
+    }
+
     /// Review w18-2: the cancelled upload's rest is dropped only for an
     /// agent that forgets its pieces on `cancel`.
     #[test]

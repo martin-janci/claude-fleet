@@ -420,7 +420,14 @@ impl SshExec for AgentTransport {
     ) -> Result<(), IpcError> {
         // In 1 MiB chunks to an agent that speaks them (proto 2), so nothing
         // else on the link waits for the whole file; one frame to an older one.
-        let peer = self.registry.negotiated_proto(host).unwrap_or(1);
+        // No agent connected: offline now, not one unchunked frame built
+        // for a peer nobody negotiated with (review w14-2).
+        let Some(peer) = self.registry.negotiated_proto(host) else {
+            return Err(IpcError::new(
+                codes::E_AGENT_OFFLINE,
+                format!("no fleet-agent is connected for host {host}"),
+            ));
+        };
         // The stat, the read and the base64 of up to 200 MiB run on the
         // blocking pool, not on the runtime worker (review 20 w14-2).
         let local = local_path.to_path_buf();
@@ -434,7 +441,8 @@ impl SshExec for AgentTransport {
         let frame = frames.pop().expect("upload_frames ends with the upload");
         match self
             .registry
-            .request_after(host, frames, frame, UPLOAD_WALL_CLOCK)
+            // On the connection the frames were shaped for, or not at all.
+            .request_shaped(host, Some(peer), frames, frame, UPLOAD_WALL_CLOCK)
             .await?
         {
             AgentFrame::Result { exit_code: 0, .. } => Ok(()),

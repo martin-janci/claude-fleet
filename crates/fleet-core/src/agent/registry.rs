@@ -386,8 +386,37 @@ impl AgentRegistry {
         frame: HubFrame,
         timeout: Duration,
     ) -> Result<AgentFrame, IpcError> {
+        self.request_shaped(alias, None, before, frame, timeout)
+            .await
+    }
+
+    /// [`Self::request_after`] for frames built for protocol `built_for`
+    /// ([`Self::negotiated_proto`], read before the seconds a 200 MiB file
+    /// takes to read and encode). Refused, with nothing sent, when the
+    /// connection that is live now negotiated another: a proto-1 agent
+    /// skips an upload's chunks as unknown kinds, writes the final frame's
+    /// last piece as the whole file and answers exit 0, and a proto-2 agent
+    /// handed one unchunked frame holds the link for as long as that takes
+    /// to cross (review w14-2). `E_AGENT_OFFLINE`: the caller may retry.
+    pub async fn request_shaped(
+        &self,
+        alias: &str,
+        built_for: Option<u32>,
+        before: Vec<HubFrame>,
+        frame: HubFrame,
+        timeout: Duration,
+    ) -> Result<AgentFrame, IpcError> {
         let id = frame_id(&frame).to_string();
         let conn = self.live_current(alias).ok_or_else(|| offline(alias))?;
+        if built_for.is_some_and(|p| p != conn.proto) {
+            return Err(IpcError::new(
+                codes::E_AGENT_OFFLINE,
+                format!(
+                    "the fleet-agent connection for host {alias} changed while the request was \
+                     prepared (another agent took it over); nothing was sent, try again"
+                ),
+            ));
+        }
         let (tx, rx) = oneshot::channel();
         // Claim the slot, or refuse. A plain `insert` evicted the sitting
         // tenant, and `PendingGuard::drop` then removed the *replacement's*
@@ -670,6 +699,30 @@ mod tests {
     /// it is loose enough that a loaded machine cannot fail it. A tight bound
     /// here used to redden the whole suite, which then skipped every target
     /// after this one.
+    /// Review w14-2: frames shaped for the connection that was live when
+    /// the file was read never reach a connection that negotiated another
+    /// protocol since.
+    #[tokio::test]
+    async fn frames_built_for_another_protocol_are_not_sent() {
+        let reg = AgentRegistry::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut old = hello();
+        old.proto = 1;
+        reg.connect("h", old, tx);
+        let err = reg
+            .request_shaped(
+                "h",
+                Some(2),
+                vec![exec("chunk")],
+                exec("final"),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, codes::E_AGENT_OFFLINE);
+        assert!(rx.try_recv().is_err(), "nothing reached the proto-1 agent");
+    }
+
     #[tokio::test]
     async fn a_request_with_no_connection_is_offline_immediately() {
         let reg = AgentRegistry::new();

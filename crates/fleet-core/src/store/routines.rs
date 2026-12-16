@@ -729,6 +729,34 @@ impl Store {
             .optional()?)
     }
 
+    /// The routine's newest run (by id) that ran something: not a skip,
+    /// unless it is the skipped retry of run `retry_of` (`retry:<id>`), and
+    /// not run `except`. The predicate [`Self::routine_runs_to_retry`] ends
+    /// a failed run's wait on, as one query: a fixed window of recent runs
+    /// lost the failed run behind fifty skips, and its held retry with it
+    /// (review w08-5).
+    pub fn newest_routine_run_past_skips(
+        &self,
+        routine_id: i64,
+        retry_of: Option<i64>,
+        except: Option<i64>,
+    ) -> Result<Option<RoutineRunRow>, IpcError> {
+        let own_retry = retry_of.map(|id| format!("retry:{id}"));
+        Ok(self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {RUN_COLS} FROM routine_runs WHERE routine_id = ?1 \
+                     AND (state <> 'skipped' OR (?2 IS NOT NULL AND trigger_ref = ?2)) \
+                     AND id IS NOT ?3 \
+                     ORDER BY id DESC LIMIT 1"
+                ),
+                rusqlite::params![routine_id, own_retry, except],
+                run,
+            )
+            .optional()?)
+    }
+
     /// Every open run, oldest first.
     pub fn running_routine_runs(&self) -> Result<Vec<RoutineRunRow>, IpcError> {
         let mut stmt = self.conn.prepare(&format!(

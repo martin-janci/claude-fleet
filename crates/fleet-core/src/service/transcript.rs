@@ -2310,6 +2310,14 @@ async fn read_tail(
 ) -> Result<String, IpcError> {
     let out = run_shell(ssh, &args.host_alias, script).await?;
     if !out.status.success() {
+        // ssh's own 255: the host was not reached. `E_SSH`, as the composer
+        // on the same screen says it, not `E_SHELL` with ssh's raw line
+        // (review w18-1). `local` runs bash here; its 255 is the script's.
+        if args.host_alias != "local" {
+            if let Some(e) = crate::ssh::host_unreached(&args.host_alias, &out) {
+                return Err(e);
+            }
+        }
         let stderr = String::from_utf8_lossy(&out.stderr);
         if stderr.contains(NO_TRANSCRIPT) {
             return Err(IpcError::new(

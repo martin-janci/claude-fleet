@@ -149,9 +149,16 @@ fn persist(store: &Mutex<Store>, r: &Resolved) -> Result<(), String> {
     let s = store
         .lock()
         .map_err(|_| "store lock poisoned".to_string())?;
+    // `set_owned`, not a bare write (review w20-10): a flag that changes a
+    // registered key leaves its row in the settings history.
     let set = |k: &str, v: &str| {
-        s.set_setting(k, v)
-            .map_err(|e| format!("write setting {k}: {e}"))
+        fleet_core::service::settings::set_owned(
+            &s,
+            k,
+            v,
+            fleet_core::service::settings::Actor::System,
+        )
+        .map_err(|e| format!("write setting {k}: {e}"))
     };
     set(mcp::SETTING_ENABLED, "true")?;
     set(mcp::SETTING_PORT, &r.port.to_string())?;

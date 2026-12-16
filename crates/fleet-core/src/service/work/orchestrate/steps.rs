@@ -159,6 +159,18 @@ pub fn plan_steps(input: &StepInput<'_>) -> Vec<Step> {
 /// whose tests wait for its end, `lanes::held_lane_tests`): a held test
 /// takes no slot and spends no attempt.
 pub fn plan_steps_holding(input: &StepInput<'_>, held_tests: &HashSet<i64>) -> Vec<Step> {
+    plan_steps_deciding(input, held_tests, None)
+}
+
+/// [`plan_steps_holding`], with the failure questions of `decided` taken as
+/// answered "retry": no `ask` for its spent retries or for the same failure
+/// twice. Those asks are what the planner is called about, so its retry of
+/// that item is judged by the remaining gates alone (review w08-1).
+pub fn plan_steps_deciding(
+    input: &StepInput<'_>,
+    held_tests: &HashSet<i64>,
+    decided: Option<i64>,
+) -> Vec<Step> {
     let m = input.mission;
     let p = &m.policy;
     let mut steps: Vec<Step> = Vec::new();
@@ -228,7 +240,8 @@ pub fn plan_steps_holding(input: &StepInput<'_>, held_tests: &HashSet<i64>) -> V
                     .first()
                     .map(|t| failure_text(t))
                     .unwrap_or_default();
-                if same_twice {
+                let answered = decided == Some(n.item_id);
+                if same_twice && !answered {
                     steps.push(
                         Step::new(
                             "ask",
@@ -238,7 +251,7 @@ pub fn plan_steps_holding(input: &StepInput<'_>, held_tests: &HashSet<i64>) -> V
                         )
                         .with_context(last),
                     );
-                } else if impls.len() as u32 > p.max_retries {
+                } else if impls.len() as u32 > p.max_retries && !answered {
                     steps.push(
                         Step::new(
                             "ask",
@@ -274,7 +287,11 @@ pub fn plan_steps_holding(input: &StepInput<'_>, held_tests: &HashSet<i64>) -> V
                     p.require_review,
                     tries,
                     &open_role,
-                    p.max_retries,
+                    if decided == Some(n.item_id) {
+                        u32::MAX
+                    } else {
+                        p.max_retries
+                    },
                     held_tests.contains(&n.item_id),
                     &mut || take(&mut slots, &mut spent),
                 ));

@@ -611,6 +611,9 @@ enum Out {
     /// The hub gave up on request `id`: what is still queued of its chunked
     /// answer is not sent ([`Lanes::drop_answer`]).
     Drop(String),
+    /// Write a WebSocket ping: a beat passed with nothing from the hub
+    /// ([`serve`]'s beat arm).
+    Probe,
     /// Close the socket with this code and reason, and stop.
     Close(CloseCode, String),
 }
@@ -673,6 +676,9 @@ where
     let mut missed = 0;
     let mut heard = false;
     let mut heard_any = false;
+    // The wall clock of the previous beat: the beat timer runs on the
+    // monotonic clock, which stands still while the machine is suspended.
+    let mut last_beat = std::time::SystemTime::now();
     // Bounded, sanitised tracking of unknown frame kinds on this connection
     // — see `fleet_proto::UnknownKinds`'s doc.
     let mut unknown_kinds = fleet_proto::UnknownKinds::new();
@@ -798,8 +804,26 @@ where
                     }
                     break SessionEnd::VersionRefused(no_welcome_timeout_reason());
                 }
+                // A beat that comes more than two heartbeats of wall clock
+                // after the last one means this process did not run in
+                // between (a closed lid): the hub dropped the connection
+                // after its own two silent beats and its kernel forgot the
+                // socket, but nothing here says so, and three more beats of
+                // awake time passed before the redial (review w14-1).
+                let now = std::time::SystemTime::now();
+                let slept = now
+                    .duration_since(std::mem::replace(&mut last_beat, now))
+                    .is_ok_and(beat_gap_means_suspended);
                 missed = if std::mem::take(&mut heard) { 0 } else { missed + 1 };
-                let alive = missed < SILENT_BEATS;
+                let alive = missed < SILENT_BEATS && !slept;
+                // A silent beat: write something. The agent otherwise only
+                // answers, so a socket whose far end is gone (a path that
+                // changed with no RST) never errs; a ping provokes the RST
+                // that ends the read at once, and a live hub's pong counts
+                // as heard.
+                if alive && missed > 0 {
+                    let _ = out.send(Out::Probe);
+                }
                 if let Some(ack) = ack {
                     let _ = ack.send(alive);
                 }
@@ -974,6 +998,8 @@ pub(crate) struct Lanes {
     /// Chunks already handed to the socket, by the id of a chunked answer
     /// whose final frame is still queued.
     sent_chunks: HashMap<String, u32>,
+    /// A WebSocket ping is owed ([`Out::Probe`]).
+    probe: bool,
     close: Option<(CloseCode, String)>,
 }
 
@@ -994,6 +1020,7 @@ impl Lanes {
                 answer: Some((id, last)),
             }),
             Out::Drop(id) => self.drop_answer(&id),
+            Out::Probe => self.probe = true,
             // Kept for last: the frames queued before it still go out.
             Out::Close(code, reason) => self.close = Some((code, reason)),
         }
@@ -1042,6 +1069,13 @@ impl Lanes {
     }
 }
 
+/// Whether `gap` of wall clock between two beats says the process was
+/// suspended in between: more than two heartbeats, by when the hub has
+/// dropped the connection.
+fn beat_gap_means_suspended(gap: Duration) -> bool {
+    gap > HEARTBEAT * 2
+}
+
 async fn write_loop<S>(
     mut sink: SplitSink<WebSocketStream<S>, Message>,
     mut rx: mpsc::UnboundedReceiver<Out>,
@@ -1053,6 +1087,12 @@ async fn write_loop<S>(
         // Everything queued meanwhile is sorted before the next write.
         while let Ok(out) = rx.try_recv() {
             lanes.push(out);
+        }
+        if std::mem::take(&mut lanes.probe) {
+            if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                return;
+            }
+            continue;
         }
         if let Some(text) = lanes.pop() {
             if sink.send(Message::Text(text.into())).await.is_err() {
@@ -1893,6 +1933,14 @@ mod tests {
     fn small_frames_overtake_bulk_ones_and_a_close_goes_last() {
         let mut lanes = Lanes::default();
         let big = |c: char| c.to_string().repeat(SMALL_FRAME_BYTES + 1);
+        // Review w14-1: a probe is owed until the writer takes it, and a
+        // lid closed for five minutes reads as a suspend.
+        lanes.push(Out::Probe);
+        assert!(std::mem::take(&mut lanes.probe));
+        assert!(beat_gap_means_suspended(Duration::from_secs(300)));
+        assert!(!beat_gap_means_suspended(
+            HEARTBEAT + Duration::from_secs(5)
+        ));
         lanes.push(Out::Frame(big('a')));
         lanes.push(Out::Frame(big('b')));
         lanes.push(Out::Close(CloseCode::Normal, "bye".into()));

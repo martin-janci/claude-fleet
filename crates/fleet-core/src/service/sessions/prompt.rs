@@ -1330,10 +1330,49 @@ pub async fn capture_session_output(
 ) -> Result<String, IpcError> {
     let (host, name) = crate::service::repo::session_target(store, session_id)?;
     let tmux = exec_for(&host, ssh);
-    match clamp_scrollback(scrollback_lines) {
+    let text = match clamp_scrollback(scrollback_lines) {
         Some(n) => tmux.capture_pane_scrollback(&name, n).await,
         None => tmux.capture_pane(&name).await,
+    }?;
+    if !text.trim().is_empty() {
+        return Ok(text);
     }
+    // The capture answers "" for a pane that is not there and for a host
+    // that was never reached (right for the pollers, which keep waiting).
+    // Here it would be worded "the pane is empty", a success: Control then
+    // concludes the agent printed nothing and waits (review w18-3). Say
+    // which it is.
+    let lost = lock(store)?
+        .get_session_by_id(session_id)?
+        .is_none_or(|r| r.lost_at.is_some() || r.status == "ghost");
+    if lost {
+        return Err(no_pane(&name, &host));
+    }
+    let probe = format!(
+        "tmux has-session -t {} 2>/dev/null",
+        crate::shell::quote(&crate::tmux::exact_session(&name))
+    );
+    match crate::ssh::run_shell_reached(
+        ssh.as_ref(),
+        &host,
+        &probe,
+        std::time::Duration::from_secs(10),
+    )
+    .await
+    {
+        Err(e) if e.code == codes::E_SSH => Err(e),
+        // tmux's own "no such session" (or no server): exit 1.
+        Ok(out) if out.status.code() == Some(1) => Err(no_pane(&name, &host)),
+        // There, and blank; or the probe could not tell.
+        _ => Ok(text),
+    }
+}
+
+fn no_pane(name: &str, host: &str) -> IpcError {
+    IpcError::new(
+        codes::E_NOTFOUND,
+        format!("session {name} has no pane on {host}: it ended or was lost, so there is nothing to capture"),
+    )
 }
 
 /// Default `max_lines` for a pane capture: the tail of the pane returned when

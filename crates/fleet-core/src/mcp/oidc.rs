@@ -922,6 +922,23 @@ fn not_configured() -> Response {
     )
 }
 
+/// The budget of one `/auth/oidc/start`: the address's own spacing first,
+/// then the hub-wide one. In that order a start its own address's budget
+/// refuses takes no hub-wide slot: charged the other way round, one address
+/// asking twice a second held the hub-wide slot for good and every other
+/// person's sign-in answered 429 (review w15-4).
+fn start_budget(
+    rate: &crate::mcp::guard::RateLimiter,
+    key: &str,
+    attempt_interval: Duration,
+) -> Result<(), Duration> {
+    rate.check(
+        &format!("oidc-start:{key}"),
+        attempt_interval.min(ATTEMPT_INTERVAL),
+    )?;
+    rate.check("oidc-start:*", attempt_interval.min(GLOBAL_START_INTERVAL))
+}
+
 fn too_many(left: Duration) -> Response {
     (
         StatusCode::TOO_MANY_REQUESTS,
@@ -961,16 +978,7 @@ pub async fn handle_start(
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|c| c.0.ip());
     let key = peer_key(request.headers(), peer);
-    if let Err(left) = state.rate.check(
-        "oidc-start:*",
-        state.attempt_interval.min(GLOBAL_START_INTERVAL),
-    ) {
-        return too_many(left);
-    }
-    if let Err(left) = state.rate.check(
-        &format!("oidc-start:{key}"),
-        state.attempt_interval.min(ATTEMPT_INTERVAL),
-    ) {
+    if let Err(left) = start_budget(&state.rate, &key, state.attempt_interval) {
         return too_many(left);
     }
     let device_name = match q.get("name").map(|n| n.trim()).filter(|n| !n.is_empty()) {

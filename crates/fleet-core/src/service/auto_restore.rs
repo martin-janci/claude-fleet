@@ -698,6 +698,30 @@ fn eligible(row: &SessionRow, controller: Option<&(String, String)>) -> bool {
         && !controller.is_some_and(|(h, n)| *h == row.host_alias && *n == row.tmux_name)
 }
 
+/// Whether the tick would look at session `id` if it is lost: [`eligible`],
+/// and not a Control that was moved off its host (the filter of
+/// [`candidates`]). A row that is no longer lost counts: it is back. The
+/// operator feed words a `lost` event by it (review w08-4). `false` for a
+/// row that is gone, or when the store cannot say.
+pub(crate) fn takes(s: &Store, id: i64) -> bool {
+    let Ok(Some(row)) = s.get_session_by_id(id) else {
+        return false;
+    };
+    if row.lost_at.is_none() {
+        return true;
+    }
+    let controller = s.get_controller().ok().flatten();
+    if !eligible(&row, controller.as_ref()) {
+        return false;
+    }
+    let is_operator =
+        crate::service::operator::is_operator_session(s, &row.host_alias, &row.tmux_name);
+    is_operator
+        || s.count_session_events_since(row.id, &[EVENT_OPERATOR_MOVED], 0)
+            .unwrap_or(0)
+            == 0
+}
+
 /// Asks the decision layer about one planned restore. Injected for tests.
 #[async_trait]
 pub trait RestoreAdvisor: Send + Sync {
@@ -1307,6 +1331,28 @@ mod tests {
             host_alias: format!("h{id}"),
             ..cand(id, reason, lost_at)
         }
+    }
+
+    /// Review w08-4: the operator feed says "fleet brings it back" only for
+    /// a loss the tick takes. A row lost before it had a conversation id
+    /// gets no `auto_restore_*` event at all.
+    #[test]
+    fn a_loss_with_nothing_to_resume_is_not_one_the_tick_takes() {
+        let s = Store::open_in_memory().unwrap();
+        s.upsert_host("h").unwrap();
+        let bare = s
+            .upsert_session("a", "h", None, None, 1, 1, "running", None)
+            .unwrap();
+        let resumable = s
+            .upsert_session("b", "h", None, None, 1, 1, "running", None)
+            .unwrap();
+        s.set_claude_session_id(resumable, "c-b").unwrap();
+        assert!(takes(&s, bare), "not lost: nothing to say");
+        s.mark_host_sessions_lost("h", "host_reboot", &[], 100, 0)
+            .unwrap();
+        assert!(!takes(&s, bare));
+        assert!(takes(&s, resumable));
+        assert!(!takes(&s, 9_999), "no such row");
     }
 
     /// Review w27-5: only a safe remove still waiting keeps a lost row out

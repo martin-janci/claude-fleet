@@ -272,7 +272,7 @@ pub fn report_client_error_logic(args: ReportClientErrorArgs) -> Result<(), IpcE
 
 /// Queue a frontend error for the hub error channel. Same in both modes: the
 /// push is local; in standalone nothing drains the ring, so it is a no-op.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn report_client_error(args: ReportClientErrorArgs) -> Result<(), IpcError> {
     report_client_error_logic(args)
 }

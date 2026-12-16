@@ -9186,6 +9186,61 @@ async fn killing_a_ghost_whose_tmux_is_gone_removes_it() {
         .is_none());
 }
 
+/// Review w13-2: the same ghost while tmux still has a session of its name
+/// (the row read lost while its pane ran, or tmux-resurrect brought the
+/// name back). The kill ends that session; the row must not stay a
+/// resumable loss that auto-restore then brings back.
+#[tokio::test]
+async fn killing_a_ghost_whose_tmux_name_is_alive_removes_it_too() {
+    let store = Mutex::new(Store::open_in_memory().expect("store"));
+    store.lock().unwrap().upsert_host("mefistos").unwrap();
+    let deps = identity_deps(
+        "mefistos",
+        vec![tmux_session("x")],
+        Some(boot_a_pid(Some(1))),
+        vec![],
+    );
+    reconcile_sessions_with(&store, &deps).await.unwrap();
+    let id = store
+        .lock()
+        .unwrap()
+        .get_session("x", "mefistos")
+        .unwrap()
+        .expect("row")
+        .id;
+    store
+        .lock()
+        .unwrap()
+        .conn_ref()
+        .execute(
+            "UPDATE sessions SET status = 'ghost', lost_at = 1, lost_reason = 'tmux_server_gone' WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+    // The same deps: tmux still lists `x`, and its kill succeeds.
+    let ssh = Arc::new(SshClient::new());
+    let killed = kill_session_with(
+        KillSessionArgs {
+            host_alias: "mefistos".into(),
+            name: "x".into(),
+            force: false,
+        },
+        &store,
+        &ssh,
+        &deps,
+    )
+    .await;
+    // The trailing reconcile of the fake may list `x` again (it does not
+    // forget a killed name); the row this kill was for is what matters.
+    let _ = killed;
+    let row = store.lock().unwrap().get_session_by_id(id).unwrap();
+    assert!(
+        row.as_ref()
+            .is_none_or(|r| r.lost_reason.as_deref() != Some("tmux_server_gone")),
+        "{row:?}"
+    );
+}
+
 /// A host whose `tmux kill-session` times out after it was sent: the kill
 /// may have run. `listed` is what a follow-up `list-sessions` answers
 /// (`None`: that fails too).
@@ -9677,6 +9732,52 @@ mod env_launch {
             assert_eq!(back.lost_at, None, "{reason}");
             assert_eq!(back.lost_reason, None, "{reason}");
         }
+    }
+
+    /// Review w13-1: the terminal's "Restart session" pressed before any
+    /// pass saw the tmux server go. The row still reads `running`, so the
+    /// restart's own trailing pass is the first to see the new server and
+    /// marks the row lost, the session just started included. The restart
+    /// must return it running, and the next pass must keep it.
+    #[tokio::test]
+    async fn a_restart_before_the_pass_that_sees_the_server_gone_stays_running() {
+        let h = Harness::new();
+        let name = "dev-env-oom";
+        let row = new_session(h.args(name, None), &h.store, &h.ssh, &h.reg)
+            .await
+            .expect("create");
+        {
+            let s = h.store.lock().unwrap();
+            // The stored identity names a server that is no more, and the
+            // row tracks a tmux session created at another time.
+            s.set_host_identity("h", Some("boot-before"), Some(1))
+                .unwrap();
+            s.conn_ref()
+                .execute(
+                    "UPDATE sessions SET created_at = 777 WHERE id = ?1",
+                    [row.id],
+                )
+                .unwrap();
+        }
+        let restart = serde_json::from_value(serde_json::json!({
+            "host_alias": "h", "name": name
+        }))
+        .unwrap();
+        let back = restart_session(restart, &h.store, &h.ssh)
+            .await
+            .expect("restart");
+        assert_eq!(back.status, "running");
+        assert_eq!((back.lost_at, back.lost_reason), (None, None));
+        reconcile_one_host(&h.store, &h.ssh, "h").await.unwrap();
+        let after = h
+            .store
+            .lock()
+            .unwrap()
+            .get_session_by_id(row.id)
+            .unwrap()
+            .expect("row");
+        assert_eq!(after.status, "running", "the next pass keeps it");
+        assert_eq!(after.lost_at, None);
     }
 
     #[tokio::test]

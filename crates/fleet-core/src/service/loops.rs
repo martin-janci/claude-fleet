@@ -102,6 +102,19 @@ pub const LOOPS: &[LoopSpec] = &[
         "Error reports",
         "Only collects this hub's own errors and ages old ones out.",
     ),
+    // Review w20-7: both act, and neither had a row, so Automation could
+    // not say why a prompt was still typed with Pause all on. They keep
+    // running: each carries out what a person asked for by hand.
+    keeps(
+        "queued_prompts",
+        "Queued prompts",
+        "Types the prompts you queued for a busy session once it is idle; you queued these yourself.",
+    ),
+    keeps(
+        "bg_stop_limits",
+        "Background agent limits",
+        "Stops a background agent at the deadline or spend cap you set on it.",
+    ),
     acts("repair", "Worktree repair"),
     acts("worktree_prune", "Worktree prune"),
     acts("account_switch", "Account switch"),
