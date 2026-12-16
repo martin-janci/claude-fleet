@@ -838,6 +838,18 @@ pub(crate) fn on_session_killed(s: &Store, session_id: i64, now: i64) {
             Ok(None) => continue,
             Err(_) => run.cost_micros,
         };
+        // Its turn had finished, and the run only waited for its cost
+        // read: it did its work, and closes done (review w43-3).
+        if s.first_session_event_at(session_id, "turn_done")
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            if let Err(e) = close(s, run.id, "done", None, None, cost, now) {
+                tracing::warn!(run = run.id, error = %e.message, "[routines] closing a killed run failed");
+            }
+            continue;
+        }
         if let Err(e) = fail(s, run.id, E_RUN_KILLED, "its session was killed", cost, now) {
             tracing::warn!(run = run.id, error = %e.message, "[routines] closing a killed run failed");
         }
@@ -1876,22 +1888,16 @@ pub async fn tick_once(deps: &Deps, now: i64) {
                 .flatten()
                 .collect();
             close.retain(|(sid, _, _)| !queued.contains(sid) && !tasked.contains(sid));
-            for (sid, _, _) in &close {
+            let mut closing = Vec::with_capacity(close.len());
+            for (sid, host, name) in close {
                 // Written first: the kill reaps the row moments later.
-                let _ = s.insert_session_event(*sid, "gc_killed", Some(CLOSED_DETAIL));
-                // The event goes with the reaped row; the journal keeps it
-                // (review w35-2).
-                if let Some(row) = s.get_session_by_id(*sid)? {
-                    crate::service::gc::journal_gc_close(
-                        &s,
-                        row.claude_session_id.as_deref(),
-                        &row.host_alias,
-                        &row.tmux_name,
-                        CLOSED_DETAIL,
-                    );
-                }
+                let _ = s.insert_session_event(sid, "gc_killed", Some(CLOSED_DETAIL));
+                let claude = s
+                    .get_session_by_id(sid)?
+                    .and_then(|row| row.claude_session_id);
+                closing.push((host, name, claude));
             }
-            Ok(Some((s.routines_due(now)?, s.event_routines()?, close)))
+            Ok(Some((s.routines_due(now)?, s.event_routines()?, closing)))
         })
         .map_err(|e| e.message);
     stop_turns(deps, stop).await;
@@ -1941,13 +1947,29 @@ pub async fn tick_once(deps: &Deps, now: i64) {
 /// The `gc_killed` detail of a run's session the scheduler closed.
 const CLOSED_DETAIL: &str = "routine run finished, idle 12 h";
 
-/// Close the finished runs' idle sessions; a failure is logged, and the
-/// session is picked again on a later pass while it still qualifies.
-async fn close_sessions(deps: &Deps, close: Vec<(i64, String, String)>) {
-    for (_, host, name) in close {
-        if let Err(e) = deps.spawn.close(&host, &name).await {
-            tracing::warn!(host = %host, session = %name, error = %e.message, "[routines] close session failed");
+/// Close the finished runs' idle sessions `(host, tmux name, claude
+/// session id)`; a failure is logged, and the session is picked again on a
+/// later pass while it still qualifies. The conversation's journal records
+/// a close once the kill landed (reviews w35-2, w43-7), as gc's does: the
+/// event goes with the reaped row, and a failing kill retried every pass
+/// must not claim a close each time.
+async fn close_sessions(deps: &Deps, close: Vec<(String, String, Option<String>)>) {
+    for (host, name, claude) in close {
+        match deps.spawn.close(&host, &name).await {
+            Ok(()) => journal_close(deps, claude.as_deref(), &host, &name),
+            Err(e) if crate::service::sessions::kill_landed(&e) => {
+                journal_close(deps, claude.as_deref(), &host, &name)
+            }
+            Err(e) => {
+                tracing::warn!(host = %host, session = %name, error = %e.message, "[routines] close session failed");
+            }
         }
+    }
+}
+
+fn journal_close(deps: &Deps, claude: Option<&str>, host: &str, name: &str) {
+    if let Ok(s) = deps.store.lock() {
+        crate::service::gc::journal_gc_close(&s, claude, host, name, CLOSED_DETAIL);
     }
 }
 

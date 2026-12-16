@@ -301,6 +301,8 @@ fn a_missions_condition_names_a_brake_and_a_loop_ask() {
     let c = mission_condition_of(&row, "question", &s.mission_cards(m.id, 50).unwrap());
     assert_eq!(c.key, format!("m{}:loop_ask", m.id));
     assert!(!c.text.contains("planner"), "{}", c.text);
+    // Review w43-6: an ask about no task reads as its own question.
+    assert!(c.text.contains("X failed twice the same way"), "{}", c.text);
     ask(
         "loop:ask:0:2:9",
         "loop",

@@ -515,11 +515,11 @@ pub fn summarize_checks(checks: &[serde_json::Value]) -> CheckSummary {
 /// later (review w08-7).
 ///
 /// A re-run keeps its workflow run's id in `detailsUrl`
-/// (`…/actions/runs/<id>/job/<job>`), so an entry of the same run id is
-/// that run's later attempt whatever the timing (review w22-1). Without
-/// one, the timing rule picks among the kept runs: a failed one first (a
-/// re-run is almost always of a failed run), else the one that ended last
-/// (w30-2). A run still going is never superseded by a start comparison,
+/// (`…/actions/runs/<id>/job/<job>`), so an entry whose run id a kept
+/// entry has replaces only entries of that run (review w22-1), and only by
+/// the timing rule: matrix legs share the run id too (w43-1). The timing
+/// rule picks among the candidates: a failed one first (a re-run is almost
+/// always of a failed run), else the one that ended last (w30-2). A run still going is never superseded by a start comparison,
 /// and gh's zero time (`0001-01-01T00:00:00Z`, an unset Go time) reads as
 /// no time (w30-1).
 pub fn latest_checks(checks: &[serde_json::Value]) -> Vec<&serde_json::Value> {
@@ -544,23 +544,23 @@ pub fn latest_checks(checks: &[serde_json::Value]) -> Vec<&serde_json::Value> {
     let mut out: Vec<&serde_json::Value> = Vec::with_capacity(checks.len());
     let mut at: std::collections::HashMap<(String, String), Vec<usize>> =
         std::collections::HashMap::new();
-    // Whether `new` started later than `old` (an attempt of one run).
+    // Whether `new` started later than `old`.
     let newer = |new: &serde_json::Value, old: &serde_json::Value| {
         (text(new, "startedAt"), text(new, "completedAt"))
             > (text(old, "startedAt"), text(old, "completedAt"))
     };
     // Whether `new` is a later attempt of `old`: it started once `old` had
-    // ended. Without `old`'s end the newer start wins, as before.
+    // ended, or it waits queued (no start) after `old` ended (w43-2: a
+    // queued re-run reads pending, not the failure it re-runs). A run still
+    // going is never superseded. Without `old`'s end the newer start wins.
     let reruns = |new: &serde_json::Value, old: &serde_json::Value| {
-        if let (Some(a), Some(b)) = (run_id(new), run_id(old)) {
-            if a == b {
-                return newer(new, old);
-            }
-        }
         if going(old) {
             return false;
         }
         let (started, ended) = (text(new, "startedAt"), text(old, "completedAt"));
+        if started.is_empty() && going(new) {
+            return true;
+        }
         if ended.is_empty() || started.is_empty() {
             newer(new, old)
         } else {
@@ -577,27 +577,31 @@ pub fn latest_checks(checks: &[serde_json::Value]) -> Vec<&serde_json::Value> {
         }
         let key = (name, text(c, "workflowName"));
         let kept = at.entry(key).or_default();
+        // A re-run supersedes only within its own workflow run when the
+        // kept entries hold one of its id (w22-1), and there by the timing
+        // rule too: two legs of a matrix job with a fixed name share the
+        // run id and ran side by side, so a red leg is not hidden by a
+        // green one that started a moment later (w43-1).
         let id = run_id(c);
-        let same_run = kept
+        let same_run: Vec<usize> = kept
             .iter()
             .copied()
-            .find(|&i| id.is_some() && run_id(out[i]) == id);
-        let replace = match same_run {
-            Some(i) => newer(c, out[i]).then_some(i),
-            None => kept
-                .iter()
-                .copied()
-                .filter(|&i| reruns(c, out[i]))
-                .max_by_key(|&i| {
-                    (
-                        classify_check(out[i]) != CheckState::Passing,
-                        text(out[i], "completedAt"),
-                    )
-                }),
-        };
+            .filter(|&i| id.is_some() && run_id(out[i]) == id)
+            .collect();
+        let pool: &[usize] = if same_run.is_empty() { kept } else { &same_run };
+        let replace = pool
+            .iter()
+            .copied()
+            .filter(|&i| reruns(c, out[i]))
+            .max_by_key(|&i| {
+                (
+                    classify_check(out[i]) != CheckState::Passing,
+                    text(out[i], "completedAt"),
+                )
+            });
         if let Some(i) = replace {
             out[i] = c;
-        } else if same_run.is_none() && !kept.iter().any(|&i| reruns(out[i], c) || out[i] == c) {
+        } else if !pool.iter().any(|&i| reruns(out[i], c) || out[i] == c) {
             // Neither an attempt of a kept run nor superseded by one: the
             // first of its key, or a run that overlapped the kept ones.
             kept.push(out.len());
@@ -980,7 +984,40 @@ mod tests {
         let queued = serde_json::json!({ "name": "test", "workflowName": "CI",
             "status": "QUEUED", "conclusion": "", "startedAt": zero, "completedAt": zero });
         let failed = timed("2026-12-08T10:00:00Z", "2026-12-08T10:05:00Z", "FAILURE");
-        assert_eq!(latest_checks(&[failed, queued]).len(), 2);
+        // Review w43-2: it replaces the failure it re-runs, with run ids or
+        // without, in either order: the PR reads pending.
+        for (f, q) in [
+            (failed.clone(), queued.clone()),
+            (with_run(failed.clone(), 7), with_run(queued.clone(), 7)),
+        ] {
+            for order in [[f.clone(), q.clone()], [q.clone(), f.clone()]] {
+                assert_eq!(latest_checks(&order).len(), 1, "{order:?}");
+                assert_eq!(reduce_ci_status(&order).as_deref(), Some("pending"));
+            }
+        }
+
+        // Review w43-1: two legs of a matrix job with a fixed name share the
+        // name and the run id and ran side by side: a red leg is not hidden
+        // by the green one that started a moment later.
+        let legs = [
+            with_run(
+                timed("2026-12-08T10:00:00Z", "2026-12-08T10:04:00Z", "FAILURE"),
+                77,
+            ),
+            with_run(
+                timed("2026-12-08T10:00:02Z", "2026-12-08T10:06:00Z", "SUCCESS"),
+                77,
+            ),
+        ];
+        assert_eq!(reduce_ci_status(&legs).as_deref(), Some("failing"));
+        assert_eq!(latest_checks(&legs).len(), 2);
+        // And a re-run of the red leg after both ended supersedes it.
+        let mut legs_again = legs.to_vec();
+        legs_again.push(with_run(
+            timed("2026-12-08T10:30:00Z", "2026-12-08T10:33:00Z", "SUCCESS"),
+            77,
+        ));
+        assert_eq!(reduce_ci_status(&legs_again).as_deref(), Some("passing"));
     }
 
     #[test]

@@ -109,6 +109,32 @@ fn a_decision_is_one_card_and_a_card_closes_once() {
     assert_eq!(cards[0].payload.as_ref().unwrap()["question"], "which db?");
 }
 
+/// Review w43-5: a loop ask closed `stale` opens again when the loop asks
+/// it again; a card a person decided does not.
+#[test]
+fn a_stale_card_reopens_and_a_decided_one_does_not() {
+    let s = Store::open_in_memory().unwrap();
+    let m = mission(&s);
+    let c = NewCard {
+        decision_id: "loop:ask:7:1:3",
+        source: "loop",
+        kind: "ask",
+        payload: Some(serde_json::json!({ "question": "X failed twice" })),
+        ..Default::default()
+    };
+    let card = s.add_card(m, &c).unwrap().unwrap();
+    assert!(s
+        .decide_card(card.id, "stale", "loop", Some("gone"))
+        .unwrap());
+    assert_eq!(s.add_card(m, &c).unwrap(), None);
+    let again = s.reopen_stale_card(m, c.decision_id).unwrap().unwrap();
+    assert_eq!((again.id, again.state.as_str()), (card.id, "open"));
+    assert!(s
+        .decide_card(card.id, "dismissed", "person:1", None)
+        .unwrap());
+    assert_eq!(s.reopen_stale_card(m, c.decision_id).unwrap(), None);
+}
+
 #[test]
 fn a_grant_holds_until_it_expires_is_revoked_or_the_plan_changes() {
     let s = Store::open_in_memory().unwrap();

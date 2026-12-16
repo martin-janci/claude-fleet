@@ -896,15 +896,24 @@ fn ask_decision(step: &Step) -> String {
 /// step (`apply_step`'s refusal): not one of the plan's, so never stale.
 const CANNOT_START: &str = "The loop cannot start ";
 
+/// The words of the plan's ask about the mission's spent attempts (an
+/// ask with no item, `steps::plan_steps`).
+const ATTEMPTS_SPENT: &str = "the mission used its ";
+
 /// Close as `stale` each open item ask of the loop the current plan no
 /// longer holds (review w28-2): a retry the loop applied for the planner,
 /// or a person's Retry or Hold, answered it, and left open it kept the
-/// mission "waiting on a question" for good. Brake cards (item 0) and the
-/// loop's refusals are left alone. Best-effort.
+/// mission "waiting on a question" for good. So is the plan's ask about
+/// spent attempts once the plan no longer asks it (a raised `max_tasks`),
+/// and a "cannot start" ask once its item started a newer attempt (review
+/// w43-6). Brake cards and the other asks with no item (a grant's, an
+/// access check's) are left alone. Best-effort.
 fn close_stale_asks(s: &Store, m: i64, steps: &[Step]) {
     let asked: Vec<String> = steps
         .iter()
-        .filter(|st| st.kind == "ask" && st.item_id.is_some())
+        .filter(|st| {
+            st.kind == "ask" && (st.item_id.is_some() || st.reason.starts_with(ATTEMPTS_SPENT))
+        })
         .map(ask_decision)
         .collect();
     let cards = match s.mission_cards(m, 200) {
@@ -914,20 +923,42 @@ fn close_stale_asks(s: &Store, m: i64, steps: &[Step]) {
             return;
         }
     };
+    let question = |c: &CardRow| -> String {
+        c.payload
+            .as_ref()
+            .and_then(|p| p.get("question"))
+            .and_then(|q| q.as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
     for c in cards.iter().filter(|c| {
         c.state == "open"
             && c.source == "loop"
             && c.kind == "ask"
-            && c.work_item_id.is_some()
+            && (c.work_item_id.is_some() || question(c).starts_with(ATTEMPTS_SPENT))
             && c.decision_id.starts_with("loop:ask:")
     }) {
-        let question = c
-            .payload
-            .as_ref()
-            .and_then(|p| p.get("question"))
-            .and_then(|q| q.as_str())
-            .unwrap_or_default();
-        if question.starts_with(CANNOT_START) {
+        if question(c).starts_with(CANNOT_START) {
+            // Stale once the item started an attempt after the one it was
+            // asked on (the id's `:attempt` suffix).
+            let asked_on = c
+                .decision_id
+                .rsplit(':')
+                .next()
+                .and_then(|a| a.parse::<i64>().ok());
+            let newest = c
+                .work_item_id
+                .and_then(|item| s.tasks_for_item(item).ok())
+                .and_then(|t| t.first().map(|t| t.id));
+            if let (Some(asked_on), Some(newest)) = (asked_on, newest) {
+                if newest > asked_on {
+                    if let Err(e) =
+                        s.decide_card(c.id, "stale", "loop", Some("the run has started since"))
+                    {
+                        tracing::debug!(card = c.id, error = %e.message, "[orchestrate] stale card not closed");
+                    }
+                }
+            }
             continue;
         }
         let held = asked
@@ -949,7 +980,7 @@ fn ask_card_as(
     step: &Step,
     decision: &str,
 ) -> Result<Option<CardRow>, IpcError> {
-    s.add_card(
+    let added = s.add_card(
         m,
         &NewCard {
             decision_id: decision,
@@ -958,7 +989,13 @@ fn ask_card_as(
             work_item_id: step.item_id,
             payload: Some(serde_json::json!({ "question": step.reason, "context": step.context })),
         },
-    )
+    )?;
+    if added.is_some() {
+        return Ok(added);
+    }
+    // The same ask closed `stale` earlier (an item held, then released and
+    // failed the same way) asks again (review w43-5).
+    s.reopen_stale_card(m, decision)
 }
 
 /// What `mission_start` answers.
