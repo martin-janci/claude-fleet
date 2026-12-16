@@ -252,6 +252,50 @@ describe('ControlLoginPicker', () => {
     expect(screen.getAllByTestId('control-login-choice').map((b) => b.textContent)).toEqual([expect.stringContaining('htz')]);
   });
 
+  it('the re-list after a refused pick moves the marks and the chip too (review w45-4)', async () => {
+    let lists = 0;
+    const pinB = { host_alias: 'htz', profile: null };
+    invoke.mockImplementation(async (_cmd: string, args?: { action?: string }) => {
+      if (args?.action === 'list') {
+        lists++;
+        return lists === 1 ? VIEW : { ...VIEW, pinned: pinB, current: pinB };
+      }
+      if (args?.action === 'set') throw { code: 'E_CONFLICT', message: 'Control was moved to htz meanwhile; choose again' };
+      return null;
+    });
+    render(ControlLoginPicker);
+    await fireEvent.click(screen.getByTestId('control-login'));
+    await settle();
+    await fireEvent.click(screen.getAllByTestId('control-login-choice')[0]);
+    await settle();
+    await settle();
+    expect(lists).toBe(2);
+    expect(screen.getAllByTestId('control-login-choice')[1].getAttribute('aria-checked')).toBe('true');
+    expect(screen.getByTestId('control-login-auto').getAttribute('aria-checked')).toBe('false');
+    expect(screen.getByTestId('control-login').textContent).toContain('htz · own login');
+  });
+
+  it('a strict start the hub refused shows its own sentence, not "The host is offline" (review w48-3)', async () => {
+    invoke.mockImplementation(async (_cmd: string, args?: { action?: string }) => {
+      if (args?.action === 'list') return VIEW;
+      if (args?.action === 'set') {
+        throw {
+          code: 'E_HOST_OFFLINE',
+          message: 'Control cannot be started on htz now: the host must be reachable, in no org, with claude installed. Nothing was changed',
+        };
+      }
+      return null;
+    });
+    render(ControlLoginPicker);
+    await fireEvent.click(screen.getByTestId('control-login'));
+    await settle();
+    await fireEvent.click(screen.getAllByTestId('control-login-choice')[1]);
+    await settle();
+    const text = screen.getByTestId('control-login-error').textContent ?? '';
+    expect(text).toContain('Nothing was changed.');
+    expect(text).not.toContain('The host is offline');
+  });
+
   it('ArrowDown on the chip enters the menu', async () => {
     invoke.mockResolvedValueOnce(VIEW);
     render(ControlLoginPicker);

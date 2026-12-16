@@ -6,7 +6,7 @@
   // them). The made-up accounts no login uses any more come back in the
   // reply and leave the accounts list here; the host row follows by event.
   import ConfirmDialog from './ConfirmDialog.svelte';
-  import { removeLogin, removeLoginMessage } from './add_account';
+  import { loginRemovedToast, removeLogin, removeLoginMessage } from './add_account';
   import { dropAccounts } from './accounts';
   import { push, pushError } from './toasts';
 
@@ -30,7 +30,9 @@
     busy = false;
     if (r.ok) {
       dropAccounts(r.value.accounts_removed);
-      push({ kind: 'info', message: `Profile ${profile} removed from ${host}.` });
+      // Sessions that started under it meanwhile lost their login (w48-5).
+      const t = loginRemovedToast(host, profile, r.value);
+      push(t.kind === 'warning' ? { ...t, sticky: true } : t);
     } else {
       pushError(r.error, `Remove profile ${profile} on ${host} failed`);
     }

@@ -14,6 +14,7 @@
   import {
     chooseOperatorLogin,
     listOperatorLogins,
+    loginChoiceErrorText,
     loginLabel,
     operatorAccount,
     operatorPinned,
@@ -22,7 +23,10 @@
     type PinnedLogin,
   } from './operator';
   import { errorText } from './error_copy';
-  import { pushError } from './toasts';
+  import { push, pushError } from './toasts';
+
+  const CHANGE_FAILED = "Couldn't change Control's login";
+  import type { Result } from './result';
 
   let open = $state(false);
   let loading = $state(false);
@@ -50,6 +54,27 @@
 
   const menuItems = () => Array.from(menuEl?.querySelectorAll<HTMLElement>('[role=menuitemradio]:not(:disabled)') ?? []);
 
+  /** Take a list read in: the rows, the pin and where Control runs, and
+   *  whether this device may choose. The list is the newest word on the pin
+   *  and on where Control runs: another device's choice changes no row, so
+   *  no status re-read follows it (reviews w02-2, w16-2, w17-3). Used after
+   *  a refused pick too, so the chip and the marks follow the rows (w45-4).
+   *  False for a failure that is not a refusal to list. */
+  function applyList(r: Result<OperatorLoginView>): boolean {
+    forbidden = !r.ok && r.error.code === 'E_FORBIDDEN';
+    if (r.ok) {
+      view = r.value ?? null;
+      if (r.value) {
+        operatorPinned.set(r.value.pinned ?? null);
+        if (r.value.current) operatorAccount.set(r.value.current);
+      }
+      return true;
+    }
+    // No stale choices under the error.
+    view = null;
+    return forbidden;
+  }
+
   async function toggle() {
     open = !open;
     if (!open) return;
@@ -59,21 +84,7 @@
     const r = await listOperatorLogins();
     if (mine !== seq) return;
     loading = false;
-    forbidden = !r.ok && r.error.code === 'E_FORBIDDEN';
-    if (r.ok) {
-      view = r.value ?? null;
-      // The list is the newest word on the pin and on where Control runs:
-      // another device's choice changes no row, so no status re-read follows
-      // it (reviews w02-2, w16-2, w17-3).
-      if (r.value) {
-        operatorPinned.set(r.value.pinned ?? null);
-        if (r.value.current) operatorAccount.set(r.value.current);
-      }
-    } else {
-      // No stale choices under the error.
-      view = null;
-      if (!forbidden) error = `Could not list logins: ${errorText(r.error)}`;
-    }
+    if (!applyList(r) && !r.ok) error = `Could not list logins: ${errorText(r.error)}`;
     await tick();
     if (!open) return;
     const all = menuItems();
@@ -106,17 +117,23 @@
       // The menu was closed meanwhile (a switch to another host takes a
       // while): a failure is said where it is seen, and a success takes
       // focus from nothing (reviews w02-3, w17-1).
-      if (!r.ok) pushError(r.error, "Couldn't change Control's login");
+      if (!r.ok) {
+        const said = loginChoiceErrorText(r.error);
+        if (said === errorText(r.error)) pushError(r.error, CHANGE_FAILED);
+        else push({ kind: 'error', code: r.error.code, message: `${CHANGE_FAILED}: ${said}`, sticky: true });
+      }
       return;
     }
     if (!r.ok) {
-      error = errorText(r.error);
+      error = loginChoiceErrorText(r.error);
       // The menu still lists what was true before the pick; the hub may
       // have moved Control or found that login spent meanwhile (w24-4).
       const mine = ++seq;
       const again = await listOperatorLogins();
-      if (mine !== seq || !open || !again.ok) return;
-      view = again.value ?? null;
+      if (mine !== seq || !open) return;
+      // A failed re-list keeps the rows shown under the pick's error, but
+      // a refusal to list means this device may no longer choose (w45-4).
+      if (again.ok || again.error.code === 'E_FORBIDDEN') applyList(again);
       return;
     }
     close();
