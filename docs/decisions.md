@@ -1085,12 +1085,16 @@ closed question: `enter`, `recreate`, `wait`, `needs_person` or `unsure`.
   the `stuck.ai` finding's fix, always `NeedsApproval` and never automatic:
   a person presses it on the Problems & fixes card. Apply refuses it when
   the session began another turn, is no longer read as stuck, a rule now
-  knows the screen, a turn is running, or it is Control's own. `enter`,
+  knows the screen, a turn is running, a terminal is attached to it (the
+  app's own view counts), or it is Control's own. `enter`,
   `wait` and `needs_person` are said in words only: the prepared screen
   leaves out the input line, so an Enter could send a draft nobody saw.
   Turning the feature (or Jev) off stops offering answers given before.
 - **One run per turn**, subject `session_turn` `<session id>:<turn_seq>`.
-  A fix from the answer that clears the finding marks the run `confirmed`.
+  A restart from the answer that ran is graded by J2's read of the
+  session's NEXT turn (within a day): stuck again marks the run
+  `corrected` (to `needs_person`), anything else `confirmed`. A refused
+  or failed restart grades nothing.
 - **Default.** Off.
 
 Code: `service/decide/stuck_triage.rs`, asked from

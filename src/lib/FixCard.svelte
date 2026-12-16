@@ -68,7 +68,13 @@
       // Review r17-1: a refused fix (nothing ran) answers an error with its
       // reason, and the row stays as it was. A row that moved on meanwhile
       // (E_INVALID: already cleared; E_NOTFOUND) is re-read now.
-      failure = { text: errorText(r.error), rows: [pressed] };
+      // A refusal writes its own note on an open or verifying row, so the
+      // re-read row is keyed by it (review r20-1).
+      const { message: note } = r.error; // a key, never shown
+      failure = {
+        text: errorText(r.error),
+        rows: [pressed, `${finding.state}:${finding.attempts}:${note}`],
+      };
       if (r.error.code === 'E_INVALID' || r.error.code === 'E_NOTFOUND') void loadFindings();
       return;
     }

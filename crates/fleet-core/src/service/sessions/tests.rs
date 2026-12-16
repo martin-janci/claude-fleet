@@ -6818,11 +6818,6 @@ fn boot_a_pid(pid: Option<i64>) -> crate::tmux::HostIdentity {
     }
 }
 
-/// Acceptance criterion 1: a host that stays reachable but whose tmux server
-/// vanished (a plain `sudo systemctl restart tmux`-style loss, no reboot)
-/// keeps its sessions' rows — ghosted, `lost_reason='tmux_server_gone'`,
-/// with their `claude_session_id` intact so they can be resumed — instead of
-/// the routine one-cycle ghost-then-reap deleting them.
 /// r15-1 / r19-2: the server went with its only pane, whose agent had
 /// live hooks: a killed agent (`process_died`), not a mass loss.
 #[tokio::test]
@@ -6856,6 +6851,11 @@ async fn a_lone_pane_whose_agent_died_reads_process_died_not_server_gone() {
     assert_eq!(row.claude_session_id.as_deref(), Some("cid-x"));
 }
 
+/// Acceptance criterion 1: a host that stays reachable but whose tmux server
+/// vanished (a plain `sudo systemctl restart tmux`-style loss, no reboot)
+/// keeps its sessions' rows — ghosted, `lost_reason='tmux_server_gone'`,
+/// with their `claude_session_id` intact so they can be resumed — instead of
+/// the routine one-cycle ghost-then-reap deleting them.
 #[tokio::test]
 async fn a_vanished_tmux_server_keeps_the_rows_lost_with_their_claude_ids() {
     let store = Mutex::new(Store::open_in_memory().expect("store"));
