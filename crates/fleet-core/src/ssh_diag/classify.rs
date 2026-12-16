@@ -196,11 +196,36 @@ fn line_kind(last: &str, stderr: &str) -> Option<SshFailureKind> {
     }
     // A bare `Disconnected from` can follow a login; only with the
     // too-many-keys refusal before it is it a refused authentication.
-    if last.starts_with("Disconnected from ") && stderr.contains("Too many authentication failures")
+    if (last.starts_with("Disconnected from ") || last.starts_with("Received disconnect from "))
+        && stderr.contains("Too many authentication failures")
     {
         return Some(AuthDenied);
     }
+    // sshd took the TCP connection and never sent its banner (review w48-1).
+    if last.starts_with("Connection timed out during banner exchange") {
+        return Some(Timeout);
+    }
+    // No common host-key, kex or cipher algorithm: an old sshd against a
+    // new client (review w48-1).
+    if last.starts_with("Unable to negotiate with ") {
+        return Some(Handshake);
+    }
     None
+}
+
+/// Whether stderr says a session ssh HAD made was cut (the remote end
+/// closed it, a ServerAlive timeout, a broken pipe or reset mid-session):
+/// the one kind of 255 where the command may have run. A positive list, so
+/// a failure no rule names reads as "nothing ran" (reviews w42-1, w48-1).
+pub(crate) fn dropped_after_connect(stderr: &str) -> bool {
+    stderr.lines().map(str::trim).any(|l| {
+        (l.starts_with("Connection to ") && l.contains(" closed by remote host"))
+            || (l.starts_with("Timeout, server ") && l.ends_with("not responding."))
+            || l.starts_with("client_loop: send disconnect")
+            || l.starts_with("packet_write_wait:")
+            || (l.starts_with("Read from remote host") && l.contains("Connection reset"))
+            || l.ends_with("Broken pipe")
+    })
 }
 
 /// Whether stderr carries a dead-ControlMaster message anywhere.

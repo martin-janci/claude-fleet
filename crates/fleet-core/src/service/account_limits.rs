@@ -752,11 +752,17 @@ fn best_login(
             keep(l) && !crate::service::login_health::is_signed_out(&host, l.profile.as_deref())
         })
         .collect();
+    // A login with room is one whose account has not spent its daily limit
+    // either: a reading whose windows reset reads 0% (w31-2), and the start
+    // would still be refused on such an account (review w42-3).
     let least = |under: bool| {
         min_pick(
             kept.iter().filter_map(|l| {
                 let u = l.used_pct.unwrap_or(100.0);
-                (!under || l.used_pct.is_some_and(|u| u < pause_at)).then_some((u, l))
+                (!under
+                    || (l.used_pct.is_some_and(|u| u < pause_at)
+                        && !daily_spent(s, &l.account_uuid, now)))
+                .then_some((u, l))
             }),
             now,
         )
@@ -1376,6 +1382,25 @@ mod tests {
             login_with_headroom_for(&s, None, "mac", None, NOW).unwrap(),
             Some("work".into())
         );
+    }
+
+    /// Review w42-3: a login with room by its windows (a reading whose
+    /// windows reset reads 0%) whose account spent its daily limit is not
+    /// the freer login: the start would be refused there.
+    #[test]
+    fn a_measured_login_whose_daily_limit_is_spent_is_not_the_freer_one() {
+        let s = Store::open_in_memory().unwrap();
+        seed_usage(&s, "mac", None, "acct-full", 95.0, NOW);
+        seed_usage(&s, "mac", Some("spent"), "acct-spent", 0.0, NOW);
+        seed_usage(&s, "mac", Some("room"), "acct-room", 40.0, NOW);
+        let pick = |s: &Store| {
+            freer_login_for(s, None, "mac", "acct-full", NOW)
+                .unwrap()
+                .and_then(|l| l.profile)
+        };
+        assert_eq!(pick(&s).as_deref(), Some("spent"), "0% ranks first");
+        seed_daily_spend(&s, "acct-spent", 1.0, 2.0, NOW);
+        assert_eq!(pick(&s).as_deref(), Some("room"));
     }
 
     /// Step 4.4 server-side: a login past the line is refused with the

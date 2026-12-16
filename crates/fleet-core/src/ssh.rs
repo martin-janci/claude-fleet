@@ -2116,11 +2116,13 @@ impl SshExec for LocalExec {
 /// code; `None` for any other exit. Only for a REMOTE run: a local script
 /// may exit 255 itself.
 ///
-/// `E_SSH` ("nothing ran") only when ssh says it never got in (a connect
-/// failure, [`crate::ssh_diag::classify::connect_failure_kind`]). Any other
-/// 255, "Connection to h closed by remote host." or a ServerAlive timeout,
-/// dropped a session that may have run the command: `E_SSH_TIMEOUT`, which
-/// the clients word as "it may have gone through" (review w23-1).
+/// `E_SSH_TIMEOUT` ("it may have gone through", review w23-1) only when ssh
+/// says a session it had made dropped ("Connection to h closed by remote
+/// host.", a ServerAlive timeout, a broken pipe:
+/// [`crate::ssh_diag::classify::dropped_after_connect`]) and names no
+/// connect failure. Every other 255 (a refused or timed-out connect, a
+/// failed login, a bad ssh config, no common host-key algorithm) is
+/// `E_SSH`: nothing ran, and callers retry (reviews w42-1, w48-1).
 pub fn host_unreached(host: &str, out: &Output) -> Option<IpcError> {
     (out.status.code() == Some(255)).then(|| {
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -2129,13 +2131,15 @@ pub fn host_unreached(host: &str, out: &Output) -> Option<IpcError> {
         // opens with nor a login banner (review w06-3).
         let why = crate::ssh_diag::failure_line(out.status.code(), &stderr)
             .unwrap_or_else(|| stderr.trim().to_string());
-        if crate::ssh_diag::classify::connect_failure_kind(&stderr).is_some() {
-            IpcError::new(codes::E_SSH, format!("ssh to {host} failed: {why}"))
-        } else {
+        if crate::ssh_diag::classify::connect_failure_kind(&stderr).is_none()
+            && crate::ssh_diag::classify::dropped_after_connect(&stderr)
+        {
             IpcError::new(
                 codes::E_SSH_TIMEOUT,
                 format!("the connection to {host} dropped; the command may have run: {why}"),
             )
+        } else {
+            IpcError::new(codes::E_SSH, format!("ssh to {host} failed: {why}"))
         }
     })
 }
@@ -2285,6 +2289,30 @@ mod tests {
         let e = host_unreached("mac", &out("Connection to mac closed by remote host.\n")).unwrap();
         assert_eq!(e.code, codes::E_SSH_TIMEOUT, "{}", e.message);
         assert!(codes::may_have_run(&e.code));
+        for dropped in [
+            "Timeout, server mac not responding.",
+            "client_loop: send disconnect: Broken pipe",
+            "packet_write_wait: Connection to 10.0.0.9 port 22: Broken pipe",
+            "Read from remote host mac: Connection reset by peer",
+        ] {
+            let e = host_unreached("mac", &out(dropped)).unwrap();
+            assert_eq!(e.code, codes::E_SSH_TIMEOUT, "{dropped}");
+        }
+        // Reviews w42-1, w48-1: ssh never got in, so nothing ran.
+        for nothing_ran in [
+            "Connection timed out during banner exchange",
+            "Connection timed out during banner exchange\nConnection to 10.0.0.9 port 22 timed out",
+            "Received disconnect from 10.0.0.5 port 22:2: Too many authentication failures",
+            "Bad owner or permissions on /home/u/.ssh/config",
+            "/home/u/.ssh/config: line 3: Bad configuration option: foo",
+            "Unable to negotiate with 10.0.0.5 port 22: no matching host key type found. \
+             Their offer: ssh-rsa",
+            "/bin/sh: 1: exec: nc: not found",
+            "Connection reset by 10.0.0.5 port 22",
+        ] {
+            let e = host_unreached("mac", &out(nothing_ran)).unwrap();
+            assert_eq!(e.code, codes::E_SSH, "{nothing_ran}");
+        }
         assert!(host_unreached(
             "mac",
             &Output {

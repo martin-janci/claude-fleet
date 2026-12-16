@@ -290,7 +290,7 @@ async fn run_local_script(
 /// Validating `host_alias` / `tmux_name` is the caller's job — both callers
 /// do it (`crate::validate::host_alias` / `tmux_name_addressable`) before
 /// building the script this runs.
-async fn run_tmux_script(
+pub(super) async fn run_tmux_script(
     host_alias: &str,
     ssh: &dyn crate::ssh::SshExec,
     script: &str,
@@ -334,10 +334,14 @@ async fn run_tmux_script(
             ),
         ));
     }
-    // ssh exiting 255 without the typing mark never reached the host: a
-    // transport failure, not a tmux one, and nothing was typed.
+    // ssh exiting 255 without the typing mark: a transport failure, not a
+    // tmux one, and nothing was typed. The mark is the authority here, so
+    // the code is `E_SSH` whatever `host_unreached` read in ssh's words:
+    // callers retry it rather than report "may have been typed" (reviews
+    // r5-03-2, w48-2).
     if host_alias != "local" {
-        if let Some(e) = crate::ssh::host_unreached(host_alias, &out) {
+        if let Some(mut e) = crate::ssh::host_unreached(host_alias, &out) {
+            e.code = codes::E_SSH.to_string();
             return Err(e);
         }
     }
@@ -1399,7 +1403,9 @@ pub async fn capture_session_output(
     )
     .await
     {
-        Err(e) if e.code == codes::E_SSH => Err(e),
+        // Any transport failure: an unreached host is not "the pane is
+        // empty" (reviews w18-3, w48-1).
+        Err(e) if codes::is_transport_failure(&e.code) => Err(e),
         // tmux's own "no such session" (or no server): exit 1.
         Ok(out) if out.status.code() == Some(1) => Err(no_pane(&name, &host)),
         // There, and blank; or the probe could not tell.

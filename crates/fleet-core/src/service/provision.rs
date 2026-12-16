@@ -881,8 +881,10 @@ async fn provision_skills(
 /// `Ok(Some(warning))` is refreshed but degraded: the `ag` launcher did not
 /// install ([`provision_ag`]); the host is still marked provisioned.
 ///
+/// It rewrites each login profile's `.claude.json` (fleet's entry and the
+/// host's MCP servers, [`provision_profiles`]), never the host's own.
 /// Because it does not rewrite `~/.claude.json`, it cannot add or repair the
-/// MCP entry — including multi-user M1's `X-Fleet-Pane` header
+/// host's MCP entry — including multi-user M1's `X-Fleet-Pane` header
 /// ([`merge_mcp_entry`]) — yet it clears `provision_stale` for the host.
 /// That asymmetry is why [`fingerprint`] does not cover the MCP entry; read
 /// its doc comment before changing either.
@@ -929,10 +931,13 @@ pub async fn provision_content_only(
     // Fleet's entry in each login profile, with the stored token: after a
     // rotation that failed part way the profiles still hold the revoked
     // one, and a changed URL or header reaches them only here (reviews
-    // w33-3, w33-2). Only the entry: the host's `~/.claude.json` is not
-    // read. A host never fully provisioned has none to refresh.
+    // w33-3, w33-2). With the host's own MCP servers, as a full run's step
+    // 6 writes them: this is the retry a profile that run could not write
+    // is owed, so it redoes all of step 6 (review w42-4). The host's
+    // `~/.claude.json` is read for that (only when there is a profile),
+    // never written. A host never fully provisioned has none to refresh.
     let profiles_warning = if was_provisioned {
-        refresh_profile_entries(ssh, host, base, &token)
+        provision_profiles(ssh, host, base, &token, true)
             .await
             .unwrap_or_else(|e| Some(format!("login profiles: {}", e.message)))
     } else {
@@ -1548,7 +1553,8 @@ pub async fn provision_host_with_token(
         .flatten()
         .collect::<Vec<_>>();
     let warning = (!warning.is_empty()).then(|| warning.join("; "));
-    // Both warnings are KEPT; only the ag one is owed a retry.
+    // Every warning is KEPT; the ag and profile ones are owed a retry, the
+    // WSL one is not.
     mark_provisioned(store, host, warning.as_deref(), owed_retry);
     Ok(warning)
 }

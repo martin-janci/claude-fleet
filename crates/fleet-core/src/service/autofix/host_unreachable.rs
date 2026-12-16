@@ -6,6 +6,7 @@
 //! |----------------|---------------------------------------------|---------------------------------------|
 //! | agent_offline  | `E_AGENT_OFFLINE`                           | restart `fleet-agent` over SSH: Safe, automatic (needs an `ssh_alias`; none for an agent that never connected) |
 //! | agent_protocol | `E_AGENT_PROTOCOL`                          | none (the agent is connected; update it) |
+//! | agent_dropping | `E_AGENT_PROTOCOL` "ended mid-request"      | none (the agent crashes or the path resets it) |
 //! | dns            | ssh "Could not resolve hostname"            | none                                  |
 //! | timeout        | `E_SSH_TIMEOUT`, ssh "connect to host …"    | none                                  |
 //! | refused        | ssh "Connection refused"                    | none                                  |
