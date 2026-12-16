@@ -53,7 +53,8 @@
 //!
 //! No caller asks for a write directly (the toggle is `work_admin`, master
 //! only, and a per-host token can do neither). A write is queued at three
-//! moments: the PR probe sees the PR's signals change; a person links or
+//! moments (and a fourth, a task promoted to a ticket, for its sessions'
+//! PRs): the PR probe sees the PR's signals change; a person links or
 //! confirms work on a session that already has a PR ([`on_session_pr`],
 //! from `work_link`, and after the sync binds a bare key to its item); and
 //! the admin turns `write_back.pr_remote_link` on ([`on_enabled`], for every
@@ -540,6 +541,21 @@ async fn created(
             }
             _ => false,
         };
+        // The task's sessions' PRs go onto the new ticket (review w29-7):
+        // none of the three moments that queue a PR link is a promotion,
+        // and a merged PR's signals never change again. Best-effort; the
+        // usual checks (the setting, the org, the link's source) apply.
+        if done {
+            for (session_id, url) in item_id
+                .map(|i| s.pr_sessions_linked_to_item(i))
+                .transpose()?
+                .unwrap_or_default()
+            {
+                if let Err(e) = on_pr(&s, session_id, &url) {
+                    tracing::debug!(session = session_id, error = %e.message, "[write-back] PR link not queued on promotion");
+                }
+            }
+        }
         s.emit_comment_write(&w.url)?;
         Ok(done)
     });

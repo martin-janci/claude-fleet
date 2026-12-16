@@ -435,6 +435,22 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// [`Self::pr_sessions_linked_to_tracker`] for one item: the live
+    /// sessions with a PR and a confirmed link to it (review w29-7, a task
+    /// just promoted to a ticket).
+    pub fn pr_sessions_linked_to_item(&self, item_id: i64) -> Result<Vec<(i64, String)>, IpcError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT s.id, s.pr_url FROM sessions s \
+               JOIN participants p ON p.session_id = s.id \
+               JOIN work_links l ON l.participant_id = p.id \
+             WHERE s.pr_url IS NOT NULL AND l.ended_at IS NULL \
+               AND l.state = 'confirmed' AND l.item_id = ?1 \
+             ORDER BY s.id",
+        )?;
+        let rows = stmt.query_map([item_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// Writes a tracker has given up on (`fleet_health`'s `write_failures`).
     pub fn tracker_write_failures(&self, tracker_id: i64) -> Result<u64, IpcError> {
         let n: i64 = self.conn.query_row(

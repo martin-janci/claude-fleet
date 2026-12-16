@@ -290,6 +290,24 @@ pub fn name_session_work_as(
         .ok_or_else(|| orgs::not_found("session", sid))
 }
 
+/// Refuse to change a task while its promotion waits (review w29-2): the
+/// create sends the title, notes and parent read when Promote was pressed,
+/// and the read-back then writes them over the task, so an edit made
+/// meanwhile was lost and a new parent ignored.
+fn refuse_while_promoting(s: &Store, item: &WorkItemRow) -> Result<(), IpcError> {
+    match s.promotion_of(item.id)? {
+        Some(w) if w.state == "pending" => Err(IpcError::new(
+            codes::E_INVALID_STATE,
+            format!(
+                "{} is being created at its tracker; change it once it is the ticket \
+                 (or its promotion failed)",
+                item.key.as_deref().unwrap_or("this task")
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// `work_link { action: name, item_id, title }`: rename a LOCAL item.
 /// A tracker's ticket the caller can see is refused with `E_INVALID`; an
 /// item outside the scope answers as an unknown id.
@@ -318,6 +336,7 @@ pub fn rename_local_item(
     if !local_item_visible(&s, scope, id)? {
         return Err(orgs::not_found("work item", id));
     }
+    refuse_while_promoting(&s, &item)?;
     s.rename_local_work_item(id, &title)?
         .ok_or_else(|| orgs::not_found("work item", id))
 }
@@ -384,6 +403,7 @@ pub fn edit_local_item(
     if !local_item_visible(&s, scope, id)? {
         return Err(orgs::not_found("work item", id));
     }
+    refuse_while_promoting(&s, &item)?;
     if args.estimate.is_none() && args.estimate_unit.is_some() && item.estimate.is_none() {
         return Err(IpcError::new(
             codes::E_INVALID,
@@ -456,6 +476,7 @@ pub fn set_parent(
     if !local_item_visible(&s, scope, id)? {
         return Err(orgs::not_found("work item", id));
     }
+    refuse_while_promoting(&s, &item)?;
     if let Some(p) = parent {
         // This is the org boundary, not a privacy fence: it asks whether the
         // PARENT ITEM exists for this caller, as `create_task`'s does, and an

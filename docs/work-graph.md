@@ -790,8 +790,10 @@ behind a confirm):
   the Asana workspace, assigned to the tracker's account so it shows in its
   views.
 - **What is sent**: the title and the description, signed `— <your name> via
-  fleet`. Assignees, due dates, priority, labels and estimates stay in fleet
-  for now.
+  fleet`. The task's due date, priority, labels, estimate and assignees are
+  not set as the ticket's fields: they are written into the description
+  (a `From fleet:` block), and once the task is the ticket its fields are
+  the tracker's, which start empty.
 - **The task becomes the ticket.** Once the tracker answers, the same task
   is that ticket — its new key (`ABC-7`, `ENG-12`, `acme/api#40`; an Asana
   task draws its tracker's display key), its tracker's status — and its sessions, comments,

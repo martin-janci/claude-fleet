@@ -215,16 +215,16 @@ async fn read_extras(
     plan: &crate::service::trackers::tickets::StartPlan,
     net: &TrackerNet,
 ) -> Option<(Vec<TrackerAttachment>, Vec<TrackerComment>)> {
-    let (item, t, cred, hidden) = {
+    // Every tracker comment, the ones fleet posted for a person included
+    // (review w29-4): the task page hides those because it shows each as
+    // fleet's own, but the brief has no fleet copy, so hidden here they
+    // were simply gone.
+    let (item, t, cred) = {
         let s = lock(store).ok()?;
         let item = s.get_work_item(plan.item_id?).ok()??;
         let t = s.get_tracker(item.tracker_id?).ok()??;
-        let hidden = match outbox_key(&item) {
-            Some(k) => s.posted_comment_ids(t.id, &k, item.id).ok()?,
-            None => Default::default(),
-        };
         let cred = s.resolve_tracker_credential(t.id).ok()?;
-        (item, t, cred, hidden)
+        (item, t, cred)
     };
     let caps = trackers::provider_caps(&t);
     if !caps.comments && !caps.attachments {
@@ -252,9 +252,6 @@ async fn read_extras(
             .comments(&r, BRIEF_COMMENTS_MAX)
             .await
             .unwrap_or_default()
-            .into_iter()
-            .filter(|c| !hidden.contains(&c.id))
-            .collect()
     } else {
         Vec::new()
     };
