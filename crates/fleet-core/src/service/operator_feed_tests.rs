@@ -102,6 +102,18 @@ fn each_reported_kind_is_classified_and_the_rest_are_not() {
     );
     assert_eq!(classify("auto_restored", None), Some(What::AutoRestored));
     assert_eq!(
+        classify("auto_restored", Some("process_died")),
+        Some(What::AutoRestored)
+    );
+    // r04-7: back, but its turn was cut off: Control hears it.
+    let cut = classify("auto_restored", Some("process_died mid_turn")).unwrap();
+    assert_eq!(cut, What::AutoRestoredCut);
+    assert!(cut.needs_control());
+    // r04-2: a signed-out login waits on a person.
+    let w = classify("auto_restore_deferred", Some("signed_out")).unwrap();
+    assert_eq!(w, What::RestoreWaits("signed_out".into()));
+    assert!(w.needs_control());
+    assert_eq!(
         classify("auto_restore_skipped", Some("budget_spent")),
         Some(What::NotRestorable)
     );

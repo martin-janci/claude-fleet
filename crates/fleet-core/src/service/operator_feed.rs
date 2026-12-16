@@ -143,6 +143,10 @@ pub enum What {
     /// (review w82-2): a routine line, not a call to propose a Restore.
     LostComingBack(String),
     AutoRestored,
+    /// Brought back automatically, but a turn was running when its process
+    /// died: it now sits idle with that turn cut off (r04-7), which reads as
+    /// finished unless someone says otherwise.
+    AutoRestoredCut,
     /// The automatic restore gave up (the budget is spent, the row cannot
     /// be resumed): a person's Restore is what is left.
     NotRestorable,
@@ -172,7 +176,7 @@ impl What {
             What::Blocked => "blocked",
             What::Failed(_) => "failed",
             What::Lost(_) | What::LostComingBack(_) => "lost",
-            What::AutoRestored => "restored",
+            What::AutoRestored | What::AutoRestoredCut => "restored",
             What::NotRestorable => "not_restorable",
             What::RestoreRetrying => "restore_retrying",
             What::RestoreWaits(_) => "restore_waits",
@@ -193,12 +197,17 @@ impl What {
             | What::LostComingBack(_)
             | What::Merged
             | What::AccountSwitch(true) => false,
-            // A daily limit resets by itself; a forbidden account does not.
-            What::RestoreWaits(w) => w == crate::service::auto_restore::DEFER_FORBIDDEN,
+            // A daily limit resets by itself; a forbidden account and a
+            // signed-out login wait on a person.
+            What::RestoreWaits(w) => {
+                w == crate::service::auto_restore::DEFER_FORBIDDEN
+                    || w == crate::service::auto_restore::DEFER_SIGNED_OUT
+            }
             What::Blocked
             | What::Failed(_)
             | What::Lost(_)
             | What::NotRestorable
+            | What::AutoRestoredCut
             | What::CiFailing
             | What::AccountSwitch(false) => true,
         }
@@ -219,6 +228,10 @@ impl What {
                 crate::service::auto_restore::reason_words(r)
             ),
             What::AutoRestored => "was brought back automatically".into(),
+            What::AutoRestoredCut => "was brought back automatically, but its process died \
+                                      mid-turn: it waits, idle, with that turn cut off (it did \
+                                      not finish)"
+                .into(),
             What::NotRestorable => {
                 "could not be brought back automatically; it needs a Restore".into()
             }
@@ -227,6 +240,11 @@ impl What {
             }
             What::RestoreWaits(w) if w == crate::service::auto_restore::DEFER_FORBIDDEN => {
                 "is lost and is not brought back: its project forbids its account".into()
+            }
+            What::RestoreWaits(w) if w == crate::service::auto_restore::DEFER_SIGNED_OUT => {
+                "is lost and is not brought back yet: its login is signed out on its host; \
+                 sign that login in (or switch the session's login) and fleet restores it"
+                    .into()
             }
             What::RestoreWaits(_) => {
                 "is lost and waits for its account's daily limit to reset".into()
@@ -259,8 +277,8 @@ fn head_word(detail: Option<&str>) -> Option<String> {
 /// does not report.
 pub fn classify(kind: &str, detail: Option<&str>) -> Option<What> {
     use crate::service::auto_restore::{
-        DEFER_DAILY_LIMIT, DEFER_FORBIDDEN, EVENT_DEFERRED, EVENT_FAILED, EVENT_RESTORED,
-        EVENT_SKIPPED,
+        DEFER_DAILY_LIMIT, DEFER_FORBIDDEN, DEFER_SIGNED_OUT, EVENT_DEFERRED, EVENT_FAILED,
+        EVENT_RESTORED, EVENT_SKIPPED, RESTORED_MID_TURN,
     };
     Some(match kind {
         "turn_done" | "task_done" => What::Finished,
@@ -273,12 +291,19 @@ pub fn classify(kind: &str, detail: Option<&str>) -> Option<What> {
         }
         "lost" => What::Lost(detail.unwrap_or("missing").to_string()),
         LOST_COMING_BACK => What::LostComingBack(detail.unwrap_or("missing").to_string()),
+        k if k == EVENT_RESTORED
+            && detail.is_some_and(|d| d.split(' ').any(|w| w == RESTORED_MID_TURN)) =>
+        {
+            What::AutoRestoredCut
+        }
         k if k == EVENT_RESTORED => What::AutoRestored,
         k if k == EVENT_FAILED => What::RestoreRetrying,
         k if k == EVENT_SKIPPED => What::NotRestorable,
         // The load deferrals clear by themselves and are not reported.
         k if k == EVENT_DEFERRED => match head_word(detail) {
-            Some(w) if w == DEFER_FORBIDDEN || w == DEFER_DAILY_LIMIT => What::RestoreWaits(w),
+            Some(w) if w == DEFER_FORBIDDEN || w == DEFER_DAILY_LIMIT || w == DEFER_SIGNED_OUT => {
+                What::RestoreWaits(w)
+            }
             _ => return None,
         },
         k if k == crate::service::account_switch::EVENT_SWITCHED => What::AccountSwitch(true),

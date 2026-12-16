@@ -2157,6 +2157,11 @@ impl ClaudeLaunch {
     }
 }
 
+/// The exit codes of a `cl` the host killed (128 + SIGABRT, SIGBUS,
+/// SIGKILL, SIGSEGV), as a `case` pattern: [`pane_command_with`] ends the
+/// pane on them rather than launching again.
+pub const KILLED_EXIT_CODES: &str = "134|135|137|139";
+
 /// [`pane_command_for`] with launch options: every `cl` in the chain gets
 /// the same `--model` / `--effort`, so which branch runs makes no difference.
 pub fn pane_command_with(
@@ -2171,15 +2176,25 @@ pub fn pane_command_with(
         launch.flags()
     );
     let profile = launch.profile_prefix();
+    // A first `cl` the host KILLED (the OOM killer, a crash: SIGABRT,
+    // SIGBUS, SIGKILL, SIGSEGV) ends the pane instead of falling through
+    // to the next `cl`: that relaunch would run straight into the shortage
+    // that killed it, past every bound auto-restore keeps, and could open
+    // a blank conversation where the old one was (autofix rounds r04-1 /
+    // r02-1). With the pane gone reconcile records the loss and
+    // auto-restore resumes the conversation, with its grace, load check,
+    // budget and timeline event. A person's own exit (0, or Ctrl-C's 130)
+    // still falls through as before.
+    let died = format!("rc=$?; case $rc in {KILLED_EXIT_CODES}) exit $rc;; esac;");
     match claude_session_id {
         Some(id) => {
             let id = crate::shell::quote(id);
             format!(
-                "{VOICE_PATH_PREFIX}{profile}{CL_FALLBACK} cl --resume {id} {name} 2>/dev/null || cl --session-id {id} {name} || cl {name}; {tail}"
+                "{VOICE_PATH_PREFIX}{profile}{CL_FALLBACK} cl --resume {id} {name} 2>/dev/null || {{ {died} cl --session-id {id} {name} || cl {name}; }}; {tail}"
             )
         }
         None => format!(
-            "{VOICE_PATH_PREFIX}{profile}{CL_FALLBACK} cl --continue {name} || cl {name}; {tail}"
+            "{VOICE_PATH_PREFIX}{profile}{CL_FALLBACK} cl --continue {name} || {{ {died} cl {name}; }}; {tail}"
         ),
     }
 }
@@ -2818,10 +2833,51 @@ mod tests {
         // doesn't accidentally use `||` and resurrect the "session dies on
         // /exit" bug.
         assert!(
-            cmd.contains("cl --continue --name 'dev-x' || cl --name 'dev-x';"),
+            cmd.contains("cl --continue --name 'dev-x' || {"),
             "got: {cmd}"
         );
+        assert!(cmd.contains(" cl --name 'dev-x'; };"), "got: {cmd}");
         assert!(cmd.contains("exec ${SHELL:-/bin/zsh}"), "got: {cmd}");
+    }
+
+    /// r04-1: a `cl` the host killed ends the pane (reconcile records the
+    /// loss, auto-restore resumes it within its bounds) instead of the
+    /// chain launching again into whatever killed it; a person's own exit,
+    /// or a resume that refused, still falls through. Real `sh`, fake `cl`.
+    #[test]
+    fn a_killed_claude_ends_the_pane_instead_of_relaunching() {
+        let cmd = pane_command_with(Some("sid-1"), "dev-x", &ClaudeLaunch::default());
+        let chain = cmd
+            .split_once("cl --resume")
+            .map(|(_, rest)| format!("cl --resume{rest}"))
+            .unwrap()
+            .replace("exec ${SHELL:-/bin/zsh} -l", "echo SHELL");
+        let run = |first_rc: i32| {
+            let script = format!(
+                "n=0; cl() {{ n=$((n+1)); echo \"cl $n $1\"; if [ $n -eq 1 ]; then return {first_rc}; fi; return 0; }}; {chain}"
+            );
+            let out = std::process::Command::new("sh")
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+            (
+                String::from_utf8_lossy(&out.stdout).trim().to_string(),
+                out.status.code(),
+            )
+        };
+        for killed in [134, 135, 137, 139] {
+            let (out, code) = run(killed);
+            assert_eq!(out, "cl 1 --resume", "{killed}");
+            assert_eq!(code, Some(killed));
+        }
+        // Resume refused, or Ctrl-C: the next `cl` runs, then the shell.
+        for rc in [1, 130] {
+            let (out, code) = run(rc);
+            assert_eq!(out, "cl 1 --resume\ncl 2 --session-id\nSHELL", "{rc}");
+            assert_eq!(code, Some(0));
+        }
+        // A person's own exit: straight to the shell.
+        assert_eq!(run(0).0, "cl 1 --resume\nSHELL");
     }
 
     #[test]
