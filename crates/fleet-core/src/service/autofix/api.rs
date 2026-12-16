@@ -3,6 +3,7 @@
 //! same thing.
 
 use super::apply::{auto_next_at_of, body_of};
+use super::FixPlan;
 use super::{ClientAction, Fix};
 use crate::ipc_error::{codes, IpcError};
 use crate::store::{AutofixRow, Store};
@@ -76,10 +77,26 @@ impl From<&AutofixRow> for FindingView {
                 .map(|b| b.evidence.clone())
                 .unwrap_or_default(),
             action: body.as_ref().and_then(|b| b.action.clone()),
-            fix: body.and_then(|b| b.fix),
+            fix: body.and_then(|b| b.fix).and_then(on_the_wire),
             auto_runs: None,
             auto_next_at: None,
         }
+    }
+}
+
+/// PURE: a fix as clients are shown it. Apply goes by the finding's id
+/// and reads the stored plan, so no client acts on `plan`; but a desktop
+/// built before `ai_recreate` decodes it into its own closed enum, and one
+/// unknown op fails its whole list (r17-4): it travels as `recreate`. A
+/// plan this build cannot read offers no Fix at all (r17-5).
+fn on_the_wire(mut fix: super::Fix) -> Option<super::Fix> {
+    match fix.plan {
+        FixPlan::Unknown => None,
+        FixPlan::AiRecreate { session_id, .. } => {
+            fix.plan = FixPlan::Recreate { session_id };
+            Some(fix)
+        }
+        _ => Some(fix),
     }
 }
 
@@ -217,6 +234,30 @@ mod tests {
             dismiss(&s, 999, None, 10).unwrap_err().code,
             codes::E_NOTFOUND
         );
+    }
+
+    #[test]
+    fn an_ai_restart_travels_as_a_recreate_and_an_unknown_plan_offers_no_fix() {
+        let fix = |plan| crate::service::autofix::Fix {
+            summary: "s".into(),
+            changes: vec![],
+            safety: crate::service::autofix::Safety::NeedsApproval,
+            reversible: false,
+            auto: false,
+            plan,
+        };
+        let ai = on_the_wire(fix(FixPlan::AiRecreate {
+            session_id: 4,
+            turn_seq: 2,
+            run_id: 9,
+        }))
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&ai.plan).unwrap(),
+            serde_json::json!({"op": "recreate", "session_id": 4})
+        );
+        assert!(on_the_wire(fix(FixPlan::Unknown)).is_none());
+        assert!(on_the_wire(fix(FixPlan::BindOperator)).is_some());
     }
 
     #[test]

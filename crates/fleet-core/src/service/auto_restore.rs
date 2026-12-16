@@ -48,8 +48,10 @@
 //! the budget a later loss needs (2026-10-16: `budget_spent` across a whole
 //! host after two storms). Only the latest restore is given back, so a
 //! host that keeps dropping its tmux server still runs out. Once
-//! `budget_spent` is written the episode is a person's: the rolling window
-//! does not hand fleet new tries on it. A failed attempt waits
+//! `budget_spent` is written it is written once; when this loss's OWN
+//! restores failed `max_attempts` times the episode is a person's, while a
+//! budget spent by earlier restores that worked lets the rolling window
+//! hand fleet a try again (r12-2). A failed attempt waits
 //! [`retry_backoff`] (2 min, doubling, at most 30) before the next, so one
 //! passing fault does not spend the budget a tick apart. A session whose
 //! login is signed out on its host waits ([`DEFER_SIGNED_OUT`]) rather than

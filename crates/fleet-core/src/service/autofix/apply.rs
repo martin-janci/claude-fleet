@@ -300,6 +300,10 @@ pub trait FixExec: Send + Sync {
         tmux_name: &str,
     ) -> Result<PressEnterOutcome, IpcError>;
     async fn recreate(&self, session_id: i64) -> Result<(), IpcError>;
+    /// Whether a person is attached to the pane (or the probe cannot tell).
+    async fn attached(&self, _host: &str, _tmux_name: &str) -> Result<bool, IpcError> {
+        Ok(false)
+    }
     /// Resume the session under `profile` (`""` = the host's own login):
     /// `restart_session { profile }`.
     async fn switch_login(
@@ -422,6 +426,10 @@ impl FixExec for SshFixExec<'_> {
         tmux_name: &str,
     ) -> Result<PressEnterOutcome, IpcError> {
         crate::service::playbooks::press_enter_on(self.ssh.as_ref(), host, tmux_name).await
+    }
+
+    async fn attached(&self, host: &str, tmux_name: &str) -> Result<bool, IpcError> {
+        crate::service::playbooks::pane_attached_on(self.ssh.as_ref(), host, tmux_name).await
     }
 
     async fn accept_trust(
@@ -657,6 +665,9 @@ fn ai_triage_of(
     sessions
         .iter()
         .filter(|r| ai_stuck(r))
+        // The answer came from the screen: an org that withdrew its
+        // consent since is not shown it (r16-3).
+        .filter(|r| crate::service::decide::consents(s, Feature::StuckTriage, r.org_id))
         .filter_map(|r| {
             crate::service::decide::stuck_triage::answer_for(s, r.id, r.turn_seq)
                 .ok()
@@ -802,6 +813,19 @@ async fn execute(store: &Mutex<Store>, exec: &dyn FixExec, plan: &FixPlan) -> Re
                 return Err(refused(
                     codes::E_INVALID,
                     "that session is running a turn again, so it was not restarted",
+                ));
+            }
+            // A person looking at the pane would have it torn down under
+            // them, and is likely already on it (r16-4).
+            if exec
+                .attached(&row.host_alias, &row.tmux_name)
+                .await
+                .map_err(Stop::Failed)?
+            {
+                return Err(refused(
+                    codes::E_INVALID,
+                    "someone is attached to that session, so it was not restarted; \
+                     restart it there, or apply again once they detach",
                 ));
             }
             exec.recreate(*session_id).await.map_err(Stop::Failed)
@@ -1041,7 +1065,14 @@ async fn apply_with(
         Err(Stop::Refused(e)) => {
             // Nothing was done, so nothing was tried: the attempt goes
             // back and the row is as it was, with why.
-            s.refuse_autofix_attempt(id, &row.state, &e.message)?;
+            // The caller hears why (r17-1): an OK answer read as "applied".
+            s.refuse_autofix_attempt_keeping(
+                id,
+                &row.state,
+                row.last_error.as_deref(),
+                &e.message,
+            )?;
+            return Err(e);
         }
         Err(Stop::Failed(e)) => {
             // Only a row still `verifying` fails: one a person dismissed, or
@@ -1070,18 +1101,19 @@ async fn apply_with(
                 &judge_of(&cx, &retire),
                 now,
             )?;
-            // A fix the decision model proposed: tell its run how it went
-            // (a cleared finding confirms it; the rest waits for a pass).
-            if let FixPlan::AiRecreate { run_id, .. } = &fix.plan {
-                if s.autofix_finding(id)?.is_some_and(|r| r.state == "cleared") {
-                    let _ =
-                        crate::service::decide::stuck_triage::record_fix(&s, *run_id, true, now);
-                }
-            }
+            // A fix the decision model proposed is judged on the session's
+            // next turn (`stuck_triage::follow_up`), not here: a restart
+            // clears the stuck read, so this re-scan always looks fixed
+            // (r16-1).
+            //
             // The episode ended while the fix ran (a pass missed the state
             // once) and the re-scan opened it again: that live row is the
-            // answer, not the closed one.
+            // answer, not the closed one, and the closed one was never
+            // fixed, so it is retired rather than listed as fixed (r17-3).
             if let Some(live) = s.live_autofix_finding_of(&row.kind, &row.subject)? {
+                if live.id != id && s.autofix_finding(id)?.is_some_and(|r| r.state == "cleared") {
+                    s.set_autofix_state(id, "retired", None, now)?;
+                }
                 return Ok(live);
             }
         }
@@ -1176,6 +1208,14 @@ mod tests {
         }
     }
 
+    /// r17-1: a refused apply answers its reason; the row is as it was.
+    fn refused_row(store: &Mutex<Store>, id: i64, r: Result<AutofixRow, IpcError>) -> AutofixRow {
+        let e = r.expect_err("a refusal answers an error");
+        let row = store.lock().unwrap().autofix_finding(id).unwrap().unwrap();
+        assert_eq!(row.last_error.as_deref(), Some(e.message.as_str()), "{e:?}");
+        row
+    }
+
     type Hook<'a> = Box<dyn Fn() + Send + Sync + 'a>;
 
     #[derive(Default)]
@@ -1201,6 +1241,9 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl FixExec for FakeExec<'_> {
+        async fn attached(&self, _host: &str, _tmux: &str) -> Result<bool, IpcError> {
+            Ok(self.attached)
+        }
         async fn provision_content(&self, _host: &str) -> Result<(), IpcError> {
             self.provisions.fetch_add(1, Ordering::SeqCst);
             if let Some(during) = &self.during {
@@ -1540,9 +1583,11 @@ mod tests {
             attached: true,
             ..Default::default()
         };
-        let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there)
-            .await
-            .unwrap();
+        let row = refused_row(
+            &store,
+            id,
+            apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there).await,
+        );
         assert_eq!(
             (row.state.as_str(), row.attempts),
             ("open", 0),
@@ -1560,9 +1605,11 @@ mod tests {
             .set_controller("h1", "work-1")
             .unwrap();
         let exec = FakeExec::default();
-        let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there)
-            .await
-            .unwrap();
+        let row = refused_row(
+            &store,
+            id,
+            apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there).await,
+        );
         assert_eq!(exec.presses.load(Ordering::SeqCst), 0);
         assert_eq!(
             (row.state.as_str(), row.attempts),
@@ -1580,9 +1627,11 @@ mod tests {
             .unwrap()
             .set_session_stuck_for_test(sid, Some("press_enter"), None);
         let exec = FakeExec::default();
-        let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there)
-            .await
-            .unwrap();
+        let row = refused_row(
+            &store,
+            id,
+            apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there).await,
+        );
         assert_eq!(exec.presses.load(Ordering::SeqCst), 0);
         assert_eq!(
             (row.state.as_str(), row.attempts),
@@ -1607,9 +1656,11 @@ mod tests {
                 .any(|r| r.id == sid && r.tmux_name == "work-2"));
         }
         let exec = FakeExec::default();
-        let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there)
-            .await
-            .unwrap();
+        let row = refused_row(
+            &store,
+            id,
+            apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there).await,
+        );
         assert_eq!(exec.presses.load(Ordering::SeqCst), 0);
         assert_eq!(
             (row.state.as_str(), row.attempts),
@@ -1666,9 +1717,11 @@ mod tests {
             .unwrap()
             .set_session_stuck_for_test(sid, None, None);
         let exec = FakeExec::default();
-        let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &|_| Ok(vec![]))
-            .await
-            .unwrap();
+        let row = refused_row(
+            &store,
+            id,
+            apply_with(&store, &exec, id, &test_actor(), 20, false, &|_| Ok(vec![])).await,
+        );
         assert!(exec.switches.lock().unwrap().is_empty());
         assert_eq!(
             (row.state.as_str(), row.attempts),
@@ -1686,9 +1739,11 @@ mod tests {
             .set_controller("h1", "work-1")
             .unwrap();
         let exec = FakeExec::default();
-        let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &|_| Ok(vec![]))
-            .await
-            .unwrap();
+        let row = refused_row(
+            &store,
+            id,
+            apply_with(&store, &exec, id, &test_actor(), 20, false, &|_| Ok(vec![])).await,
+        );
         assert!(exec.switches.lock().unwrap().is_empty());
         assert_eq!(
             (row.state.as_str(), row.attempts),
@@ -1732,9 +1787,11 @@ mod tests {
     async fn an_agent_that_came_back_is_not_restarted() {
         let (store, id) = agent_down_seed(true);
         let exec = FakeExec::default();
-        let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &|_| Ok(vec![]))
-            .await
-            .unwrap();
+        let row = refused_row(
+            &store,
+            id,
+            apply_with(&store, &exec, id, &test_actor(), 20, false, &|_| Ok(vec![])).await,
+        );
         assert!(exec.switches.lock().unwrap().is_empty());
         assert_eq!(
             (row.state.as_str(), row.attempts),
@@ -1785,9 +1842,11 @@ mod tests {
             .unwrap()
             .set_session_stuck_for_test(sid, Some("oom"), Some("working"));
         let exec = FakeExec::default();
-        let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there)
-            .await
-            .unwrap();
+        let row = refused_row(
+            &store,
+            id,
+            apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there).await,
+        );
         assert_eq!(exec.recreates.load(Ordering::SeqCst), 0);
         assert_eq!(
             (row.state.as_str(), row.attempts),
@@ -2671,9 +2730,11 @@ mod tests {
     async fn a_refused_fix_spends_no_attempt_and_is_never_listed_as_fixed() {
         let (store, id) = agent_down_seed(true);
         let exec = FakeExec::default();
-        let row = apply_with(&store, &exec, id, &Actor::auto(), 20, true, &|_| Ok(vec![]))
-            .await
-            .unwrap();
+        let row = refused_row(
+            &store,
+            id,
+            apply_with(&store, &exec, id, &Actor::auto(), 20, true, &|_| Ok(vec![])).await,
+        );
         assert_eq!((row.state.as_str(), row.attempts), ("open", 0));
         assert!(row.last_error.unwrap().contains("answers again"));
         let s = store.lock().unwrap();
@@ -2711,11 +2772,14 @@ mod tests {
             attached: true,
             ..Default::default()
         };
-        let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there)
+        let e = apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there)
             .await
-            .unwrap();
+            .unwrap_err();
+        assert!(e.message.contains("attached"), "{e:?}");
+        let row = store.lock().unwrap().autofix_finding(id).unwrap().unwrap();
         assert_eq!((row.state.as_str(), row.attempts), ("apply_failed", 1));
-        assert!(row.last_error.unwrap().contains("attached"));
+        // The failure's own reason stays: a refusal is not a failure (r17-1).
+        assert_eq!(row.last_error.as_deref(), Some("boom"));
     }
 
     /// r01-5: after a hub restart the MCP-entry detector has no reading of a
@@ -2867,9 +2931,11 @@ mod tests {
             .execute("UPDATE sessions SET turn_seq = 3 WHERE id = ?1", [sid])
             .unwrap();
         let exec = FakeExec::default();
-        let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there)
-            .await
-            .unwrap();
+        let row = refused_row(
+            &store,
+            id,
+            apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there).await,
+        );
         assert_eq!(exec.recreates.load(Ordering::SeqCst), 0);
         assert_eq!((row.state.as_str(), row.attempts), ("open", 0));
         assert!(row.last_error.unwrap().contains("moved on"));
@@ -2883,8 +2949,23 @@ mod tests {
         let exec = FakeExec::default();
         apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there)
             .await
-            .unwrap();
+            .unwrap_err();
         assert_eq!(exec.recreates.load(Ordering::SeqCst), 0);
+        // r16-4: someone attached to the pane: not torn down under them.
+        let (store, id, sid) = stuck_seed("reconnect", plan);
+        ai_stuck_row(&store, sid);
+        let exec = FakeExec {
+            attached: true,
+            ..Default::default()
+        };
+        let row = refused_row(
+            &store,
+            id,
+            apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there).await,
+        );
+        assert_eq!(exec.recreates.load(Ordering::SeqCst), 0);
+        assert_eq!(row.attempts, 0);
+        assert!(row.last_error.unwrap().contains("attached"));
     }
 
     /// r05-3: Control's own operator session is never the registered
@@ -2904,9 +2985,11 @@ mod tests {
             make_operator(&store);
             assert!(store.lock().unwrap().get_controller().unwrap().is_none());
             let exec = FakeExec::default();
-            let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there)
-                .await
-                .unwrap();
+            let row = refused_row(
+                &store,
+                id,
+                apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there).await,
+            );
             let sent = exec.presses.load(Ordering::SeqCst)
                 + exec.trusts.load(Ordering::SeqCst)
                 + exec.recreates.load(Ordering::SeqCst)
@@ -2951,9 +3034,11 @@ mod tests {
             .execute("UPDATE hosts SET ssh_alias = NULL WHERE alias = 'h1'", [])
             .unwrap();
         let exec = FakeExec::default();
-        let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &|_| Ok(vec![]))
-            .await
-            .unwrap();
+        let row = refused_row(
+            &store,
+            id,
+            apply_with(&store, &exec, id, &test_actor(), 20, false, &|_| Ok(vec![])).await,
+        );
         assert!(exec.switches.lock().unwrap().is_empty());
         assert_eq!((row.state.as_str(), row.attempts), ("open", 0));
         assert!(row.last_error.unwrap().contains("no SSH alias"));
@@ -2968,9 +3053,11 @@ mod tests {
             connected: true,
             ..Default::default()
         };
-        let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &|_| Ok(vec![]))
-            .await
-            .unwrap();
+        let row = refused_row(
+            &store,
+            id,
+            apply_with(&store, &exec, id, &test_actor(), 20, false, &|_| Ok(vec![])).await,
+        );
         assert!(exec.switches.lock().unwrap().is_empty());
         assert_eq!((row.state.as_str(), row.attempts), ("open", 0));
         assert!(row.last_error.unwrap().contains("answers again"));
@@ -2989,9 +3076,11 @@ mod tests {
             .set_controller("h1", "work-1")
             .unwrap();
         let exec = FakeExec::default();
-        let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there)
-            .await
-            .unwrap();
+        let row = refused_row(
+            &store,
+            id,
+            apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there).await,
+        );
         assert_eq!(exec.recreates.load(Ordering::SeqCst), 0);
         assert_eq!((row.state.as_str(), row.attempts), ("open", 0));
         assert!(row.last_error.unwrap().contains("Control"));
@@ -3007,9 +3096,11 @@ mod tests {
                 .unwrap();
         }
         let exec = FakeExec::default();
-        let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there)
-            .await
-            .unwrap();
+        let row = refused_row(
+            &store,
+            id,
+            apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there).await,
+        );
         assert!(exec.switches.lock().unwrap().is_empty());
         assert_eq!((row.state.as_str(), row.attempts), ("open", 0));
         assert!(row.last_error.unwrap().contains("not restarted"));
@@ -3022,9 +3113,11 @@ mod tests {
             attached: true,
             ..Default::default()
         };
-        let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there)
-            .await
-            .unwrap();
+        let row = refused_row(
+            &store,
+            id,
+            apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there).await,
+        );
         // The trust path was asked (it is what reads the pane and finds
         // someone attached); a bare Enter never was.
         assert_eq!(exec.trusts.load(Ordering::SeqCst), 1);
@@ -3038,9 +3131,11 @@ mod tests {
         let (store, id, sid) = stuck_seed("reconnect", press_plan("reconnect"));
         store.lock().unwrap().delete_session(sid).unwrap();
         let exec = FakeExec::default();
-        let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there)
-            .await
-            .unwrap();
+        let row = refused_row(
+            &store,
+            id,
+            apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there).await,
+        );
         assert_eq!(exec.presses.load(Ordering::SeqCst), 0);
         assert_eq!((row.state.as_str(), row.attempts), ("open", 0));
         assert!(row.last_error.unwrap().contains("no session"));
@@ -3090,9 +3185,11 @@ mod tests {
         let (store, id) = agent_down_seed(false);
         store.lock().unwrap().delete_host("h1").unwrap();
         let exec = FakeExec::default();
-        let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &|_| Ok(vec![]))
-            .await
-            .unwrap();
+        let row = refused_row(
+            &store,
+            id,
+            apply_with(&store, &exec, id, &test_actor(), 20, false, &|_| Ok(vec![])).await,
+        );
         assert!(exec.switches.lock().unwrap().is_empty());
         assert_eq!((row.state.as_str(), row.attempts), ("open", 0));
         assert!(row.last_error.unwrap().contains("no host h1"));

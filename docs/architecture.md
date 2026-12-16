@@ -462,7 +462,7 @@ bullet for the area you are about to change.
   episode of the `(kind, subject)` in `AUTOFIX_BUDGET_WINDOW_SECS`, so a
   flapping state shares one budget) when `autofix.auto_safe` is on; the rest
   wait for a trusted full device's `autofix { apply }`. Cleared rows are
-  pruned after `AUTOFIX_RETENTION_SECS`. One fix per `(kind, subject)`
+  pruned after `AUTOFIX_RETENTION_SECS`. One fix per target (a host, a session, or the hub)
   runs at a time (an in-process claim); a fix refused before it acted
   gives its attempt back; a failure never undoes a Later; keystroke,
   recreate and login-switch fixes (and the playbooks) never touch the

@@ -743,6 +743,11 @@ impl Store {
                -- pass (?16): a NULL then CLEARS a stale flag. When the pane was
                -- NOT observed (capture failed) we preserve the prior value.
                stuck_kind={new_stuck},
+               -- A J2 stuck read of a screen a rule knew ends with that
+               -- rule's flag: the screen is gone (r16-2).
+               turn_outcome=CASE WHEN stuck_kind IS NOT NULL AND ({new_stuck}) IS NULL
+                                      AND turn_outcome = 'stuck' THEN NULL
+                                 ELSE turn_outcome END,
                -- stuck_since: keep the episode start while the kind is
                -- unchanged, restart it when the kind changes, clear when the
                -- flag clears. An `oom` flag re-appearing within the recreate

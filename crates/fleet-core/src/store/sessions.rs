@@ -901,6 +901,7 @@ impl Store {
             "UPDATE sessions SET turn_outcome = ?1 \
              WHERE id = ?2 AND turn_seq = ?3 AND claude_status = 'idle' \
                AND turn_outcome IS NULL AND last_stop_at IS NOT NULL \
+               AND (?1 <> 'stuck' OR stuck_kind IS NULL) \
                AND last_hook_at IS last_stop_at",
             rusqlite::params![outcome, id, turn_seq],
         )?;

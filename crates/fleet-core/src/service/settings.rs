@@ -1255,7 +1255,7 @@ pub const SPECS: &[Spec] = &[
         "2",
         Kind::Int { min: 0, max: 20 },
         "Automatic restore budget",
-        "Automatic restores one session may get per 24 hours, failed ones included. Past it the session waits for a person.",
+        "Automatic restores one session may get per 24 hours, failed ones included. Past it fleet stops; if this loss's own restores failed that often, it waits for a person.",
     )
     .unit(Unit::Count)
     .zero("never"),
@@ -2222,7 +2222,7 @@ pub const SPECS: &[Spec] = &[
         "off",
         Kind::Choice(DECIDE_MODES),
         "Jev: how to get a stuck screen moving",
-        "When Jev reads a screen as stuck that no rule knows, asking what gets it moving: Enter, a restart on its conversation, waiting or a person. Sends the screen's end, so reply-text consent is needed too. Assist only proposes the fix; a person presses it.",
+        "When Jev's turn outcome (in Assist) reads a screen as stuck that no rule knows, ask what gets it moving. Sends the screen's end, so reply-text consent is needed too. Assist offers a restart on its conversation for you to press; other answers are advice.",
     )
     .tags(&[Tag::Experimental, Tag::Ai])
     .labels(&[("off", "Off"), ("shadow", "Shadow: record only"), ("assist", "Assist: propose a fix")]),

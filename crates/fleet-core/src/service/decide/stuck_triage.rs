@@ -19,8 +19,9 @@
 //! * `unsure`.
 //!
 //! **Nothing is typed by the model.** The answer is a word from that list.
-//! In `assist` autofix's `stuck.ai` finding turns `enter` or `recreate`
-//! into a fix that ALWAYS waits for a person (`NeedsApproval`, never
+//! In `assist` autofix's `stuck.ai` finding turns `recreate` into a fix
+//! (the rest are words: the prepared screen hides an unsent draft, so
+//! `enter` is advice) that ALWAYS waits for a person (`NeedsApproval`, never
 //! `auto`), refused at apply time when the session moved on (a new turn, a
 //! hook spoke, a rule now knows the screen) or is Control's own. `shadow`
 //! only records. Off by default, like every Jev use case.
@@ -221,6 +222,37 @@ pub fn answer_for(s: &Store, session_id: i64, turn_seq: i64) -> Result<Option<Tr
         confidence: r.confidence,
         run_id: r.id,
     }))
+}
+
+/// The follow-up on the runs whose restart a person applied, read from
+/// the session's NEXT turn (J2's outcome for `turn_seq`): stuck again is
+/// `corrected` to `needs_person`, anything else `confirmed`. A restart
+/// clears the stuck read itself, so the apply's own re-scan cannot say
+/// (r16-1). A run already followed up is left alone.
+pub fn follow_up(
+    s: &Store,
+    session_id: i64,
+    turn_seq: i64,
+    outcome: &str,
+    now: i64,
+) -> Result<(), IpcError> {
+    let rows = s.tried_autofix_findings_of("stuck.ai", &format!("session:{session_id}"))?;
+    for r in rows {
+        let Ok(body) = crate::service::autofix::apply::body_of(&r) else {
+            continue;
+        };
+        if let Some(crate::service::autofix::FixPlan::AiRecreate {
+            turn_seq: read,
+            run_id,
+            ..
+        }) = body.fix.map(|f| f.plan)
+        {
+            if read < turn_seq {
+                record_fix(s, run_id, outcome != "stuck", now)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Autofix's follow-up on run `run_id`: the fix from it cleared the

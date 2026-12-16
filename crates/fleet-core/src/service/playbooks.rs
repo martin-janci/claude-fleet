@@ -256,6 +256,24 @@ fn unreached(host_alias: &str, out: &std::process::Output) -> Option<IpcError> {
     crate::ssh::host_unreached(host_alias, out)
 }
 
+/// Whether a person is attached to the pane (or the probe cannot tell):
+/// what a fix that tears the pane down checks first.
+pub async fn pane_attached_on(
+    ssh: &dyn crate::ssh::SshExec,
+    host_alias: &str,
+    tmux_name: &str,
+) -> Result<bool, IpcError> {
+    crate::validate::host_alias(host_alias)?;
+    crate::validate::tmux_name_addressable(tmux_name)?;
+    let timeout = std::time::Duration::from_secs(10);
+    let out =
+        crate::ssh::run_shell(ssh, host_alias, &attached_probe_script(tmux_name), timeout).await?;
+    if let Some(e) = unreached(host_alias, &out) {
+        return Err(e);
+    }
+    Ok(!out.status.success() || pane_is_attached(&String::from_utf8_lossy(&out.stdout)))
+}
+
 /// `press_enter` on any executor: skip the pane when a person is attached
 /// to it (or the probe cannot tell), else send Enter. Autofix's stuck
 /// fixes (`service::autofix::stuck`) press through this too.

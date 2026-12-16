@@ -145,7 +145,7 @@
         {
           "type": "field",
           "key": "decide.jev.stuck_triage",
-          "hint": "A screen Jev reads as stuck that no rule knows: proposes Enter or a restart on its Problems & fixes card; you press it."
+          "hint": "A stuck screen no rule knows: offers a restart for you to press; other answers are advice."
         },
         {
           "type": "field",

@@ -502,6 +502,18 @@ pub fn spawn_after_stop(store: &Arc<Mutex<Store>>, ssh: &Arc<SshClient>, session
                 // reads a row with no `stuck_kind`): ask what would get it
                 // moving, from the same tail (autofix's `stuck.ai`).
                 if let Asked::Applied { outcome, .. } = ask(&ctx, &input).await {
+                    // A restart the AI proposed for an earlier turn: this
+                    // turn says whether it held.
+                    let now = ctx.now();
+                    if let Ok(s) = ctx.store.lock() {
+                        let _ = super::stuck_triage::follow_up(
+                            &s,
+                            input.session_id,
+                            input.turn_seq,
+                            &outcome,
+                            now,
+                        );
+                    }
                     if outcome == "stuck" {
                         super::stuck_triage::ask(
                             &ctx,

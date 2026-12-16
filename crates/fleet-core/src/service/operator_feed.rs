@@ -233,7 +233,7 @@ impl What {
                                       not finish)"
                 .into(),
             What::NotRestorable => {
-                "could not be brought back automatically; it needs a Restore".into()
+                "could not be brought back automatically for now; it needs a Restore".into()
             }
             What::RestoreRetrying => {
                 "had an automatic restore attempt fail; fleet tries again".into()

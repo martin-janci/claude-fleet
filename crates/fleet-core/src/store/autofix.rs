@@ -190,16 +190,42 @@ impl Store {
     /// was done) is kept in `last_error`. A row a person dismissed since
     /// stays dismissed. Returns false when the row is no longer live.
     pub fn refuse_autofix_attempt(&self, id: i64, prev_state: &str, note: &str) -> Result<bool> {
+        self.refuse_autofix_attempt_keeping(id, prev_state, None, note)
+    }
+
+    /// [`Self::refuse_autofix_attempt`] for a row that had failed before:
+    /// its failure's reason (`prev_error`, read before the attempt's mark
+    /// cleared it) stays, since a refusal is no news about the fix (r17-1).
+    pub fn refuse_autofix_attempt_keeping(
+        &self,
+        id: i64,
+        prev_state: &str,
+        prev_error: Option<&str>,
+        note: &str,
+    ) -> Result<bool> {
         let n = self.conn.execute(
             &format!(
                 "UPDATE autofix_findings
-                 SET attempts = MAX(attempts - 1, 0), last_error = ?3,
+                 SET attempts = MAX(attempts - 1, 0),
+                     last_error = CASE WHEN ?2 = 'apply_failed' AND ?4 IS NOT NULL THEN ?4
+                                       ELSE ?3 END,
                      state = CASE WHEN state = 'verifying' THEN ?2 ELSE state END
                  WHERE id = ?1 AND {LIVE_SQL}"
             ),
-            rusqlite::params![id, prev_state, note],
+            rusqlite::params![id, prev_state, note, prev_error],
         )?;
         Ok(n == 1)
+    }
+
+    /// Every episode of `(kind, subject)` a fix was tried on, newest first.
+    pub fn tried_autofix_findings_of(&self, kind: &str, subject: &str) -> Result<Vec<AutofixRow>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {COLS} FROM autofix_findings
+             WHERE kind = ?1 AND subject = ?2 AND last_attempt_at IS NOT NULL
+             ORDER BY id DESC LIMIT 20"
+        ))?;
+        let rows = st.query_map(rusqlite::params![kind, subject], row)?;
+        rows.collect()
     }
 
     /// The live episode of `(kind, subject)`, if there is one.

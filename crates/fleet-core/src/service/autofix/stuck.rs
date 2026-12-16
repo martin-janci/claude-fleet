@@ -22,10 +22,9 @@
 //! `stuck.ai` is the one finding not read off `stuck_kind`: a session J2
 //! (`decide::turn_outcome`, in assist) read as stuck at the end of a turn,
 //! on a screen no pane rule knows. Without a model answer it only says so.
-//! With `decide::stuck_triage`'s answer it offers that step: `enter` →
-//! press Enter, `recreate` → restart on its conversation, each ALWAYS
-//! NeedsApproval and never automatic; `wait` and `needs_person` are said in
-//! words. Control's own session and the controller get words only.
+//! With `decide::stuck_triage`'s answer it offers that step: `recreate` →
+//! restart on its conversation, ALWAYS NeedsApproval and never automatic;
+//! `enter`, `wait` and `needs_person` are said in words. Control's own session and the controller get words only.
 //!
 //! `reconnect` is matched on a substring anywhere in the pane's tail (tool
 //! output that says "Reconnecting to db…" matches too), so its Enter is never
