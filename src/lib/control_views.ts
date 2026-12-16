@@ -221,6 +221,9 @@ export interface FleetFolds {
   done: SessionRow[];
   /** Lost, ghost, a safe kill pending (`paused`). */
   paused: SessionRow[];
+  /** A wait that is somebody else's to answer: a teammate's session, a
+   *  Watch share. Not in Needs you, and not dropped either (review w09-4). */
+  others: SessionRow[];
 }
 
 /** What else `fleetFolds` takes: the Inbox's "waits on me" test and its
@@ -251,7 +254,10 @@ export function fleetFolds(
     doneToday: [],
     done: [],
     paused: [],
+    others: [],
   };
+  const needs = new Set(out.needs);
+  const proposed = new Set(out.proposed);
   const recent = (a: SessionRow, b: SessionRow) => (b.last_activity_at ?? 0) - (a.last_activity_at ?? 0);
   for (const s of hit) {
     const st = attentionState(s, opts);
@@ -261,11 +267,18 @@ export function fleetFolds(
     else if (st === 'idle') out.idle.push(s);
     else if (st === 'done') out.done.push(s);
     else if (st === 'paused') out.paused.push(s);
+    // Every row lands in one fold (review w09-4): a "probably waiting" row
+    // that was set aside, or is not mine to answer, is an idle session; a
+    // wait that is not mine is somebody else's.
+    else if (st === 'proposed') {
+      if (!proposed.has(s)) out.idle.push(s);
+    } else if (!needs.has(s)) out.others.push(s);
   }
   out.running.sort(recent);
   out.idle.sort(recent);
   out.done.sort(recent);
   out.paused.sort(recent);
+  out.others.sort(recent);
   out.doneToday.sort((a, b) => (b.last_stop_at ?? 0) - (a.last_stop_at ?? 0));
   return out;
 }
@@ -281,6 +294,7 @@ export function fleetLine(f: FleetFolds): string {
   if (f.done.length) parts.push(`${f.done.length} done`);
   if (f.paused.length) parts.push(`${f.paused.length} paused`);
   if (f.proposed.length) parts.push(`${f.proposed.length} probably waiting`);
+  if (f.others.length) parts.push(`${f.others.length} waiting on someone else`);
   return parts.length ? parts.join(' · ') : 'Nothing running';
 }
 

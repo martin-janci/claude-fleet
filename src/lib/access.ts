@@ -39,6 +39,7 @@ import { derived, get, writable } from 'svelte/store';
 import { invokeCmd, type Result } from './result';
 import { hubStatus, unavailableReason, type HubStatus } from './hub';
 import type { SessionRow } from './sessions';
+import { shq, shqAlways } from './shell';
 
 /** The levels a grant may carry, narrowest first. `answer` (Orbit Fleet
  *  11.7) is watch plus answering the dialog on the pane. `own` is deliberately
@@ -167,9 +168,7 @@ export function pairedLocalRefusal(
 
 /** POSIX single-quoting, always: `=name` must be quoted too, or zsh (the
  *  macOS shell) reads it as a command lookup. */
-function quoteAlways(s: string): string {
-  return `'${s.replace(/'/g, `'\\''`)}'`;
-}
+const quoteAlways = shqAlways;
 
 /**
  * The command that attaches `s` from another terminal on this machine, or
@@ -204,7 +203,7 @@ export function attachCommandFor(
     return { command: null, why: `"${s.host_alias}" is not a host alias ssh can be given, so there is no command to attach it from another terminal.` };
   if (windows && /^wsl-/.test(s.host_alias))
     return { command: null, why: `This session runs in WSL ("${s.host_alias}"): attach from a shell in that distribution with ${exact}.` };
-  const host = /^[A-Za-z0-9_.@%+:,/-][A-Za-z0-9_.@%+=:,/-]*$/.test(s.host_alias) ? s.host_alias : quoteAlways(s.host_alias);
+  const host = shq(s.host_alias);
   // Review w78-6: PowerShell (Windows Terminal's default) mangles the POSIX
   // quoting below. A plain name in double quotes, the remote command quoting
   // it singly, reads the same in bash, zsh, cmd and PowerShell.

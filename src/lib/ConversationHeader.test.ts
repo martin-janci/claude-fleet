@@ -33,6 +33,29 @@ describe('ConversationHeader', () => {
     expect(screen.getByTestId('conv-last-event').textContent).toContain('/compact 3m ago');
   });
 
+  it('the background list takes the focus when it opens, not when it remounts still open (review w09-7)', async () => {
+    const entry = { key: 'tool:1', source: 'transcript', kind: 'Bash', label: 'build', status: 'running' };
+    const groups = [{ title: 'Running', entries: [entry] }];
+    const base = { session: session(), conversations: list, viewing: null, lastEvent: null, newerAvailable: false, onSelect: vi.fn() };
+    const { rerender } = render(ConversationHeader, { ...base, bgGroups: groups as never, backgroundOpen: false });
+    const typing = document.createElement('textarea');
+    document.body.appendChild(typing);
+    await rerender({ ...base, bgGroups: groups as never, backgroundOpen: true });
+    expect(document.activeElement).toBe(screen.getByTestId('conv-background-item'));
+    // The last task ends (the list unmounts, still "open"); the person types.
+    await rerender({ ...base, bgGroups: [], backgroundOpen: true });
+    typing.focus();
+    // A new task starts: the list is back, the keyboard stays in the composer.
+    await rerender({ ...base, bgGroups: groups as never, backgroundOpen: true });
+    expect(screen.getByTestId('conv-background-list')).toBeTruthy();
+    expect(document.activeElement).toBe(typing);
+    // Closed and opened again, it takes the focus as before.
+    await rerender({ ...base, bgGroups: groups as never, backgroundOpen: false });
+    await rerender({ ...base, bgGroups: groups as never, backgroundOpen: true });
+    expect(document.activeElement).toBe(screen.getByTestId('conv-background-item'));
+    typing.remove();
+  });
+
   it('lists earlier conversations and selects one', async () => {
     const onSelect = vi.fn();
     render(ConversationHeader, { session: session(), conversations: list, viewing: null, lastEvent: null, newerAvailable: false, onSelect });

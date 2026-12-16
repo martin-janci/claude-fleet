@@ -189,6 +189,36 @@ describe('ScheduledPrompts', () => {
     expect(t?.action?.label).toBe('Undo');
   });
 
+  it("a lost cancel answer leaves the strip of the session the person moved to alone (review w09-2)", async () => {
+    const eight = [
+      { id: 40, session_id: 8, body: 'for eight', created_at: 1 },
+      { id: 41, session_id: 8, body: 'also eight', created_at: 1 },
+    ];
+    let lose: (e: unknown) => void = () => {};
+    mocked.mockImplementation((cmd, args) => {
+      const a = (args as { args?: { session_id?: number; id?: number } } | undefined)?.args;
+      if (cmd === 'queued_prompts') return Promise.resolve(a?.session_id === 8 ? eight : rows);
+      if (cmd === 'cancel_queued_prompt') {
+        rows = rows.map((r) => (r.id === a?.id ? { ...r, cancelled_at: 9 } : r));
+        return new Promise((_, rej) => (lose = rej));
+      }
+      return Promise.resolve(null);
+    });
+    toasts.set([]);
+    const { rerender } = render(ScheduledPrompts, { sessionId: 7 });
+    await settle();
+    await fireEvent.click(screen.getAllByTestId('conv-scheduled-cancel')[0]);
+    await rerender({ sessionId: 8 });
+    await settle();
+    expect(screen.getAllByTestId('conv-scheduled-item')).toHaveLength(2);
+    lose({ code: 'E_HUB_TIMEOUT', message: 'timed out', details: { outcome_unknown: true } });
+    await settle();
+    await settle();
+    // Session 8's prompts are still there, and the cancel in 7 is still said.
+    expect(screen.getAllByTestId('conv-scheduled-item')).toHaveLength(2);
+    expect(get(toasts).some((x) => x.message === 'The scheduled prompt is no longer waiting')).toBe(true);
+  });
+
   it('shows nothing when nothing waits', async () => {
     rows = [];
     render(ScheduledPrompts, { sessionId: 7 });

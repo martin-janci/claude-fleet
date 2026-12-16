@@ -42,6 +42,10 @@
     hubActionBlocked('cancel_queued_prompt', $hubStatus, $hubConnection) ??
       $sessionIdBlocked(sessionId, 'cancel_queued_prompt'),
   );
+  // Send again is a `queue_prompt`, gated like every other one (review w09-2).
+  const sendBlocked = $derived(
+    hubActionBlocked('queue_prompt', $hubStatus, $hubConnection) ?? $sessionIdBlocked(sessionId, 'queue_prompt'),
+  );
   const shown = $derived(waitingFor === sessionId ? waiting : []);
   const shownFailed = $derived(waitingFor === sessionId ? failed : []);
 
@@ -112,8 +116,18 @@
       // longer has it, its words are offered back as after a cancel
       // (review w92-4).
       if (mayHaveGoneThrough(r.error)) {
-        await load(owner);
-        if (waitingFor === owner && !waiting.some((w) => w.id === q.id)) {
+        // Through the component only while it still shows that session: a
+        // `load` for a session the person has left would empty the strip of
+        // the one they are on (review w09-2).
+        let gone: boolean;
+        if (sessionId === owner) {
+          await load(owner);
+          gone = waitingFor === owner && !waiting.some((w) => w.id === q.id);
+        } else {
+          const again = await queuedPrompts(owner);
+          gone = again.ok && !waitingPrompts(again.value ?? []).some((w) => w.id === q.id);
+        }
+        if (gone) {
           push({
             kind: 'info',
             message: 'The scheduled prompt is no longer waiting',
@@ -140,7 +154,7 @@
   /** A failed prompt sent again, when the session is next idle. */
   async function sendAgain(q: QueuedPrompt) {
     const owner = waitingFor;
-    if (owner === null || resending !== null) return;
+    if (owner === null || resending !== null || sendBlocked !== null) return;
     resending = q.id;
     const r = await queuePrompt(owner, q.body);
     if (!r.ok) {
@@ -180,7 +194,8 @@
           type="button"
           class="btn btn--quiet scheduled-cancel"
           data-testid="conv-scheduled-send-again"
-          disabled={resending !== null || readBlocked !== null}
+          disabled={resending !== null || readBlocked !== null || sendBlocked !== null}
+          title={sendBlocked ?? undefined}
           onclick={() => void sendAgain(q)}>Send again</button>
         <button
           type="button"

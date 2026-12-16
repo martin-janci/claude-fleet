@@ -79,6 +79,9 @@ export interface OperatorLoginView {
   current: OperatorAccount | null;
   choices: LoginChoice[];
   unavailable: LoginUnavailable[];
+  /** Whether this caller may choose (`set` / `auto`). Absent from a hub
+   *  older than the field, which is read as true. */
+  can_choose?: boolean;
 }
 
 /** Control's own account, as `operator_status` reports it. */
@@ -302,7 +305,9 @@ export async function rereadOperator(): Promise<void> {
 export function operatorRowKey(anchor: SessionRow | null, rows: readonly SessionRow[]): string {
   if (!anchor) return 'none';
   const r = rows.find((x) => x.host_alias === anchor.host_alias && x.tmux_name === anchor.tmux_name);
-  return r ? `${r.id}:${r.status}:${r.lost_at ?? ''}` : 'gone';
+  // The login is part of it: a restart under another profile (the switch at
+  // the limit, a login chosen on the phone) changes nothing else (w17-3).
+  return r ? `${r.id}:${r.status}:${r.lost_at ?? ''}:${r.claude_profile ?? ''}:${r.account_uuid ?? ''}` : 'gone';
 }
 
 /**

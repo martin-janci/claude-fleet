@@ -12,7 +12,7 @@
   import { unarchiveSession } from './tidy';
   import { getCurrentWebview } from '@tauri-apps/api/webview';
   import { selectedSession } from './selection';
-  import { fleetAttachRefusal, fleetPtyId, fleetRestartSession, selectedFleetSession } from './fleets';
+  import { fleetAttachRefusal, fleetBlocked, fleetPtyId, fleetRestartSession, selectedFleetSession } from './fleets';
   import type { SessionRow } from './sessions';
   import PaneUnreadableNotice from './PaneUnreadableNotice.svelte';
   import { hostByAlias } from './hosts';
@@ -1488,7 +1488,14 @@
       if (!r.ok) {
         if (sess.fleet) pushError(r.error, 'Restart failed');
         else
-          pushRestartError(r.error, sess.host_alias, displayName(sess, $showFriendlyNames), () => void restartGone(true));
+          pushRestartError(
+            r.error,
+            sess.host_alias,
+            displayName(sess, $showFriendlyNames),
+            () => void restartGone(true),
+            // `E_REPAIR_REQUIRED` offers the repair itself (review w06-4).
+            () => requestSessionAction(sess, 'repair'),
+          );
         return;
       }
       if (tsel?.id !== sess.id) return;
@@ -1984,7 +1991,10 @@
         Connection lost — reconnecting…
       </div>
     {:else if sessionGone}
-      {@const restartBlocked = myShell == null ? $sessionBlocked(tsel, 'restart_session') : null}
+      <!-- Another fleet's row is that hub's call: only its link is this
+           window's to judge, never the primary's identity or grants (w17-4). -->
+      {@const restartBlocked =
+        myShell != null ? null : away ? $fleetBlocked(tsel.fleet) : $sessionBlocked(tsel, 'restart_session')}
       <div class="reconnect-banner" role="status" data-testid="terminal-session-gone-banner">
         {myShell == null ? 'This session' : `Shell ${myShell}`} is not running on {tsel.host_alias}: its tmux session
         ended, or the host's tmux server stopped.

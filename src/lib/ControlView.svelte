@@ -36,8 +36,9 @@
   import { controlLeftCollapsed, controlLeftPx, controlRightPx, dragLeft, dragRight } from './control_room';
   import { shortcutLabel } from './shortcuts';
   import { openSettingsAt } from './app_views';
-  import { operatorError, operatorHost, operatorSession, restartOperator } from './operator';
+  import { operatorError, operatorHost, operatorRow, operatorSession, operatorState, restartOperator } from './operator';
   import { get } from 'svelte/store';
+  import { tick } from 'svelte';
   import { controlVersions, loadControlVersions, versionsSummary } from './control_versions';
   import { onMount } from 'svelte';
   import type { AgentContextInput } from './agent_context';
@@ -73,6 +74,27 @@
   // in its blocked state, and a Control that still looks ready has none, so
   // the header says it beside the button.
   let restartError = $state<string | null>(null);
+  // It is about the last press: once `operatorError` clears (Restart anyway
+  // from the toast went through, a later read found Control ready) the line
+  // goes with it (reviews w02-5, w17-5).
+  $effect(() => {
+    if ($operatorError === null) restartError = null;
+  });
+  // The swap between Restart and its confirm unmounts the pressed button, so
+  // focus is carried across each step instead of falling to the page (w02-6).
+  let headEl: HTMLElement | undefined = $state();
+  async function focusIn(testid: string) {
+    await tick();
+    headEl?.querySelector<HTMLElement>(`[data-testid="${testid}"]`)?.focus();
+  }
+  function askRestart() {
+    confirmingRestart = true;
+    void focusIn('control-restart-confirm');
+  }
+  function cancelRestart() {
+    confirmingRestart = false;
+    void focusIn('control-restart');
+  }
   async function restart() {
     confirmingRestart = false;
     if (restarting) return;
@@ -83,8 +105,15 @@
       restartError = get(operatorError);
     } finally {
       restarting = false;
+      // The button was disabled while it ran, so focus is given back now,
+      // unless the person has put it somewhere since.
+      if (!document.activeElement || document.activeElement === document.body) void focusIn('control-restart');
     }
   }
+  // Where Control runs, which is not always its home: `operatorHost` is the
+  // pinned or configured home (the `no_host` / `host_down` copy is about
+  // that), the live row is where the session is (reviews w02-4, w17-5).
+  const runsOn = $derived($operatorRow?.host_alias ?? $operatorSession?.host_alias ?? $operatorHost);
 
   const leftCol = $derived($controlLeftCollapsed ? '0px' : `${$controlLeftPx}px`);
   const rightCol = $derived($controlViews.open ? `${$controlRightPx}px` : '0px');
@@ -102,7 +131,7 @@
     <Resizer id="control-left" onresize={dragLeft} />
   {/if}
   <div class="centre">
-    <header class="head">
+    <header class="head" bind:this={headEl}>
       {#if $controlLeftCollapsed}
         <button
           type="button"
@@ -114,7 +143,7 @@
         >
       {/if}
       <h2 class="title" data-testid="control-chat-title">Main chat</h2>
-      <span class="sub" title="The agent runs as a session on {$operatorHost}">Control on {$operatorHost}</span>
+      <span class="sub" title="The agent runs as a session on {runsOn}">Control on {runsOn}</span>
       {#if versions}
         <span class="sub versions" class:behind={versions.hubBehind} data-testid="control-versions" title={versions.title}
           >{versions.text}</span
@@ -131,21 +160,27 @@
         aria-pressed={$controlViews.open && $controlViews.active === 'today'}
         onclick={() => selectView('today')}>Overview</button
       >
-      {#if $operatorSession}
+      <!-- The login can be chosen before Control has a session: its next
+           birth lands there (reviews w02-7, w17-7). -->
+      {#if $operatorState !== 'no_mcp'}
         <ControlLoginPicker />
+      {/if}
+      {#if $operatorSession}
         {#if confirmingRestart}
           <span class="sub" data-testid="control-restart-ask">Restart Control? Its conversation continues.</span>
           <button
             type="button"
             class="btn btn--primary restart"
             data-testid="control-restart-confirm"
+            onkeydown={(e) => e.key === 'Escape' && (e.preventDefault(), cancelRestart())}
             onclick={() => void restart()}>Restart</button
           >
           <button
             type="button"
             class="btn btn--quiet restart"
             data-testid="control-restart-cancel"
-            onclick={() => (confirmingRestart = false)}>Cancel</button
+            onkeydown={(e) => e.key === 'Escape' && (e.preventDefault(), cancelRestart())}
+            onclick={cancelRestart}>Cancel</button
           >
         {:else}
           <button
@@ -153,8 +188,8 @@
             class="btn btn--quiet restart"
             data-testid="control-restart"
             disabled={restarting}
-            title="Restart the agent's session on {$operatorHost}: for a Control that is stuck or not answering. Its conversation continues."
-            onclick={() => (confirmingRestart = true)}>{restarting ? 'Restarting…' : 'Restart'}</button
+            title="Restart the agent's session on {runsOn}: for a Control that is stuck or not answering. Its conversation continues."
+            onclick={askRestart}>{restarting ? 'Restarting…' : 'Restart'}</button
           >
           {#if restartError}
             <span class="sub restart-error" role="alert" data-testid="control-restart-error" title={restartError}

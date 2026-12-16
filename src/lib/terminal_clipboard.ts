@@ -6,6 +6,7 @@ import { nativeWriteText, nativeReadText } from './clipboard_native';
 import type { Screen } from './ansi';
 import type { CellPos } from './terminal_selection';
 import { errorText } from './error_copy';
+import { shq } from './shell';
 
 export interface ClipboardHost {
   ptyOpen(): boolean;
@@ -25,7 +26,7 @@ export interface ClipboardHost {
 export function pathsToPasteText(paths: string[]): string {
   return (
     paths
-      .map((p) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(p) ? p : `'${p.replace(/'/g, "'\\''")}'`))
+      .map(shq)
       .join(' ') + ' '
   );
 }

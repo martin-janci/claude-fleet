@@ -28,6 +28,7 @@ import type { PrFilter, PrList } from './prs';
 import type { OrgDetail } from './orgs';
 import { createListRace, type ListRace } from './row_store';
 import { rowWaitsOnMe, type MyGrantsAnswer, type SessionAccess } from './access';
+import { shq } from './shell';
 
 /** The slot id of the launch-time fleet (`backend::fleets::PRIMARY`). */
 export const PRIMARY = 'primary';
@@ -1134,12 +1135,7 @@ export function fleetSessionAt(
   return hit ? { fleet: a.fleet.id, id: hit.id } : null;
 }
 
-/** POSIX single-quoting for a command a person pastes into a shell. A
- *  leading `=` is quoted too: zsh (the macOS shell) expands `=word` to the
- *  path of the command `word`. */
-export function shq(s: string): string {
-  return /^[A-Za-z0-9_.@%+:,/-][A-Za-z0-9_.@%+=:,/-]*$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`;
-}
+export { shq };
 
 /** The hub's own host-alias rule (`validate::host_alias_syntax`): letters,
  *  digits, `.`, `_` and `-`, never a leading `-`. */

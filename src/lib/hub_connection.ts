@@ -151,6 +151,9 @@ const LINK_CAUSES: [LinkCause, RegExp][] = [
  *  `url` is the hub's: a private address turns a DNS failure, a timeout or
  *  an unreachable network into "check your VPN". */
 export function diagnoseLink(reason: string, url: string | null): LinkDiagnosis | null {
+  // The hub's own 503 that names its fix ("events are not enabled on this
+  // server") is no restart and no proxy: its words stand (review w05-6).
+  if (/answered 50[234]\b.*\bnot enabled\b/i.test(reason)) return null;
   const cause = LINK_CAUSES.find(([, re]) => re.test(reason))?.[0];
   if (!cause) return null;
   const vpn = privateHubAddress(url) && (cause === 'dns' || cause === 'network' || cause === 'timeout');

@@ -19,7 +19,7 @@ import {
   shownViews,
   toggleView,
 } from './control_views';
-import { inboxQueue } from './inbox';
+import { inboxQueue, proposalKey } from './inbox';
 import { destination } from './destination';
 import { missionOpenRequest } from './missions';
 import { sidebarView, type WorkTask } from './work_view';
@@ -141,6 +141,22 @@ describe('Needs you folds and search (G3.10)', () => {
     expect(f.done.map((s) => s.tmux_name)).toEqual(['unread']);
     expect(f.paused.map((s) => s.tmux_name)).toEqual(['gone']);
     expect(fleetLine(f)).toContain('1 done · 1 paused');
+    // ...and it is not dropped: it waits on someone else (review w09-4).
+    expect(f.others.map((s) => s.tmux_name)).toEqual(['theirs']);
+    expect(fleetLine(f)).toContain('1 waiting on someone else');
+    const all = [f.needs, f.proposed, f.running, f.idle, f.doneToday, f.done, f.paused, f.others].flat();
+    expect(all).toHaveLength(rows.length + more.length);
+    expect(new Set(all).size).toBe(all.length);
+  });
+
+  it('a "probably waiting" row set aside with Not waiting is an idle session, not gone (review w09-4)', () => {
+    const jev = session('mac', 'maybe', { claude_status: 'idle', turn_outcome: 'asked', last_stop_at: now - 7200, last_activity_at: now - 7200 });
+    expect(fleetFolds([jev], opts, '', since).proposed).toEqual([jev]);
+    const f = fleetFolds([jev], opts, '', since, { setAside: new Set([proposalKey(jev)]) });
+    expect(f.proposed).toEqual([]);
+    expect(f.idle).toEqual([jev]);
+    // Not mine to answer: the same.
+    expect(fleetFolds([jev], opts, '', since, { mine: () => false }).idle).toEqual([jev]);
   });
 
   it('the search narrows every fold by name, host or prompt', () => {

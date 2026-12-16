@@ -130,12 +130,32 @@ export function resetText(
  *  and once its limit has reset it is no longer paused at all. */
 export const waitingOut = writable<ReadonlyMap<number, number>>(new Map());
 
-export function waitOut(sessionId: number, resetsAt: number): void {
+/** The account each wait was chosen on, beside `waitingOut` (same keys). */
+const waitedOn = new Map<number, { at: number; account: string | null }>();
+
+export function waitOut(sessionId: number, resetsAt: number, accountUuid?: string | null): void {
+  waitedOn.set(sessionId, { at: resetsAt, account: accountUuid ?? null });
   waitingOut.update((m) => new Map(m).set(sessionId, resetsAt));
+}
+
+/** PURE over `m`: the reset `sess` waits for, or undefined when it has no
+ *  wait, or the wait was chosen while it was on another account: that
+ *  account's reset says nothing about the one it is paused on now (w17-6). */
+export function waitOf(
+  m: ReadonlyMap<number, number>,
+  sess: { id: number; account_uuid?: string | null },
+): number | undefined {
+  const w = m.get(sess.id);
+  if (w == null) return undefined;
+  const on = waitedOn.get(sess.id);
+  if (on && on.at === w && on.account != null && sess.account_uuid != null && on.account !== sess.account_uuid)
+    return undefined;
+  return w;
 }
 
 /** Take a "Wait until …" back (review w49-4): the row offers its switches again. */
 export function unwait(sessionId: number): void {
+  waitedOn.delete(sessionId);
   waitingOut.update((m) => {
     if (!m.has(sessionId)) return m;
     const next = new Map(m);

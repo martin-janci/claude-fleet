@@ -60,6 +60,18 @@ describe("TerminalView: another fleet's session", () => {
     expect(get(terminalPane).sessionId).toBeNull();
   });
 
+  it("the gone banner's Restart is gated by that fleet's link, not this hub's grants (review w17-4)", async () => {
+    inv.mockImplementation(async (cmd: string) =>
+      cmd === 'pty_drain' ? { data: '', bytes: 0, eof: true, exited: true, session_gone: true } : null,
+    );
+    // No such fleet is linked in this test: that, and nothing about who owns
+    // the row on the primary hub, is why Restart is off.
+    render(TerminalView, { props: { session: { ...session, owner_person_id: 99 } as SessionRow } });
+    const b = await vi.waitFor(() => screen.getByTestId('terminal-session-gone-restart'));
+    expect(b.hasAttribute('disabled')).toBe(true);
+    expect(b.getAttribute('title')).toBe('That fleet is no longer connected to this window.');
+  });
+
   it('closes a terminal whose open was still in flight when the view went away', async () => {
     let finishOpen: (gen: number) => void = () => {};
     inv.mockImplementation((cmd: string) => {

@@ -1540,15 +1540,18 @@
    *  sign-in pane's prefix, review w37-6): its sentence. */
   const nameTooLong = $derived(tmuxNameRefused(name.trim()));
   /** A new worktree's name, or its base, git or the hub would refuse. */
-  const newWorktreeProblem = $derived.by((): string | null => {
+  const newWorktreeNameProblem = $derived.by((): string | null => {
     const n = newWorktreeName.trim();
     if (!n) return null;
     if (/^(main|master)$/i.test(n)) return "A new worktree can't be called main or master";
-    const bad = validateBranchName(n);
-    if (bad) return bad;
-    const base = ticketStart ? '' : baseBranch.trim();
+    return validateBranchName(n);
+  });
+  /** Its base branch likewise; judged once there is a name, as Create is. */
+  const newWorktreeBaseProblem = $derived.by((): string | null => {
+    const base = ticketStart || !newWorktreeName.trim() ? '' : baseBranch.trim();
     return base ? validateBranchName(base) : null;
   });
+  const newWorktreeProblem = $derived(newWorktreeNameProblem ?? newWorktreeBaseProblem);
   const cannotSubmit = $derived.by((): string | null => {
     if (fleetChoice) return fleetHost ? null : `Pick a host on ${fleetChoice.fleet.label}`;
     if (usualFleetDown && !ticket && !asBackground && !fleetPicked && !startHereAnyway) {
@@ -2266,8 +2269,11 @@
         oninput={(e) => onNewWorktreeNameInput((e.target as HTMLInputElement).value)}
         onblur={onNewWorktreeNameBlur}
         placeholder="fix login bug → fix-login-bug"
-        aria-invalid={newWorktreeProblem !== null}
+        aria-invalid={newWorktreeNameProblem !== null}
+        aria-describedby={newWorktreeNameProblem ? 'new-wt-name-problem' : undefined}
       />
+      <!-- Said by the field, not only on the disabled Create (review w09-6). -->
+      {#if newWorktreeNameProblem}<p class="err" role="alert" id="new-wt-name-problem" data-testid="new-worktree-error">{newWorktreeNameProblem}</p>{/if}
       {#if ticketStart}
         <!-- A ticket's start takes no base: it is not sent (review w45-2). -->
         <p class="preview" data-testid="new-worktree-base-ticket">A ticket starts from its own branch, else the default branch.</p>
@@ -2278,7 +2284,10 @@
         data-testid="new-worktree-base"
         bind:value={baseBranch}
         placeholder="default branch"
+        aria-invalid={newWorktreeBaseProblem !== null}
+        aria-describedby={newWorktreeBaseProblem ? 'new-wt-base-problem' : undefined}
       />
+      {#if newWorktreeBaseProblem}<p class="err" role="alert" id="new-wt-base-problem" data-testid="new-worktree-base-error">{newWorktreeBaseProblem}</p>{/if}
       {/if}
     {/if}
     {/if}

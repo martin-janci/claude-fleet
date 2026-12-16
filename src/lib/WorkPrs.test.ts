@@ -147,12 +147,13 @@ describe('WorkPrs', () => {
     expect(within(items[0]).queryByTestId('work-pr-checked')).toBeNull();
   });
 
-  it('an open PR whose session is gone says when it was last checked (review w06-17)', async () => {
+  it('an open PR whose session is gone says when it last changed (reviews w06-17, w07-4)', async () => {
     rows = [pr({ session_id: 99, session_name: 'gone-one' })];
     render(WorkPrs);
     await flush();
     const item = screen.getAllByTestId('work-pr')[0];
-    expect(within(item).getByTestId('work-pr-checked').textContent).toContain('checked');
+    expect(within(item).getByTestId('work-pr-checked').textContent).toContain('last changed');
+    expect(within(item).getByTestId('work-pr-checked').textContent).not.toContain('checked');
     rows = [pr()];
   });
 

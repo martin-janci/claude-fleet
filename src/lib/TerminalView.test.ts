@@ -513,6 +513,25 @@ describe('TerminalView PTY death detection (F11/N8)', () => {
     expect(screen.queryByTestId('terminal-session-gone-banner')).toBeNull();
   });
 
+  it('a Restart from the gone banner that needs Repair workspace offers it (review w06-4)', async () => {
+    inv().mockImplementation(async (cmd: string) => {
+      if (cmd === 'pty_drain') return drained({ eof: true, exited: true, session_gone: true });
+      if (cmd === 'restart_session') throw { code: 'E_REPAIR_REQUIRED', message: 'the worktree needs Repair workspace' };
+      return null;
+    });
+    clearToasts();
+    render(TerminalView);
+    selectSession(onAlpha);
+    await settle();
+    await vi.advanceTimersByTimeAsync(5000);
+    await settle();
+    screen.getByTestId('terminal-session-gone-restart').click();
+    await settle(16);
+    const t = get(toasts).find((x) => x.code === 'E_REPAIR_REQUIRED');
+    expect(t?.action?.label).toBe('Repair workspace…');
+    clearToasts();
+  });
+
   it('re-attaches instead of rendering a stream the backend had to truncate (F6)', async () => {
     let overflowed = true;
     let opens = 0;
