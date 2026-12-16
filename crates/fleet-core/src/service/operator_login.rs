@@ -76,6 +76,34 @@ pub(crate) fn forget_pin_on(s: &Store, host: &str, profile: Option<Option<&str>>
     }
 }
 
+/// A merge folded `from` into `into` (the same machine, the same login
+/// profiles): a pin on `from` names `into` now, unless `into` is in an org
+/// after the merge, where Control does not run and the pin goes (review
+/// w41-4). Best effort.
+pub(crate) fn rehome_pin(s: &Store, from: &str, into: &str) {
+    let Some(mut pin) = pinned(s) else { return };
+    if pin.host_alias == from {
+        pin.host_alias = into.to_string();
+        let stored = serde_json::to_string(&pin)
+            .map_err(|e| e.to_string())
+            .and_then(|v| {
+                s.set_setting(SETTING_OPERATOR_LOGIN, &v)
+                    .map_err(|e| e.to_string())
+            });
+        if let Err(e) = stored {
+            tracing::warn!(from, into, error = %e, "[operator-login] the pin did not follow the merge");
+        }
+    }
+    let in_org = s
+        .get_host_row(into)
+        .ok()
+        .flatten()
+        .is_some_and(|h| h.org_id.is_some());
+    if in_org {
+        forget_pin_on(s, into, None);
+    }
+}
+
 /// What the clients show: the choice, where Control runs now, and the
 /// logins it could run under.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

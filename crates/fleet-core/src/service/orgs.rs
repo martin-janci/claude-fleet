@@ -1634,7 +1634,19 @@ pub fn admin(
             s.set_host_org(&host, Some(org))?;
             // Control does not run on an org's host: a pin there goes.
             crate::service::operator_login::forget_pin_on(s, &host, None);
-            serde_json::json!({ "host_alias": host, "org_id": org })
+            let mut out = serde_json::json!({ "host_alias": host, "org_id": org });
+            // A Control live there still holds its fleet-wide token in its
+            // `.mcp.json`. Its next start (a press, a restart) moves it to an
+            // org-free host and revokes that token (review w47-1); say so, so
+            // the admin starts it now rather than at some later press.
+            if crate::service::operator::operator_ref(s).is_some_and(|r| r.host_alias == host) {
+                out["warning"] = serde_json::Value::String(format!(
+                    "Control runs on {host}, and its token is fleet-wide: it stays there until \
+                     Control is next started (ensure_operator), which moves it to a host in no \
+                     org and revokes that token"
+                ));
+            }
+            out
         }
         OrgAction::UnassignHost => {
             let host = need(&args.host_alias, name, "host_alias")?;

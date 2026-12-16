@@ -227,10 +227,13 @@ pub fn pick_operator_home(
 ) -> Option<String> {
     let row = |alias: &str| hosts.iter().find(|h| h.alias == alias);
     let ok = |alias: &str| Some(alias) != avoid && home_usable(row(alias), alias, local_enabled);
-    if ok(preferred) {
+    // No host filed under an org, the configured home included: the token
+    // is fleet-wide whoever configured the home (review w47-1).
+    let org_free = |alias: &str| row(alias).is_none_or(|h| h.org_id.is_none());
+    if ok(preferred) && org_free(preferred) {
         return Some(preferred.to_string());
     }
-    if ok(OPERATOR_HOST) {
+    if ok(OPERATOR_HOST) && org_free(OPERATOR_HOST) {
         return Some(OPERATOR_HOST.to_string());
     }
     let mut rest: Vec<&crate::store::HostRow> = hosts
@@ -1287,7 +1290,7 @@ pub(crate) struct BirthPlan {
     pub leave: Option<String>,
     /// A person's choice or the automatic switch named `prefer` (and the
     /// login with it, [`LiveHost::profile`]): no fallback. An unusable
-    /// `prefer` is refused (`E_HOST_OFFLINE`) before anything is changed,
+    /// `prefer` is refused (`E_INVALID_STATE`) before anything is changed,
     /// and a live Control that is not on `leave` (another birth moved it
     /// meanwhile) is `E_CONFLICT`, never returned as this move's row
     /// (reviews w24-2, w21-6, w26-1).
@@ -1363,6 +1366,16 @@ pub(crate) fn takeover_login(
 
 type BirthLocks = Mutex<std::collections::HashMap<usize, Arc<tokio::sync::Mutex<()>>>>;
 
+/// Wait for a birth in flight to finish (take and release
+/// [`operator_birth_lock`]), so what is read next names the Control it
+/// started: a person's choice made mid-birth is not stored as "its next
+/// birth lands there" while the birth lands elsewhere (review w26-1).
+pub(crate) async fn wait_for_birth(store: &Mutex<Store>) -> Result<(), IpcError> {
+    let birth = operator_birth_lock(store)?;
+    drop(birth.lock().await);
+    Ok(())
+}
+
 /// The one-birth-at-a-time lock for a store, created on first use.
 ///
 /// [`ensure_operator_on`] mints a token, revokes the previous `ux-agent` row
@@ -1393,16 +1406,6 @@ type BirthLocks = Mutex<std::collections::HashMap<usize, Arc<tokio::sync::Mutex<
 /// stores from serialising against each other. The map holds one `Arc` per
 /// store ever seen — a few bytes, bounded by the number of stores the
 /// process creates.
-/// Wait for a birth in flight to finish (take and release
-/// [`operator_birth_lock`]), so what is read next names the Control it
-/// started: a person's choice made mid-birth is not stored as "its next
-/// birth lands there" while the birth lands elsewhere (review w26-1).
-pub(crate) async fn wait_for_birth(store: &Mutex<Store>) -> Result<(), IpcError> {
-    let birth = operator_birth_lock(store)?;
-    drop(birth.lock().await);
-    Ok(())
-}
-
 fn operator_birth_lock(store: &Mutex<Store>) -> Result<Arc<tokio::sync::Mutex<()>>, IpcError> {
     static LOCKS: std::sync::OnceLock<BirthLocks> = std::sync::OnceLock::new();
     let map = LOCKS.get_or_init(Default::default);
@@ -1451,6 +1454,7 @@ pub(crate) async fn ensure_operator_with(
     // live token is (step 6 reads this). A lost session on a reachable host
     // holds nothing, so a failed start gives it no token back.
     let mut held_on = None;
+    let mut in_org: Option<String> = None;
     let stranded = {
         let s = lock(store)?;
         let mut stranded = None;
@@ -1462,8 +1466,21 @@ pub(crate) async fn ensure_operator_with(
                 let host_row = s
                     .get_host_row(&r.host_alias)
                     .map_err(|e| IpcError::new(codes::E_SQLITE, format!("operator's host: {e}")))?;
-                let usable = home_usable(host_row.as_ref(), &r.host_alias, local_enabled);
-                if row.lost_at.is_none() || !usable {
+                // Judged by the birth rule: a host since filed under an org
+                // strands its Control too, or the fleet-wide token in its
+                // `.mcp.json` stays where that org's people can read it
+                // (review w47-1). It is reachable, so its token is not given
+                // back on a failed birth either: there, a Control that answers
+                // 401 is the safe outcome.
+                in_org = host_row.as_ref().and_then(|h| h.org_id).map(|id| {
+                    s.get_org(id)
+                        .ok()
+                        .flatten()
+                        .map_or_else(|| id.to_string(), |o| o.name)
+                });
+                let usable = home_usable(host_row.as_ref(), &r.host_alias, local_enabled)
+                    && in_org.is_none();
+                if (row.lost_at.is_none() || !usable) && in_org.is_none() {
                     held_on = Some(r.host_alias.clone());
                 }
                 if !usable || plan.leave.as_deref() == Some(r.host_alias.as_str()) {
@@ -1533,9 +1550,36 @@ pub(crate) async fn ensure_operator_with(
                     })
             })
             .unwrap_or_else(|| read_operator_host(&s));
-        let Some(home) = pick_operator_home(&hosts, &preferred, local_enabled, stranded.as_deref())
-        else {
-            return Err(if let Some(down) = &stranded {
+        let picked = pick_operator_home(&hosts, &preferred, local_enabled, stranded.as_deref());
+        // A strict plan names its host: anything else, no home at all
+        // included, is this one refusal. `E_INVALID_STATE`, as
+        // `operator_login::set_with`'s own checks of the same rule: both
+        // clients then show this sentence, not a fixed "the host is
+        // offline" (review w48-3).
+        if let Some(want) = plan
+            .prefer
+            .as_deref()
+            .filter(|w| plan.strict && picked.as_deref() != Some(*w))
+        {
+            return Err(IpcError::new(
+                codes::E_INVALID_STATE,
+                format!(
+                    "Control cannot be started on {want} now: the host must be reachable, \
+                     in no org, with claude installed. Nothing was changed"
+                ),
+            ));
+        }
+        let Some(home) = picked else {
+            return Err(if let (Some(on), Some(org)) = (&stranded, &in_org) {
+                IpcError::new(
+                    codes::E_HOST_OFFLINE,
+                    format!(
+                        "Control's host {on} is now in org {org}, and no other host can \
+                         run it (one needs to be reachable, in no org, with claude \
+                         installed); its token was not moved"
+                    ),
+                )
+            } else if let Some(down) = &stranded {
                 IpcError::new(
                     codes::E_HOST_OFFLINE,
                     format!(
@@ -1565,15 +1609,6 @@ pub(crate) async fn ensure_operator_with(
                 )
             });
         };
-        if let Some(want) = plan.prefer.as_deref().filter(|w| plan.strict && *w != home) {
-            return Err(IpcError::new(
-                codes::E_HOST_OFFLINE,
-                format!(
-                    "Control cannot be started on {want} now: the host must be reachable, \
-                     in no org, with claude installed. Nothing was changed"
-                ),
-            ));
-        }
         if home != preferred || stranded.is_some() {
             tracing::warn!(
                 preferred = %preferred,
@@ -2314,11 +2349,64 @@ mod tests {
         s.upsert_host("gamma").unwrap(); // never probed: no claude seen
         assert_eq!(pick(&s, false, None), None, "nothing qualifies");
 
-        // The configured home itself is not held to the fallback rules: it
-        // was chosen. Back up (in an org, even), it is the home again.
-        s.set_host_org("mefistos", Some(org.id)).unwrap();
+        // The configured home is not held to the claude rule (it was
+        // chosen): back up, it is the home again. But not in an org: the
+        // token is fleet-wide whoever chose the home (review w47-1).
         probed(&s, "mefistos", true);
         assert_eq!(pick(&s, false, None).as_deref(), Some("mefistos"));
+        s.set_host_org("mefistos", Some(org.id)).unwrap();
+        assert_eq!(pick(&s, false, None), None, "the home is in an org now");
+        s.set_host_org(OPERATOR_HOST, Some(org.id)).unwrap();
+        assert_eq!(
+            pick(&s, true, None),
+            None,
+            "local in an org is no home either"
+        );
+    }
+
+    /// Review w47-1: a host filed under an org strands the Control live on
+    /// it. The next press starts it on an org-free host and revokes the old
+    /// token, and never gives it back to the org's host.
+    #[tokio::test]
+    async fn a_control_on_a_host_filed_under_an_org_is_moved_off_it() {
+        let store = store_with_an_operator_on("mefistos");
+        let host = FakeHost::new(&store);
+        {
+            let s = store.lock().unwrap();
+            let org = s.add_org("acme", None, false).unwrap();
+            s.set_host_org("mefistos", Some(org.id)).unwrap();
+        }
+        let row = ensure_operator_on(&store, &host).await.expect("moved");
+        assert_eq!(row.host_alias, OPERATOR_HOST);
+        assert_eq!(host.starts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        {
+            let s = store.lock().unwrap();
+            assert_eq!(operator_ref(&s).unwrap().host_alias, OPERATOR_HOST);
+            let live = tokens_named_ux_agent(&s)
+                .into_iter()
+                .filter(|t| t.revoked_at.is_none())
+                .collect::<Vec<_>>();
+            assert_eq!(live.len(), 1);
+            assert_ne!(
+                live[0].token_sha256, "the-old-sha",
+                "the org host's token is revoked"
+            );
+        }
+
+        // With no org-free host left, the refusal names the org.
+        let store = store_with_an_operator_on("mefistos");
+        let host = FakeHost::new(&store);
+        {
+            let s = store.lock().unwrap();
+            let org = s.add_org("acme", None, false).unwrap();
+            s.set_host_org("mefistos", Some(org.id)).unwrap();
+            s.set_host_hidden(OPERATOR_HOST, true).unwrap();
+        }
+        let err = ensure_operator_on(&store, &host)
+            .await
+            .expect_err("nowhere");
+        assert!(err.message.contains("org"), "{}", err.message);
+        assert_eq!(host.starts.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     /// The operator recorded on `mefistos`, alive, with a live token —
@@ -2689,7 +2777,12 @@ mod tests {
         let err = ensure_operator_with(&store, &host, &plan)
             .await
             .expect_err("htz cannot take it");
-        assert_eq!(err.code, codes::E_HOST_OFFLINE, "{}", err.message);
+        assert_eq!(err.code, codes::E_INVALID_STATE, "{}", err.message);
+        assert!(
+            err.message.contains("Nothing was changed"),
+            "{}",
+            err.message
+        );
         let count =
             |n: &std::sync::atomic::AtomicUsize| n.load(std::sync::atomic::Ordering::SeqCst);
         assert_eq!(count(&host.starts), 0);

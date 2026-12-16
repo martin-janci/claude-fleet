@@ -499,3 +499,32 @@ fn a_pin_on_a_removed_login_or_host_is_forgotten() {
     forget_pin_on(&s, "htz", None);
     assert_eq!(pinned(&s), None);
 }
+
+/// Review w41-4: a merge moves a pin on `from` to `into` (the same
+/// machine); when `into` is in an org after the merge, the pin goes.
+#[test]
+fn a_merge_moves_the_pin_or_drops_it_on_an_org_host() {
+    let (s, _) = fleet();
+    s.upsert_host("mac-old").unwrap();
+    let pin = |p: &str| s.set_setting(SETTING_OPERATOR_LOGIN, p).unwrap();
+    pin(r#"{"host_alias":"mac-old","profile":"work"}"#);
+    rehome_pin(&s, "mac-old", "mac");
+    assert_eq!(
+        pinned(&s),
+        Some(PinnedLogin {
+            host_alias: "mac".into(),
+            profile: Some("work".into()),
+        })
+    );
+    rehome_pin(&s, "elsewhere", "htz");
+    assert_eq!(
+        pinned(&s).unwrap().host_alias,
+        "mac",
+        "another host's merge"
+    );
+
+    let org = s.add_org("acme", None, false).unwrap();
+    s.set_host_org("mac", Some(org.id)).unwrap();
+    rehome_pin(&s, "mac-old", "mac");
+    assert_eq!(pinned(&s), None, "into is an org's host now");
+}

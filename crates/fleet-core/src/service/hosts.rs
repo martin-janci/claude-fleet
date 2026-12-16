@@ -745,6 +745,7 @@ pub fn merge_host(
         let before = s.session_orgs()?;
         let report = s.merge_host_alias(&args.from, &args.into)?;
         rehome_host_settings(&s, &args.from, Some(&args.into));
+        crate::service::operator_login::rehome_pin(&s, &args.from, &args.into);
         crate::service::orgs::bump_org_generation();
         s.announce_org_moves(&before)?;
         report
