@@ -1592,7 +1592,10 @@ impl Store {
     /// only rows stamped at or after the probe's start).
     pub fn restore_session(&self, id: i64) -> Result<Option<SessionRow>, rusqlite::Error> {
         self.conn.execute(
+            // A new pane: what the old one showed (a stuck screen, J2's
+            // reading of it) is not this one's (autofix rounds r13-2).
             "UPDATE sessions SET status='running', lost_at=NULL, lost_reason=NULL, \
+             stuck_kind=NULL, stuck_since=NULL, turn_outcome=NULL, \
              last_reconciled_at=?2 WHERE id=?1",
             rusqlite::params![id, super::now_unix()],
         )?;

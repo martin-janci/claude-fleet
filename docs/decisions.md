@@ -1081,12 +1081,14 @@ closed question: `enter`, `recreate`, `wait`, `needs_person` or `unsure`.
 
 - **Consent.** It sends Claude's own screen, so it needs the org's
   reply-text consent (D48) on top of D31's, like J2.
-- **Nothing typed by the model.** In assist an `enter` or `recreate` answer
-  becomes the `stuck.ai` finding's fix, always `NeedsApproval` and never
-  automatic: a person presses it on the Problems & fixes card. Apply refuses
-  it when the session began another turn, is no longer read as stuck, a
-  rule now knows the screen, or it is Control's own; Enter is never typed
-  while someone is attached. `wait` and `needs_person` are said in words.
+- **Nothing typed by the model.** In assist a `recreate` answer becomes
+  the `stuck.ai` finding's fix, always `NeedsApproval` and never automatic:
+  a person presses it on the Problems & fixes card. Apply refuses it when
+  the session began another turn, is no longer read as stuck, a rule now
+  knows the screen, a turn is running, or it is Control's own. `enter`,
+  `wait` and `needs_person` are said in words only: the prepared screen
+  leaves out the input line, so an Enter could send a draft nobody saw.
+  Turning the feature (or Jev) off stops offering answers given before.
 - **One run per turn**, subject `session_turn` `<session id>:<turn_seq>`.
   A fix from the answer that clears the finding marks the run `confirmed`.
 - **Default.** Off.

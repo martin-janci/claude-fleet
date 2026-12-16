@@ -28,18 +28,17 @@ static FIXES_IN_FLIGHT: std::sync::LazyLock<Mutex<std::collections::BTreeSet<Fix
     std::sync::LazyLock::new(Default::default);
 type FixKey = (usize, String, String);
 
-/// RAII claim on one `(kind, subject)` in [`FIXES_IN_FLIGHT`], held from
+/// RAII claim on one target ([`target_of`]) in [`FIXES_IN_FLIGHT`], held from
 /// the attempt's mark to the end of the re-scan.
 struct FixClaim(FixKey);
 
 impl FixClaim {
-    /// `None` while another fix for the same `(kind, subject)` runs.
-    fn take(store: &Mutex<Store>, kind: &str, subject: &str) -> Option<FixClaim> {
-        let key = (
-            std::ptr::from_ref(store) as usize,
-            kind.to_string(),
-            subject.to_string(),
-        );
+    /// `None` while another fix runs on the same target ([`target_of`]):
+    /// two findings about one host (stale files, silent hooks) carry the
+    /// same provision, and it runs once at a time (r11-1).
+    fn take(store: &Mutex<Store>, plan: &FixPlan) -> Option<FixClaim> {
+        let (what, target) = target_of(plan);
+        let key = (std::ptr::from_ref(store) as usize, what.to_string(), target);
         // `then`, not `then_some`: a claim built on a refusal would be
         // dropped at once, under this guard (a deadlock) and removing the
         // running fix's own key.
@@ -48,6 +47,22 @@ impl FixClaim {
             .unwrap_or_else(|e| e.into_inner())
             .insert(key.clone());
         taken.then(|| FixClaim(key))
+    }
+}
+
+/// PURE: what a plan acts on, as the claim's key: a host, a session, or
+/// the hub itself.
+fn target_of(plan: &FixPlan) -> (&'static str, String) {
+    match plan {
+        FixPlan::ProvisionContent { host }
+        | FixPlan::UpdateAgent { host }
+        | FixPlan::RewriteMcpEntry { host }
+        | FixPlan::RestartAgent { host } => ("host", host.clone()),
+        FixPlan::PressEnter { session_id, .. }
+        | FixPlan::Recreate { session_id }
+        | FixPlan::SwitchLogin { session_id, .. }
+        | FixPlan::AiRecreate { session_id, .. } => ("session", session_id.to_string()),
+        FixPlan::BindOperator | FixPlan::Unknown => ("hub", String::new()),
     }
 }
 
@@ -626,11 +641,19 @@ pub(super) fn ai_stuck(r: &crate::store::SessionRow) -> bool {
 
 /// The decision model's usable answer for each [`ai_stuck`] session's
 /// current turn. A read that fails says nothing (the finding then offers
-/// no fix), never fails the pass.
+/// no fix), never fails the pass. Nothing once a person turned the
+/// decision model or the feature off: an answer it gave before is not
+/// offered after (r13-6).
 fn ai_triage_of(
     s: &Store,
     sessions: &[crate::store::SessionRow],
 ) -> Vec<crate::service::decide::stuck_triage::Triage> {
+    use crate::service::decide::{Feature, FeatureMode};
+    if !settings::get_bool(s, settings::DECIDE_JEV_ENABLED)
+        || FeatureMode::of(s, Feature::StuckTriage) != FeatureMode::Assist
+    {
+        return Vec::new();
+    }
     sessions
         .iter()
         .filter(|r| ai_stuck(r))
@@ -769,37 +792,6 @@ async fn execute(store: &Mutex<Store>, exec: &dyn FixExec, plan: &FixPlan) -> Re
                 .await
                 .map_err(Stop::Failed)
         }
-        FixPlan::AiPressEnter {
-            session_id,
-            host,
-            tmux_name,
-            turn_seq,
-            ..
-        } => {
-            let row = still_ai_stuck(store, *session_id, *turn_seq).map_err(Stop::Refused)?;
-            if row.host_alias != *host || row.tmux_name != *tmux_name {
-                return Err(refused(
-                    codes::E_INVALID,
-                    format!(
-                        "that session is now {} on {}, not the {tmux_name} on {host} this \
-                         finding named; nothing was sent (the next pass refreshes it)",
-                        row.tmux_name, row.host_alias
-                    ),
-                ));
-            }
-            match exec
-                .press_enter(&row.host_alias, &row.tmux_name)
-                .await
-                .map_err(Stop::Failed)?
-            {
-                PressEnterOutcome::Sent => Ok(()),
-                PressEnterOutcome::SkippedAttached => Err(refused(
-                    codes::E_INVALID,
-                    "someone is attached to that session, so nothing was typed into it; \
-                     look at the screen there, or apply again once they detach",
-                )),
-            }
-        }
         FixPlan::AiRecreate {
             session_id,
             turn_seq,
@@ -814,6 +806,10 @@ async fn execute(store: &Mutex<Store>, exec: &dyn FixExec, plan: &FixPlan) -> Re
             }
             exec.recreate(*session_id).await.map_err(Stop::Failed)
         }
+        FixPlan::Unknown => Err(refused(
+            codes::E_INVALID,
+            "this fix was written by a newer hub; update this app or the hub to run it",
+        )),
         FixPlan::RestartAgent { host } => {
             // Re-read under the guard: an agent that redialled while the
             // finding waited needs no restart, and one would drop the calls
@@ -877,8 +873,7 @@ fn still_stuck(
     Ok(row)
 }
 
-/// The session an AI-proposed fix targets ([`FixPlan::AiPressEnter`],
-/// [`FixPlan::AiRecreate`]), re-read under the guard: refused when it is
+/// The session an AI-proposed fix targets ([`FixPlan::AiRecreate`]), re-read under the guard: refused when it is
 /// gone, is one fleet never steers (Control's own, the controller), began
 /// another turn than the one the model read, is no longer read as stuck,
 /// or a pane rule now knows its screen (that finding has its own fix).
@@ -1005,10 +1000,11 @@ async fn apply_with(
         }
         // Taken under the guard that marks the attempt, released when this
         // call returns: no second fix of this state starts in between.
-        let Some(claim) = FixClaim::take(store, &row.kind, &row.subject) else {
+        let Some(claim) = FixClaim::take(store, &fix.plan) else {
             return Err(IpcError::new(
                 codes::E_INVALID,
-                "a fix for this finding is already running; try again when it has finished",
+                "a fix for this finding, or another on the same host or session, is already \
+                 running; try again when it has finished",
             ));
         };
         // The checks above and this mark share one guard, so nothing can
@@ -1076,9 +1072,7 @@ async fn apply_with(
             )?;
             // A fix the decision model proposed: tell its run how it went
             // (a cleared finding confirms it; the rest waits for a pass).
-            if let FixPlan::AiPressEnter { run_id, .. } | FixPlan::AiRecreate { run_id, .. } =
-                &fix.plan
-            {
+            if let FixPlan::AiRecreate { run_id, .. } = &fix.plan {
                 if s.autofix_finding(id)?.is_some_and(|r| r.state == "cleared") {
                     let _ =
                         crate::service::decide::stuck_triage::record_fix(&s, *run_id, true, now);
@@ -2503,6 +2497,73 @@ mod tests {
         assert_eq!(later_exec.provisions.load(Ordering::SeqCst), 0);
     }
 
+    /// r11-1: two findings about one host carry the same provision; the
+    /// second waits for the first instead of running beside it.
+    #[tokio::test]
+    async fn a_second_fix_on_the_same_host_waits_for_the_first() {
+        let store = Mutex::new(Store::open_in_memory().unwrap());
+        let (hooks, stale) = {
+            let s = store.lock().unwrap();
+            let o = sync(
+                &s,
+                &[
+                    finding_with(safe_fix(true), "host.hooks_silent"),
+                    Finding {
+                        subject: "host:h1".into(),
+                        ..finding_with(safe_fix(false), "host.provision_stale")
+                    },
+                ],
+                Scope::All,
+                10,
+            )
+            .unwrap();
+            (o.opened[0], o.opened[1])
+        };
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let exec = FakeExec {
+            gate: Some((Arc::clone(&started), Arc::clone(&release))),
+            ..Default::default()
+        };
+        let actor = test_actor();
+        let first = apply_with(&store, &exec, hooks, &actor, 100, false, &still_there);
+        let second = async {
+            started.notified().await;
+            let e = apply_with(
+                &store,
+                &exec,
+                stale,
+                &test_actor(),
+                101,
+                false,
+                &still_there,
+            )
+            .await
+            .unwrap_err();
+            release.notify_one();
+            e
+        };
+        let (first, e) = tokio::join!(first, second);
+        first.unwrap();
+        assert!(e.message.contains("already"), "{}", e.message);
+        assert_eq!(exec.provisions.load(Ordering::SeqCst), 1);
+        let row = store
+            .lock()
+            .unwrap()
+            .autofix_finding(stale)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.attempts, 0);
+    }
+
+    /// r13-4: a plan a newer hub wrote still reads, and is refused.
+    #[test]
+    fn an_unknown_plan_reads_and_is_refused() {
+        let plan: FixPlan = serde_json::from_str(r#"{"op":"reboot_moon","x":1}"#).unwrap();
+        assert_eq!(plan, FixPlan::Unknown);
+        assert_eq!(target_of(&plan).0, "hub");
+    }
+
     /// r01-2 / r10-3: while a fix runs, however long, no second fix of the
     /// same state starts: not a person's, 65 s on, and not the runner's.
     #[tokio::test]
@@ -2768,15 +2829,13 @@ mod tests {
         .unwrap();
     }
 
-    /// r07-1: an AI-suggested Enter goes to the turn the AI read, and to
+    /// r07-1: an AI-suggested restart goes to the turn the AI read, and to
     /// nothing else: a new turn, a screen no longer read as stuck, or a
     /// rule that now knows it refuses it, with no attempt spent.
     #[tokio::test]
-    async fn an_ai_suggested_enter_is_refused_once_the_session_moved_on() {
-        let plan = |sid| FixPlan::AiPressEnter {
+    async fn an_ai_suggested_restart_is_refused_once_the_session_moved_on() {
+        let plan = |sid| FixPlan::AiRecreate {
             session_id: sid,
-            host: "h1".into(),
-            tmux_name: "work-1".into(),
             turn_seq: 0,
             run_id: 1,
         };
@@ -2790,14 +2849,14 @@ mod tests {
                 )
                 .unwrap();
         };
-        // Still the same stuck screen: Enter is pressed.
+        // Still the same stuck screen: it is restarted.
         let (store, id, sid) = stuck_seed("reconnect", plan);
         ai_stuck_row(&store, sid);
         let exec = FakeExec::default();
         apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there)
             .await
             .unwrap();
-        assert_eq!(exec.presses.load(Ordering::SeqCst), 1);
+        assert_eq!(exec.recreates.load(Ordering::SeqCst), 1);
         // A new turn since: refused, nothing sent, nothing spent.
         let (store, id, sid) = stuck_seed("reconnect", plan);
         ai_stuck_row(&store, sid);
@@ -2811,7 +2870,7 @@ mod tests {
         let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there)
             .await
             .unwrap();
-        assert_eq!(exec.presses.load(Ordering::SeqCst), 0);
+        assert_eq!(exec.recreates.load(Ordering::SeqCst), 0);
         assert_eq!((row.state.as_str(), row.attempts), ("open", 0));
         assert!(row.last_error.unwrap().contains("moved on"));
         // A rule now knows the screen: refused too.
@@ -2825,7 +2884,7 @@ mod tests {
         apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there)
             .await
             .unwrap();
-        assert_eq!(exec.presses.load(Ordering::SeqCst), 0);
+        assert_eq!(exec.recreates.load(Ordering::SeqCst), 0);
     }
 
     /// r05-3: Control's own operator session is never the registered

@@ -2185,16 +2185,19 @@ pub fn pane_command_with(
     // auto-restore resumes the conversation, with its grace, load check,
     // budget and timeline event. A person's own exit (0, or Ctrl-C's 130)
     // still falls through as before.
+    // Checked after EVERY `cl` (r12-1): a new session's long-lived process
+    // is the `--session-id` one (its minted id has nothing to resume yet),
+    // and the last `cl` of either branch is as killable as the first.
     let died = format!("rc=$?; case $rc in {KILLED_EXIT_CODES}) exit $rc;; esac;");
     match claude_session_id {
         Some(id) => {
             let id = crate::shell::quote(id);
             format!(
-                "{VOICE_PATH_PREFIX}{profile}{CL_FALLBACK} cl --resume {id} {name} 2>/dev/null || {{ {died} cl --session-id {id} {name} || cl {name}; }}; {tail}"
+                "{VOICE_PATH_PREFIX}{profile}{CL_FALLBACK} cl --resume {id} {name} 2>/dev/null || {{ {died} cl --session-id {id} {name} || {{ {died} cl {name}; {died} }}; }}; {tail}"
             )
         }
         None => format!(
-            "{VOICE_PATH_PREFIX}{profile}{CL_FALLBACK} cl --continue {name} || {{ {died} cl {name}; }}; {tail}"
+            "{VOICE_PATH_PREFIX}{profile}{CL_FALLBACK} cl --continue {name} || {{ {died} cl {name}; {died} }}; {tail}"
         ),
     }
 }
@@ -2836,7 +2839,7 @@ mod tests {
             cmd.contains("cl --continue --name 'dev-x' || {"),
             "got: {cmd}"
         );
-        assert!(cmd.contains(" cl --name 'dev-x'; };"), "got: {cmd}");
+        assert!(cmd.contains(" cl --name 'dev-x'; rc=$?;"), "got: {cmd}");
         assert!(cmd.contains("exec ${SHELL:-/bin/zsh}"), "got: {cmd}");
     }
 
@@ -2852,9 +2855,11 @@ mod tests {
             .map(|(_, rest)| format!("cl --resume{rest}"))
             .unwrap()
             .replace("exec ${SHELL:-/bin/zsh} -l", "echo SHELL");
-        let run = |first_rc: i32| {
+        // Every `cl` but call `call` exits 1 (a refused resume); that one
+        // exits `rc`.
+        let run_at = |call: i32, rc: i32| {
             let script = format!(
-                "n=0; cl() {{ n=$((n+1)); echo \"cl $n $1\"; if [ $n -eq 1 ]; then return {first_rc}; fi; return 0; }}; {chain}"
+                "n=0; cl() {{ n=$((n+1)); echo \"cl $n $1\"; if [ $n -eq {call} ]; then return {rc}; fi; return 1; }}; {chain}"
             );
             let out = std::process::Command::new("sh")
                 .args(["-c", &script])
@@ -2865,19 +2870,24 @@ mod tests {
                 out.status.code(),
             )
         };
+        let all = "cl 1 --resume\ncl 2 --session-id\ncl 3 --name";
         for killed in [134, 135, 137, 139] {
-            let (out, code) = run(killed);
-            assert_eq!(out, "cl 1 --resume", "{killed}");
-            assert_eq!(code, Some(killed));
+            // A killed resume, a killed first life (`--session-id`, a new
+            // session's), a killed fresh start: the pane ends there.
+            assert_eq!(run_at(1, killed), ("cl 1 --resume".into(), Some(killed)));
+            assert_eq!(
+                run_at(2, killed),
+                ("cl 1 --resume\ncl 2 --session-id".into(), Some(killed))
+            );
+            assert_eq!(run_at(3, killed), (all.into(), Some(killed)));
         }
-        // Resume refused, or Ctrl-C: the next `cl` runs, then the shell.
+        // Refused, or Ctrl-C: the chain goes on, then the shell.
         for rc in [1, 130] {
-            let (out, code) = run(rc);
-            assert_eq!(out, "cl 1 --resume\ncl 2 --session-id\nSHELL", "{rc}");
-            assert_eq!(code, Some(0));
+            assert_eq!(run_at(1, rc), (format!("{all}\nSHELL"), Some(0)));
         }
         // A person's own exit: straight to the shell.
-        assert_eq!(run(0).0, "cl 1 --resume\nSHELL");
+        assert_eq!(run_at(1, 0).0, "cl 1 --resume\nSHELL");
+        assert_eq!(run_at(2, 0).0, "cl 1 --resume\ncl 2 --session-id\nSHELL");
     }
 
     #[test]
@@ -2942,7 +2952,7 @@ mod tests {
             "got: {cmd}"
         );
         assert!(
-            cmd.contains("|| cl --name 'dev-x';"),
+            cmd.contains(" cl --name 'dev-x'; rc=$?;"),
             "bare fallback missing: {cmd}"
         );
         assert!(cmd.contains("exec ${SHELL"), "got: {cmd}");

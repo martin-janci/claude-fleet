@@ -53,7 +53,7 @@ pub const UNSURE: &str = "unsure";
 /// The words a run may answer.
 pub const ANSWERS: &[&str] = &["enter", "recreate", "wait", "needs_person", UNSURE];
 /// The answers autofix turns into a fix (a person still presses it).
-pub const ACTIONABLE: &[&str] = &["enter", "recreate"];
+pub const ACTIONABLE: &[&str] = &["recreate"];
 
 /// The instruction, read literally.
 pub const INSTRUCTIONS: &str = concat!(
@@ -174,12 +174,10 @@ pub async fn ask(
     )
     .await;
     match out.proposal() {
-        Some(a) if ACTIONABLE.contains(&a.value.as_str()) || a.value == "wait" => {
-            Triaged::Proposed {
-                answer: a.value.clone(),
-                run_id: out.run_id,
-            }
-        }
+        Some(a) if ACTIONABLE.contains(&a.value.as_str()) => Triaged::Proposed {
+            answer: a.value.clone(),
+            run_id: out.run_id,
+        },
         _ => Triaged::Recorded,
     }
 }

@@ -92,22 +92,13 @@ pub enum FixPlan {
         tmux_name: String,
         profile: String,
     },
-    /// Press Enter in a session whose screen J2 read as stuck and no pane
-    /// rule knows, because the decision model said Enter gets it moving
-    /// (`decide::stuck_triage`, run `run_id`). Always a person's press.
-    /// Refused when the session is Control's own, started another turn
-    /// (`turn_seq`), is no longer read as stuck, or a rule now knows the
-    /// screen; nothing is typed while someone is attached.
-    AiPressEnter {
-        session_id: i64,
-        host: String,
-        tmux_name: String,
-        turn_seq: i64,
-        run_id: i64,
-    },
-    /// Restart such a session on its own conversation, because the model
-    /// said Claude Code crashed or is wedged. Refused as [`FixPlan::AiPressEnter`]
-    /// is, and while a turn is running.
+    /// Restart a session whose screen J2 read as stuck and no pane rule
+    /// knows, because the decision model said Claude Code crashed or is
+    /// wedged (`decide::stuck_triage`, run `run_id`). Always a person's
+    /// press. Refused when the session is Control's own, started another
+    /// turn (`turn_seq`), is no longer read as stuck, a rule now knows the
+    /// screen, or a turn is running. (The model's "press Enter" stays words
+    /// on the finding: the screen read hides an unsent draft, r13-1.)
     AiRecreate {
         session_id: i64,
         turn_seq: i64,
@@ -120,6 +111,10 @@ pub enum FixPlan {
     RestartAgent {
         host: String,
     },
+    /// A plan this build does not know (a newer hub wrote it). Read so the
+    /// finding still lists; applying it is refused.
+    #[serde(other)]
+    Unknown,
 }
 
 /// A step the app takes for a finding that has no fix fleet can run: a

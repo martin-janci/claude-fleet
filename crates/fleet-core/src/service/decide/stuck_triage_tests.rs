@@ -147,10 +147,10 @@ async fn it_needs_the_reply_text_consent_too() {
 async fn assist_proposes_a_closed_word_once_per_turn() {
     let w = world();
     w.on("assist", true);
-    let fake = Fake::answering(vec![says("enter", 0.9), says("recreate", 0.9)]);
+    let fake = Fake::answering(vec![says("recreate", 0.9), says("enter", 0.9)]);
     match w.ask(&fake, 1).await {
         Triaged::Proposed { answer, run_id } => {
-            assert_eq!(answer, "enter");
+            assert_eq!(answer, "recreate");
             assert!(run_id.is_some());
         }
         other => panic!("{other:?}"),
@@ -159,8 +159,12 @@ async fn assist_proposes_a_closed_word_once_per_turn() {
     assert_eq!(w.ask(&fake, 1).await, Triaged::Skipped);
     assert_eq!(fake.calls(), 1);
     let t = w.answer(1).unwrap();
-    assert_eq!((t.answer.as_str(), t.turn_seq), ("enter", 1));
+    assert_eq!((t.answer.as_str(), t.turn_seq), ("recreate", 1));
     assert!(w.answer(2).is_none(), "another turn has no answer");
+    // Enter (and wait) are words on the finding, not a proposal (r13-1),
+    // yet autofix still reads them.
+    assert_eq!(w.ask(&fake, 2).await, Triaged::Recorded);
+    assert_eq!(w.answer(2).unwrap().answer, "enter");
     // What was sent: the prepared screen, and the closed options only.
     let seen = fake.seen.lock().unwrap();
     let state = seen[0].state.to_string();

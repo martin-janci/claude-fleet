@@ -274,6 +274,9 @@ pub struct Candidate {
     pub failed_attempts: u32,
     /// When the latest of them failed ([`retry_backoff`] runs from it).
     pub last_failed_at: Option<i64>,
+    /// [`EVENT_FAILED`] events since `lost_at`: this loss episode's own
+    /// failed restores (the per-episode ceiling counts these, r12-2).
+    pub episode_failures: u32,
     /// `session_restore_failed` events this loss episode (any restore's),
     /// which bound [`TRANSPORT_GRACE_PER_EPISODE`].
     pub row_failures: u32,
@@ -370,7 +373,13 @@ pub fn plan(cands: &[Candidate], cfg: &AutoRestoreConfig, now: i64) -> Vec<Plann
         // 24 h pause: once the refusal is written (and Control told the
         // session needs a Restore) fleet does not try again by itself when
         // the window rolls on (r04-4).
-        if c.skipped.iter().any(|d| d == SKIP_BUDGET) {
+        // Only when this episode's OWN restores failed that often: a budget
+        // spent by restores that worked (earlier losses the same day)
+        // still lets the window roll on (r12-2).
+        // While the window is still spent the refusal stays written once.
+        if c.skipped.iter().any(|d| d == SKIP_BUDGET)
+            && (c.episode_failures >= cfg.max_attempts || c.attempts >= cfg.max_attempts)
+        {
             continue;
         }
         let host_restores = per_host.entry(c.host_alias.as_str()).or_default();
@@ -918,8 +927,11 @@ fn candidates(s: &Store, cfg: &AutoRestoreConfig, now: i64) -> Option<Vec<Candid
                     .saturating_sub(u32::from(refund));
                 let load = host.and_then(|h| host_load(h, cfg, starting_on(&h.alias), now));
                 let held = crate::service::run_login::relaunch_refusal(s, r.id, now);
-                let signed_out = crate::service::sessions::stored_launch(s, r.id)
-                    .ok()
+                // Only a Claude pane signs in with the host's Claude login
+                // (a Codex or Hermes row does not, r12-3).
+                let signed_out = (r.agent == crate::store::AGENT_CLAUDE)
+                    .then(|| crate::service::sessions::stored_launch(s, r.id).ok())
+                    .flatten()
                     .and_then(|l| {
                         crate::service::login_health::signed_out_reason(
                             s,
@@ -982,6 +994,9 @@ fn candidates(s: &Store, cfg: &AutoRestoreConfig, now: i64) -> Option<Vec<Candid
                     }),
                     attempts,
                     failed_attempts,
+                    episode_failures: s
+                        .count_session_events_since(r.id, &[EVENT_FAILED], lost_at)
+                        .unwrap_or(0),
                     last_failed_at: s
                         .last_session_event_at(r.id, EVENT_FAILED, now)
                         .ok()
@@ -1366,6 +1381,7 @@ mod tests {
             attempts: 0,
             failed_attempts: 0,
             last_failed_at: None,
+            episode_failures: 0,
             row_failures: 0,
             skipped: vec![],
             deferred_noted: Vec::new(),
@@ -1390,7 +1406,14 @@ mod tests {
         let mut c = cand(1, "process_died", 0);
         c.skipped = vec![SKIP_BUDGET.into()];
         c.attempts = 0;
-        assert!(plan(&[c], &cfg, 10_000).is_empty());
+        c.episode_failures = cfg.max_attempts;
+        assert!(plan(&[c.clone()], &cfg, 10_000).is_empty());
+        // Spent by restores that worked (earlier losses): the window rolls.
+        c.episode_failures = 0;
+        assert_eq!(
+            actions(&plan(&[c], &cfg, 10_000)),
+            vec![(1, Action::Restore)]
+        );
     }
 
     /// r04-5: a failed restore waits before the next try, longer each time.

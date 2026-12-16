@@ -205,27 +205,11 @@ fn ai_finding(cx: &ScanCx, r: &SessionRow) -> Option<Finding> {
             ));
             match t.answer.as_str() {
                 "enter" => (
-                    " The AI suggests pressing Enter. Look at the screen first if you can: \
-                     Enter answers whatever is highlighted."
+                    " The AI suggests pressing Enter. Look at the screen before you do: \
+                     text typed but not sent would go with it, and Enter answers whatever \
+                     is highlighted. Fleet does not press it for you."
                         .to_string(),
-                    Some(Fix {
-                        summary: format!("Press Enter in {n} (AI suggestion)"),
-                        changes: vec![format!(
-                            "Presses Enter once in the session's pane on {host}, as the AI's \
-                             read of the screen suggests. Nothing is typed when someone is \
-                             attached, or when the session moved on since the screen was read."
-                        )],
-                        safety: Safety::NeedsApproval,
-                        reversible: false,
-                        auto: false,
-                        plan: FixPlan::AiPressEnter {
-                            session_id: r.id,
-                            host: host.to_string(),
-                            tmux_name: r.tmux_name.clone(),
-                            turn_seq: r.turn_seq,
-                            run_id: t.run_id,
-                        },
-                    }),
+                    None,
                 ),
                 "recreate" => (
                     " The AI reads Claude Code itself as crashed or wedged, and suggests \
@@ -262,7 +246,9 @@ fn ai_finding(cx: &ScanCx, r: &SessionRow) -> Option<Finding> {
             }
         }
     };
-    let (advice, fix) = if steered && fix.is_some() {
+    // Said for every answer, not only one with a fix: the advice tells a
+    // person what to press, and here fleet never presses anything.
+    let (advice, fix) = if steered {
         (format!("{advice}{CONTROLLER}"), None)
     } else {
         (advice, fix)
@@ -537,39 +523,30 @@ mod tests {
         assert_eq!(f.kind, "stuck.ai");
         assert!(f.body.fix.is_none(), "no suggestion, no fix");
         let id = ai_cx(None).sessions[0].id;
-        for (answer, plan) in [
-            (
-                "enter",
-                FixPlan::AiPressEnter {
-                    session_id: id,
-                    host: "h1".into(),
-                    tmux_name: "work-1".into(),
-                    turn_seq: 7,
-                    run_id: 42,
-                },
-            ),
-            (
-                "recreate",
-                FixPlan::AiRecreate {
-                    session_id: id,
-                    turn_seq: 7,
-                    run_id: 42,
-                },
-            ),
-        ] {
-            let f = only(&ai_cx(Some(answer)));
-            let fix = f.body.fix.expect(answer);
-            assert_eq!(fix.plan, plan);
-            assert_eq!(fix.safety, Safety::NeedsApproval, "{answer}");
-            assert!(!fix.auto, "{answer}");
-            assert!(f.body.evidence.iter().any(|e| e.contains("80% sure")));
-        }
-        for answer in ["wait", "needs_person"] {
+        let f = only(&ai_cx(Some("recreate")));
+        let fix = f.body.fix.expect("recreate");
+        assert_eq!(
+            fix.plan,
+            FixPlan::AiRecreate {
+                session_id: id,
+                turn_seq: 7,
+                run_id: 42,
+            }
+        );
+        assert_eq!(fix.safety, Safety::NeedsApproval);
+        assert!(!fix.auto);
+        assert!(f.body.evidence.iter().any(|e| e.contains("80% sure")));
+        // r13-1: Enter stays words: the screen read hides an unsent draft.
+        for answer in ["enter", "wait", "needs_person"] {
             let f = only(&ai_cx(Some(answer)));
             assert!(f.body.fix.is_none(), "{answer}");
         }
+        assert!(only(&ai_cx(Some("enter")))
+            .body
+            .explanation
+            .contains("not sent"));
         // An answer about another turn is not this screen's.
-        let mut c = ai_cx(Some("enter"));
+        let mut c = ai_cx(Some("recreate"));
         c.ai_triage[0].turn_seq = 6;
         assert!(only(&c).body.fix.is_none());
     }

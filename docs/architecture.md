@@ -483,7 +483,8 @@ bullet for the area you are about to change.
   another signed-in login on its host through `restart_session { profile }`,
   by itself only onto a login of the session's own account; `stuck.ai`, a
   screen J2 read as stuck that no rule knows, offers the decision model's
-  `stuck_triage` step, Enter or a restart, always for a person to press) and
+  `stuck_triage` step: a restart, always for a person to press, or its
+  advice in words) and
   `host_unreachable` (`host_unreachable.rs`: why the last probe failed, read
   from `hosts.last_probe_error*` with `ssh_diag`'s wording, and whether the
   host's address is a private one, so a timeout or a name that stops
