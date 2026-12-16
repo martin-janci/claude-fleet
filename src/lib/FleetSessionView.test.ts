@@ -257,4 +257,17 @@ describe('FleetSessionView: viewed stamps (review w01-8)', () => {
       hidden.mockRestore();
     }
   });
+
+  // Review w45-3: the Board, Missions or a task drawn over it hide it.
+  it('stamps nothing while an overlay covers it, and again once it shows', async () => {
+    const seen = { ...session, last_viewed_at: 10, last_stop_at: 5 } as SessionRow;
+    const { rerender } = render(FleetSessionView, { props: { fleet: company, session: seen, visible: false } });
+    await tick();
+    await rerender({ fleet: company, session: { ...seen, last_stop_at: 20 }, visible: false });
+    await tick();
+    await tick();
+    expect(touches()).toBe(0);
+    await rerender({ fleet: company, session: { ...seen, last_stop_at: 20 }, visible: true });
+    await vi.waitFor(() => expect(touches()).toBe(1));
+  });
 });

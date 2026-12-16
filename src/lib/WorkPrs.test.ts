@@ -11,6 +11,7 @@ import { openExternal } from './open_external';
 import WorkPrs from './WorkPrs.svelte';
 import { expectAccessible } from './a11y_check';
 import { sessions } from './sessions';
+import { noteWorkChanged } from './work_view';
 import { PRIMARY, _resetFleetsForTest, _setFleetRowsForTest, _setFleetsForTest, emptyRows, fleetFilter, type FleetInfo } from './fleets';
 import { session } from './hosts_fixture';
 import { prChecksLabel, prDiffstat, prRef, prStateLabel, type PullRequestRow } from './prs';
@@ -81,17 +82,32 @@ describe('WorkPrs', () => {
   });
 
   // Review w30-6: an orphan PR moves no session row; the open page re-reads
-  // on the hub's orphan cadence.
-  it('re-reads every 10 minutes while open, and stops when it goes', async () => {
+  // on a slow backstop for a hub without the `prs` frame.
+  it('re-reads every 30 minutes while open, and stops when it goes', async () => {
     vi.useFakeTimers();
     try {
       const { unmount } = render(WorkPrs);
       await flush();
       const before = calls().length;
-      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      await vi.advanceTimersByTimeAsync(30 * 60_000);
       expect(calls().length).toBe(before + 1);
       unmount();
-      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      await vi.advanceTimersByTimeAsync(30 * 60_000);
+      expect(calls().length).toBe(before + 1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // Review w45-2: the hub's `work:changed {what:"prs"}` re-reads at once.
+  it('re-reads on the hub saying the PR list moved', async () => {
+    vi.useFakeTimers();
+    try {
+      render(WorkPrs);
+      await flush();
+      const before = calls().length;
+      noteWorkChanged([{ what: 'prs' }]);
+      await vi.advanceTimersByTimeAsync(600);
       expect(calls().length).toBe(before + 1);
     } finally {
       vi.useRealTimers();

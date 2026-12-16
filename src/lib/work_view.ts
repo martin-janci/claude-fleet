@@ -93,6 +93,14 @@ export interface WorkTreeFilters {
   label?: string;
   /** The order inside each section; absent is `activity`. */
   sort?: WorkSort;
+  /** One order over every task, not cut by org and group first (review
+   *  w37-1): List and Board only (`listingFilters`). Never part of a saved
+   *  view. An older hub ignores it. */
+  flat?: boolean;
+  /** Leave out Done tasks last touched before this unix time: the List and
+   *  Board's Done window, fixed once per listing (it is part of the cursor's
+   *  filter hash). Never part of a saved view. An older hub ignores it. */
+  done_since?: number;
 }
 
 /** `filters.sort`: needing you then the latest activity (the default), the
@@ -947,6 +955,11 @@ export async function workTree(q: WorkTreeQuery = {}): Promise<Result<WorkTreePa
   const n = normalizeFilters(q.filters);
   const filters: WorkTreeFilters = { ...n, archived: n.archived === true };
   if (q.filters?.archived_only === true) filters.archived_only = true;
+  // The listing's own fields (`listingFilters`): never saved, so
+  // `normalizeFilters` drops them; carried here as given (review w45-1).
+  if (q.filters?.flat === true) filters.flat = true;
+  const since = q.filters?.done_since;
+  if (typeof since === 'number' && Number.isInteger(since)) filters.done_since = since;
   const r = await workTreeOnce(q, filters);
   if (r.ok || filters.sort !== 'priority' || !refusesSort(r.error)) return r;
   // A hub from before the priority sort refuses the whole read over it.
@@ -1868,9 +1881,12 @@ export type WorkChanged =
   | { what: 'org'; task_id?: string }
   | { what: 'rule'; rule_id?: number }
   | { what: 'view'; view_id?: number }
+  /** The hub's orphan pass refreshed a PR with no live session (review
+   *  w30-6, w45-2): the Pull requests page re-reads. */
+  | { what: 'prs' }
   | { what: 'resync' };
 
-const WHATS = new Set(['placement', 'org', 'rule', 'view', 'resync']);
+const WHATS = new Set(['placement', 'org', 'rule', 'view', 'prs', 'resync']);
 
 /** Read one `work:changed` payload; `null` for anything malformed or a
  *  `what` this build does not know (a newer hub's), which the caller drops. */
@@ -1889,6 +1905,8 @@ export function parseWorkChanged(payload: unknown): WorkChanged | null {
     case 'view':
       if (p.view_id !== undefined && typeof p.view_id !== 'number') return null;
       return p.view_id === undefined ? { what: 'view' } : { what: 'view', view_id: p.view_id };
+    case 'prs':
+      return { what: 'prs' };
     default:
       return { what: 'resync' };
   }

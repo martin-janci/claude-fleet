@@ -141,6 +141,28 @@ describe('onWorkChangedDebounced', () => {
     }
   });
 
+  // Review w45-2: a bump that is only `prs` reaches the readers that ask for it.
+  it('skips a prs-only bump unless the reader asked for it', () => {
+    vi.useFakeTimers();
+    try {
+      const tree = vi.fn();
+      const prs = vi.fn();
+      const offTree = onWorkChangedDebounced(tree, () => 100);
+      const offPrs = onWorkChangedDebounced(prs, () => 100, undefined, { prs: true });
+      bumpWorkChanged('prs');
+      vi.advanceTimersByTime(200);
+      expect(tree).not.toHaveBeenCalled();
+      expect(prs).toHaveBeenCalledTimes(1);
+      bumpWorkChanged('prs', 'placement');
+      vi.advanceTimersByTime(200);
+      expect(tree).toHaveBeenCalledTimes(1);
+      offTree();
+      offPrs();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('with a max wait, a steady stream of bumps cannot hold the run back', () => {
     vi.useFakeTimers();
     try {

@@ -6,6 +6,7 @@
 import { derived, writable } from 'svelte/store';
 import { invokeCmd, type Result } from './result';
 import { refreshTrackersHealth } from './tracker_health';
+import { setUsagePauseLine } from './account_usage';
 
 export const SETTING_KEYS = {
   reconcileIntervalSecs: 'reconcile.interval_secs',
@@ -547,6 +548,10 @@ export function settingInt(map: FleetSettings, key: SettingKey): number {
   const n = Number.parseInt(map[key] ?? SETTING_DEFAULTS[key], 10);
   return Number.isFinite(n) && n >= 0 ? n : Number.parseInt(SETTING_DEFAULTS[key], 10);
 }
+
+// The usage meters keep a reading past the pause line on show until its
+// reset, as the hub keeps acting on it (review w31-3).
+fleetSettings.subscribe((m) => setUsagePauseLine(settingInt(m, SETTING_KEYS.accountsPauseAt)));
 
 /** Parse a JSON `alias → path` map setting; `{}` on anything malformed. */
 export function settingPathMap(map: FleetSettings, key: string): Record<string, string> {

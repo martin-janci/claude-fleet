@@ -2,9 +2,23 @@
 // grouped by status in the client — To do, Doing, Done (last 7 days), by the
 // same rule as the Board (`taskColumnOf`) — with
 // native subtasks and agent jobs nested under a listed parent.
-import type { WorkTask } from './work_view';
+import type { WorkTask, WorkTreeFilters } from './work_view';
 
 export const DONE_WINDOW_SECS = 7 * 86_400;
+
+/** The filters List and Board read their one page with (review w45-1,
+ *  w48-4): `flat`, so the page is cut by the sort alone and every org's
+ *  recent tasks make it, not the first org's oldest; and `done_since`, so
+ *  Done tasks outside the window take no place in it. `done_since` is
+ *  computed once per read from `nowSecs` (it is part of the cursor's filter
+ *  hash) and left out with `doneWindow` off (a sprint's Done is everything
+ *  it delivered). The client-side window (`groupTasksByStatus`,
+ *  `groupTasksForBoard`) stays: it is a no-op on a hub that applied
+ *  `done_since`, and an older hub ignores both fields. Neither field is
+ *  ever part of a saved view (`normalizeFilters` drops them). */
+export function listingFilters(filters: WorkTreeFilters, nowSecs: number, doneWindow = true): WorkTreeFilters {
+  return doneWindow ? { ...filters, flat: true, done_since: nowSecs - DONE_WINDOW_SECS } : { ...filters, flat: true };
+}
 
 /** When a task last moved, for the Done window: its sessions' activity, or
  *  its own last change (a status set by a person, a tracker update). A task

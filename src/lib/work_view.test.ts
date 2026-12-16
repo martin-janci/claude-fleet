@@ -235,6 +235,8 @@ describe('filters', () => {
     });
     expect(normalizeFilters({ org: -1, tracker: 1.5 })).toEqual({});
     expect(normalizeFilters(null)).toEqual({});
+    // Review w45-1: the listing's own fields never reach a saved view.
+    expect(normalizeFilters({ flat: true, done_since: 1_700_000_000 })).toEqual({});
   });
 
   it('keys equal filters equally, whatever the field order', () => {

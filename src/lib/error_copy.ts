@@ -13,7 +13,9 @@ import { leftOfUsed } from './account_usage';
  */
 const PLAIN: Record<string, string> = {
   E_SSH: "Couldn't reach the host over SSH",
-  E_SSH_TIMEOUT: 'The host took too long to answer over SSH',
+  // Review w42-2: also a connection that dropped mid-run, not only a
+  // blown wall clock (the hub's own text goes under Details).
+  E_SSH_TIMEOUT: 'The SSH connection to the host timed out or dropped',
   E_HOST_OFFLINE: 'The host is offline',
   E_AGENT_OFFLINE: "The host's agent is offline",
   E_AGENT_PROTOCOL: "The host's agent answered in a way this version doesn't understand",

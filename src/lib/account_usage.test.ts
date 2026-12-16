@@ -10,6 +10,7 @@ import {
   formatReset,
   formatResetShort,
   freshness,
+  setUsagePauseLine,
   leftPct,
   loginHeadroomText,
   limitWording,
@@ -120,9 +121,24 @@ describe('freshness', () => {
     // changed: it goes stale, never expired.
     const old = NOW - 4 * 86400;
     expect(freshness('weekly', old, NOW + 3600, NOW, 100)).toBe('stale');
-    expect(freshness('weekly', old, NOW + 3600, NOW, 99)).toBe('expired');
     expect(freshness('weekly', old, NOW - 1, NOW, 100)).toBe('expired');
     expect(freshness('weekly', old, null, NOW, 100)).toBe('expired');
+  });
+
+  // Review w31-3: past the pause line the hub keeps refusing on the reading
+  // until its reset, so the meters keep it (stale), whatever its age.
+  it('keeps a window past the pause line stale until its reset', () => {
+    const old = NOW - 4 * 86400;
+    try {
+      expect(freshness('weekly', old, NOW + 3600, NOW, 93)).toBe('stale');
+      expect(freshness('weekly', old, NOW + 3600, NOW, 89)).toBe('expired');
+      expect(freshness('weekly', old, NOW - 1, NOW, 93)).toBe('expired');
+      setUsagePauseLine(95);
+      expect(freshness('weekly', old, NOW + 3600, NOW, 93)).toBe('expired');
+      expect(freshness('weekly', old, NOW + 3600, NOW, 99)).toBe('stale');
+    } finally {
+      setUsagePauseLine(90);
+    }
   });
 });
 

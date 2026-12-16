@@ -102,9 +102,9 @@ describe('toasts store', () => {
     pushError({ code: 'E_SSH_TIMEOUT', message: 'timed out' }, 'Refresh sessions failed', undefined, { read: true });
     const messages = get(toasts).map((t) => t.message);
     expect(messages).toContain(
-      'Kill failed: The host took too long to answer over SSH. It may have gone through anyway. The list refreshes; check it before trying again',
+      'Kill failed: The SSH connection to the host timed out or dropped. It may have gone through anyway. The list refreshes; check it before trying again',
     );
-    expect(messages).toContain('Refresh sessions failed: The host took too long to answer over SSH');
+    expect(messages).toContain('Refresh sessions failed: The SSH connection to the host timed out or dropped');
   });
 
   it('pushError also reports to the hub error channel', () => {

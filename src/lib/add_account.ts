@@ -168,6 +168,24 @@ export interface LoginRemoved {
   profile: string;
   /** Made-up accounts (`apikey-`, `setuptoken-`) no login uses any more, now deleted. */
   accounts_removed?: string[];
+  /** Live sessions under the profile that started while it was being
+   *  removed (an automatic switch, another client's start): they lost
+   *  their login and need a Switch account (review w26-4, w48-5). */
+  started_meanwhile?: string[];
+}
+
+/** The toast after a Remove: a plain note, or a warning naming the
+ *  sessions that started under the login while it went (review w48-5). */
+export function loginRemovedToast(
+  host: string,
+  profile: string,
+  r: Pick<LoginRemoved, 'started_meanwhile'> | null | undefined,
+): { kind: 'info' | 'warning'; message: string } {
+  const started = (Array.isArray(r?.started_meanwhile) ? r.started_meanwhile : []).filter((s) => typeof s === 'string');
+  if (started.length === 0) return { kind: 'info', message: `Profile ${profile} removed from ${host}.` };
+  const names = started.join(', ');
+  const verb = started.length === 1 ? 'started under it meanwhile and needs' : 'started under it meanwhile and need';
+  return { kind: 'warning', message: `Profile ${profile} removed from ${host}; ${names} ${verb} Switch account.` };
 }
 
 /** Take the login profile `profile` off `host`: its login pane closes, fleet's

@@ -449,6 +449,24 @@ describe('outbox: settling into the transcript', () => {
     expect(h.msgs()).toEqual([]);
   });
 
+  it('the previous identical prompt, sent within the minute, does not settle a lost repeat (review w45-5)', async () => {
+    const h = harness({ 1: idle() });
+    // "yes" delivered 40 s ago, on screen when the second "yes" goes.
+    const prev = new Date(Date.now() - 40_000).toISOString();
+    h.box.enqueue(A, { kind: 'prompt', text: 'yes', seen: 1, seenAt: prev });
+    await flush();
+    h.sends[0].done({ ok: false, error: { code: 'E_HUB_UNREACHABLE', message: 'lost', details: { connection_lost: true } } });
+    await flush();
+    const ancient = new Date(Date.now() - 3_600_000).toISOString();
+    const turn = (at: string) => ({ prompt: 'yes', at, ended_at: at, items: [] });
+    // Load older reveals an older "yes": two copies, but neither after the send.
+    h.box.settle(A.id, { ...conv(), turns: [turn(ancient), turn(prev)] }, { quiet: true, turnSeq: 2 });
+    expect(h.msgs()).toHaveLength(1);
+    const now = new Date().toISOString();
+    h.box.settle(A.id, { ...conv(), turns: [turn(ancient), turn(prev), turn(now)] }, { quiet: true, turnSeq: 3 });
+    expect(h.msgs()).toEqual([]);
+  });
+
   it('a repeat of an earlier prompt waits for a NEW turn carrying it', async () => {
     const h = harness({ 1: idle() });
     await sentOne(h, 'continue', 1);
