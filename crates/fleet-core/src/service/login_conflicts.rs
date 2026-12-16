@@ -78,6 +78,10 @@ pub enum LoginConflict {
         profile: Option<String>,
         copies: Vec<LoginAt>,
     },
+    /// A kind a newer hub sends that this build does not know (w16-6):
+    /// read as this, so the whole answer still decodes.
+    #[serde(other)]
+    Unknown,
 }
 
 impl LoginConflict {
@@ -123,6 +127,10 @@ impl LoginConflict {
                     others.join(" and ")
                 )
             }
+            LoginConflict::Unknown => format!(
+                "{alias}: a login conflict this version of the app does not know; update it to \
+                 read what the hub found."
+            ),
         }
     }
 }
@@ -240,7 +248,7 @@ impl Flagged {
                             set.insert((h.alias.clone(), l));
                         }
                     }
-                    LoginConflict::Copied { .. } => {}
+                    LoginConflict::Copied { .. } | LoginConflict::Unknown => {}
                 }
             }
         }
@@ -587,6 +595,13 @@ mod tests {
         assert_eq!(
             v,
             serde_json::json!({"kind": "shared_account", "logins": [null, "p"]})
+        );
+        assert_eq!(
+            serde_json::from_value::<LoginConflict>(serde_json::json!({
+                "kind": "a_kind_from_a_newer_hub", "logins": []
+            }))
+            .unwrap(),
+            LoginConflict::Unknown
         );
         assert_eq!(
             serde_json::to_value(LoginConflict::KeychainAndFile).unwrap(),

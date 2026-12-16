@@ -4,25 +4,35 @@
 //!
 //! | cause          | read from                                   | fix                                   |
 //! |----------------|---------------------------------------------|---------------------------------------|
-//! | agent_offline  | `E_AGENT_OFFLINE` / `E_AGENT_PROTOCOL`      | restart `fleet-agent` over SSH: Safe, automatic (needs an `ssh_alias`) |
+//! | agent_offline  | `E_AGENT_OFFLINE`                           | restart `fleet-agent` over SSH: Safe, automatic (needs an `ssh_alias`; none for an agent that never connected) |
+//! | agent_protocol | `E_AGENT_PROTOCOL`                          | none (the agent is connected; update it) |
 //! | dns            | ssh "Could not resolve hostname"            | none                                  |
 //! | timeout        | `E_SSH_TIMEOUT`, ssh "connect to host …"    | none                                  |
 //! | refused        | ssh "Connection refused"                    | none                                  |
 //! | handshake      | ssh `kex_exchange_identification`           | none                                  |
 //! | auth           | ssh "Permission denied (…)"                 | none                                  |
 //! | host_key       | ssh "Host key verification failed."         | none (a person checks the key)        |
+//! | host_key_changed | the same, under ssh's CHANGED banner      | none (fleet never accepts a changed key) |
 //! | unknown        | anything else                               | none                                  |
 //!
 //! **VPN.** A host whose address is a private one ([`private_net`]: RFC 1918,
 //! the CGNAT range Tailscale and WireGuard meshes use, a unique-local IPv6
-//! address, a `.ts.net` / `.lan` / `.local` / `.internal` name or a bare
-//! one) is reachable only over a VPN or the hub's own network. When such a
-//! host times out or its name stops resolving, the finding says so: the
-//! usual cause is the tunnel, not the host. Fleet does not bring a VPN up.
+//! address, a `.ts.net` / `.lan` / `.local` / `.internal` name; a bare name
+//! says nothing, every ssh config alias is one) is reachable only over a VPN
+//! or the hub's own network. When such a host times out or its name stops
+//! resolving, the finding says so: the usual cause is the tunnel, not the
+//! host. A host the hub reaches through a ProxyJump / ProxyCommand gets no
+//! such hint: the failure may be the jump's. Fleet does not bring a VPN up.
+//!
+//! The ssh cause is read from the kind the probe already named in the
+//! stored message (`ssh_diag::failure_line`: `"<kind summary>: <ssh's last
+//! line>"`), and from ssh's own wording only for a message of another path.
 //!
 //! A host is reported once it has not answered for [`GRACE_SECS`]
 //! ([`AGENT_GRACE_SECS`] for an agent host, which redials by itself after a
-//! hub restart), so one missed probe opens nothing. Hidden hosts and `local`
+//! hub restart), so one missed probe opens nothing. The silence is the one
+//! this process observed (`auto_restore::observed_silence`): the time the
+//! hub itself was off or asleep is not the host's. Hidden hosts and `local`
 //! are never reported.
 //!
 //! Its own detector id (not a `host.*` variant): a fix's re-scan clears the
@@ -45,6 +55,9 @@ pub const KIND: &str = "host_unreachable";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cause {
     AgentOffline,
+    /// The agent is connected and answers with a frame this hub cannot
+    /// read (`E_AGENT_PROTOCOL`): a version skew, not an absent agent.
+    AgentProtocol,
     Dns,
     Timeout,
     Refused,
@@ -59,6 +72,7 @@ impl Cause {
     pub fn as_str(self) -> &'static str {
         match self {
             Cause::AgentOffline => "agent_offline",
+            Cause::AgentProtocol => "agent_protocol",
             Cause::Dns => "dns",
             Cause::Timeout => "timeout",
             Cause::Refused => "refused",
@@ -94,13 +108,37 @@ fn ssh_kind(message: &str) -> Option<SshFailureKind> {
     })
 }
 
+/// The kind the probe itself named: its stored message opens with the
+/// kind's summary (`ssh_diag::failure_line`), and carries only ssh's LAST
+/// line after it, so ssh's wording alone cannot tell a changed key from an
+/// unknown one, or a failed ProxyJump from a dropped handshake (w05-1).
+fn stored_kind(message: &str) -> Option<SshFailureKind> {
+    use SshFailureKind::*;
+    [
+        HostKeyChanged,
+        HostKeyUnknown,
+        AuthDenied,
+        DnsFail,
+        Refused,
+        Timeout,
+        Handshake,
+    ]
+    .into_iter()
+    .filter_map(|k| message.find(k.summary()).map(|at| (at, k)))
+    .min_by_key(|(at, _)| *at)
+    .map(|(_, k)| k)
+}
+
 /// PURE: why the last probe of a host failed.
 pub fn cause(transport: &str, code: Option<&str>, message: Option<&str>) -> Cause {
     let code = code.unwrap_or_default();
-    if code == codes::E_AGENT_OFFLINE || code == codes::E_AGENT_PROTOCOL {
+    if code == codes::E_AGENT_OFFLINE {
         return Cause::AgentOffline;
     }
-    match message.and_then(ssh_kind) {
+    if code == codes::E_AGENT_PROTOCOL {
+        return Cause::AgentProtocol;
+    }
+    match message.and_then(|m| stored_kind(m).or_else(|| ssh_kind(m))) {
         Some(SshFailureKind::DnsFail) => Cause::Dns,
         Some(SshFailureKind::Timeout) => Cause::Timeout,
         Some(SshFailureKind::Refused) => Cause::Refused,
@@ -209,8 +247,19 @@ fn restart_agent(alias: &str) -> Fix {
     }
 }
 
-fn explain(alias: &str, c: Cause, net: Option<&str>, address: Option<&str>, ssh: bool) -> String {
+/// `ssh_alias`: the name the hub's ssh config knows the host by (what a
+/// person types after `ssh`); `never`: the host has never answered.
+fn explain(
+    alias: &str,
+    c: Cause,
+    net: Option<&str>,
+    address: Option<&str>,
+    ssh_alias: Option<&str>,
+    never: bool,
+) -> String {
     let at = address.unwrap_or(alias);
+    let ssh = ssh_alias.is_some();
+    let dest = ssh_alias.unwrap_or(alias);
     let vpn = |what: &str| match net {
         Some(kind) => format!(
             " {alias} is reached at {at}, {kind}: fleet gets there only over a VPN or its own \
@@ -221,6 +270,18 @@ fn explain(alias: &str, c: Cause, net: Option<&str>, address: Option<&str>, ssh:
         None => String::new(),
     };
     match c {
+        Cause::AgentOffline if never => format!(
+            "{alias} is set to talk to fleet through a fleet-agent, and no agent has ever \
+             connected for it. Install the agent on {alias} (`install_agent`, or Hosts → \
+             {alias} → Install agent), or start it there by hand (`fleet-agent run`). Fleet \
+             restarts nothing on a host whose agent it has never seen."
+        ),
+        Cause::AgentProtocol => format!(
+            "{alias}'s fleet-agent is connected, but it answers in a way this hub cannot read. \
+             That is usually a version skew between the agent and the hub: update the agent on \
+             {alias} to the hub's version. Restarting it brings the same binary back, so fleet \
+             does not."
+        ),
         Cause::AgentOffline => {
             let way_in = if ssh {
                 "Fleet can still sign in over SSH and restart the agent.".to_string()
@@ -265,14 +326,16 @@ fn explain(alias: &str, c: Cause, net: Option<&str>, address: Option<&str>, ssh:
         ),
         Cause::HostKey => format!(
             "The hub has never recorded {alias}'s SSH host key under the name it now uses, so \
-             ssh will not connect. Check the key and accept it once from the hub (Hosts → \
-             {alias} → Verify host key, or `ssh {at}` on the hub)."
+             ssh will not connect. Check the key and accept it once on the hub: `ssh {dest}` \
+             asks for it, or add it with `ssh-keyscan -H` for the name and port the hub's ssh \
+             config gives {dest}."
         ),
         Cause::HostKeyChanged => format!(
             "{alias}'s SSH host key is not the one the hub recorded. After a reinstall that is \
              expected; otherwise something else answers at that address. Fleet never accepts a \
-             changed key by itself: check it, then remove the old one on the hub \
-             (`ssh-keygen -R {at}`) and connect again."
+             changed key by itself: check it, then remove the old one on the hub (`ssh-keygen -R` \
+             with the name the hub's ssh config gives {dest}, as `[name]:port` when the port is \
+             not 22) and connect again with `ssh {dest}`."
         ),
         Cause::Unknown => format!(
             "Fleet cannot reach {alias}, and the error is not one it recognises. The evidence \
@@ -307,8 +370,18 @@ pub fn scan(cx: &ScanCx) -> Vec<Finding> {
         let agent = h.transport == "agent";
         let silent_for = h.last_reachable_at.map(|t| cx.now - t);
         let grace = if agent { AGENT_GRACE_SECS } else { GRACE_SECS };
+        // The grace runs on the silence this process observed (w05-3): the
+        // row's `last_reachable_at` also counts the time the hub itself was
+        // off or asleep, after which every host would have none.
+        let down_since = cx
+            .host_down_since
+            .iter()
+            .find(|(a, _)| a == &h.alias)
+            .map(|(_, t)| *t);
+        let observed =
+            crate::service::auto_restore::observed_silence(h.last_reachable_at, down_since, cx.now);
         // Never answered: nothing to wait for, but only once it was probed.
-        match silent_for {
+        match observed {
             Some(s) if s < grace => continue,
             None if h.last_pinged_at.is_none() => continue,
             _ => {}
@@ -322,11 +395,18 @@ pub fn scan(cx: &ScanCx) -> Vec<Finding> {
         let address = address_of(cx, h);
         // An agent dials out: where the hub would SSH to says nothing about
         // why the agent is gone.
+        // Nor does the address of a host behind a jump: its timeout may be
+        // the bastion's (w05-8).
         let net = address
             .filter(|_| matches!(c, Cause::Dns | Cause::Timeout))
+            .filter(|_| !cx.proxied_hosts.iter().any(|a| a == &h.alias))
             .and_then(private_net);
-        let has_ssh = h.ssh_alias.as_deref().is_some_and(|a| !a.is_empty());
-        let fix = (c == Cause::AgentOffline && has_ssh).then(|| restart_agent(alias));
+        let ssh_alias = h.ssh_alias.as_deref().filter(|a| !a.is_empty());
+        let has_ssh = ssh_alias.is_some();
+        // An agent that never connected was never installed (or only ever
+        // run by hand): there is no service to restart (w05-4).
+        let never = h.last_reachable_at.is_none();
+        let fix = (c == Cause::AgentOffline && has_ssh && !never).then(|| restart_agent(alias));
         let mut evidence = vec![format!("cause: {}", c.as_str())];
         evidence.push(match silent_for {
             Some(s) => format!("{alias} last answered {} ago", ago(s)),
@@ -342,7 +422,13 @@ pub fn scan(cx: &ScanCx) -> Vec<Finding> {
             evidence.push(format!("vpn: {} is {kind}", address.unwrap_or(alias)));
         }
         let title = match (c, net) {
+            (Cause::AgentOffline, _) if never => {
+                format!("{alias}'s fleet agent has never connected")
+            }
             (Cause::AgentOffline, _) => format!("{alias}'s fleet agent is not connected"),
+            (Cause::AgentProtocol, _) => {
+                format!("{alias}'s fleet agent answers in a way this hub cannot read")
+            }
             (Cause::Dns | Cause::Timeout, Some(_)) => {
                 format!("{alias} is unreachable: its VPN or private network looks down")
             }
@@ -368,7 +454,7 @@ pub fn scan(cx: &ScanCx) -> Vec<Finding> {
             severity: Severity::Blocking,
             body: FindingBody {
                 title,
-                explanation: explain(alias, c, net, address, has_ssh),
+                explanation: explain(alias, c, net, address, ssh_alias, never),
                 evidence,
                 fix,
                 action: None,
@@ -411,7 +497,130 @@ mod tests {
                 ..Default::default()
             }],
             hosts: vec![h],
+            // Watched failing since its last answer.
+            host_down_since: vec![(alias.into(), NOW - silent)],
             ..Default::default()
+        }
+    }
+
+    /// Review w05-1: the probe stores `failure_line`'s text, which names the
+    /// kind and keeps only ssh's last line.
+    #[test]
+    fn the_cause_is_read_from_the_kind_the_probe_stored() {
+        use crate::ssh_diag::failure_line;
+        let stored = |stderr: &str| {
+            let line = failure_line(Some(255), stderr).unwrap();
+            cause("ssh", Some("E_SSH"), Some(&line))
+        };
+        // A changed key is not an unknown one: the banner is not stored.
+        assert_eq!(
+            stored(
+                "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
+                 @    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n\
+                 @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
+                 Host key verification failed.\n"
+            ),
+            Cause::HostKeyChanged
+        );
+        assert_eq!(stored("Host key verification failed.\n"), Cause::HostKey);
+        // A ProxyJump whose jump timed out is a timeout, not sshd dropping
+        // the connection.
+        assert_eq!(
+            stored(
+                "ssh: connect to host bastion port 22: Connection timed out\n\
+                 Connection closed by UNKNOWN port 65535\n"
+            ),
+            Cause::Timeout
+        );
+        assert_eq!(
+            stored("Connection reset by 203.0.113.7 port 22\n"),
+            Cause::Handshake
+        );
+        assert_eq!(
+            stored("Connection to 203.0.113.7 port 22 timed out\n"),
+            Cause::Timeout
+        );
+        assert_eq!(
+            stored("me@box: Permission denied (publickey).\n"),
+            Cause::Auth
+        );
+    }
+
+    /// Review w05-5: the agent is connected; restarting it changes nothing.
+    #[test]
+    fn an_agent_that_answers_unreadably_is_not_called_offline_nor_restarted() {
+        let c = down(
+            "mefistos",
+            "agent",
+            900,
+            Some(("E_AGENT_PROTOCOL", "unexpected frame")),
+        );
+        let f = only(&c);
+        assert!(f
+            .body
+            .evidence
+            .contains(&"cause: agent_protocol".to_string()));
+        assert!(f.body.title.contains("cannot read"), "{}", f.body.title);
+        assert!(f.body.explanation.contains("update the agent"));
+        assert!(f.body.fix.is_none());
+    }
+
+    /// Review w05-3: the hub was off or asleep; the host row's last answer
+    /// is hours old, but this process has watched it fail for a minute.
+    #[test]
+    fn the_time_the_hub_itself_was_away_is_not_the_hosts_silence() {
+        let err = Some(("E_SSH_TIMEOUT", "ssh timed out"));
+        let mut c = down("h1", "ssh", 32_400, err);
+        c.host_down_since = vec![("h1".into(), NOW - 60)];
+        assert!(scan(&c).is_empty(), "inside the grace");
+        // Not seen failing by this process at all yet.
+        c.host_down_since.clear();
+        assert!(scan(&c).is_empty(), "not watched yet");
+        c.host_down_since = vec![("h1".into(), NOW - GRACE_SECS)];
+        let f = only(&c);
+        // The evidence still says when it last answered.
+        assert!(f.body.evidence.iter().any(|e| e.contains("9 h ago")));
+    }
+
+    /// Review w05-4: an agent host whose agent never connected has no
+    /// service to restart.
+    #[test]
+    fn an_agent_that_never_connected_is_to_be_installed_not_restarted() {
+        let mut c = down("h1", "agent", 900, Some(("E_AGENT_OFFLINE", "x")));
+        c.hosts[0].last_reachable_at = None;
+        let f = only(&c);
+        assert!(f.body.fix.is_none());
+        assert!(f.body.title.contains("never connected"), "{}", f.body.title);
+        assert!(f.body.explanation.contains("install_agent"));
+    }
+
+    /// Review w05-8: the timeout of a host behind a bastion may be the
+    /// bastion's.
+    #[test]
+    fn a_host_behind_a_jump_gets_no_vpn_hint() {
+        let mut c = down(
+            "mac",
+            "ssh",
+            900,
+            Some(("E_SSH", "host unreachable (timeout / no route): x")),
+        );
+        c.host_addresses = vec![("mac".into(), "10.8.0.5".into())];
+        assert!(only(&c).body.title.contains("VPN"));
+        c.proxied_hosts = vec!["mac".into()];
+        let f = only(&c);
+        assert!(!f.body.title.contains("VPN"), "{}", f.body.title);
+        assert!(!f.body.explanation.contains("WireGuard"));
+    }
+
+    /// Review w05-8: the key advice names the ssh alias and no control the
+    /// app does not have.
+    #[test]
+    fn the_host_key_advice_names_the_ssh_alias() {
+        for c in [Cause::HostKey, Cause::HostKeyChanged] {
+            let said = explain("box", c, None, Some("10.8.0.5"), Some("box-ext"), false);
+            assert!(said.contains("ssh box-ext"), "{said}");
+            assert!(!said.contains("Verify host key"), "{said}");
+            assert!(!said.contains("-R 10.8.0.5"), "{said}");
         }
     }
 
@@ -663,6 +872,7 @@ mod tests {
     fn every_cause_has_words_a_person_can_act_on() {
         for c in [
             Cause::AgentOffline,
+            Cause::AgentProtocol,
             Cause::Dns,
             Cause::Timeout,
             Cause::Refused,
@@ -672,7 +882,7 @@ mod tests {
             Cause::HostKeyChanged,
             Cause::Unknown,
         ] {
-            let said = explain("box", c, None, Some("box.example"), true);
+            let said = explain("box", c, None, Some("box.example"), Some("box"), false);
             assert!(said.contains("box"), "{c:?}: {said}");
             assert!(said.len() > 60, "{c:?}: {said}");
         }
