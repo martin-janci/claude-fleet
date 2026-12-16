@@ -195,7 +195,7 @@ pub fn check_line(
         }
     };
     let mut person_fail_redone = false;
-    let recorded = recorded
+    let own = recorded
         .iter()
         .find(|r| r.line == line)
         .map(|r| {
@@ -214,7 +214,7 @@ pub fn check_line(
             "the work changed since a person found it not met",
         ));
     }
-    if let Some(r) = recorded {
+    if let Some(r) = own {
         let mut c = check(
             line,
             kind,
