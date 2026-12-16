@@ -621,17 +621,29 @@ pub fn mission_condition_of(
         };
     }
     if reason == "question" {
-        let loop_asks = open()
+        let first = open()
             .filter(|c| c.kind == "ask")
             .min_by_key(|c| c.created_at)
-            .is_some_and(|c| c.source == "loop");
-        if loop_asks {
-            return Condition {
-                key: format!("m{id}:loop_ask"),
-                text: format!(
+            .filter(|c| c.source == "loop");
+        if let Some(c) = first {
+            // An ask about no task (the spent attempts, a grant's host) is
+            // worded by its own question (review w43-6).
+            let question = c
+                .payload
+                .as_ref()
+                .and_then(|p| p.get("question"))
+                .and_then(|q| q.as_str())
+                .filter(|_| c.work_item_id.is_none());
+            let text = match question {
+                Some(q) => format!("mission #{id} \"{name}\" waits on a person: {q}"),
+                None => format!(
                     "mission #{id} \"{name}\" waits on a person: fleet asks what to do about \
                      one of its tasks (a failure, a check, or a run it cannot start)"
                 ),
+            };
+            return Condition {
+                key: format!("m{id}:loop_ask"),
+                text,
             };
         }
     }

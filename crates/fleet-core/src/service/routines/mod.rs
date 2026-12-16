@@ -459,7 +459,9 @@ pub fn failing(store: &Mutex<Store>, scope: &ViewScope) -> Result<Vec<FailingRou
         let Some(run) = s.latest_unskipped_routine_run(r.id)? else {
             continue;
         };
-        if !fix::failed(&run) {
+        // A run a person stopped by killing its session is not news to
+        // them (review w43-3): no Inbox row, no notification.
+        if !fix::failed(&run) || run.error_code.as_deref() == Some(fix::E_RUN_KILLED) {
             continue;
         }
         let failed_at = run.finished_at.unwrap_or(run.started_at);

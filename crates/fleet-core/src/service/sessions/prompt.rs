@@ -1023,9 +1023,11 @@ pub async fn send_system_prompt(
 /// a caller that does not hold it already: a fleet reminder, a nudge or a
 /// message header never lands inside, or glued onto, a queued prompt's
 /// paste-then-Enter. Checked again on the row read in the lane: a session
-/// at a dialog or stuck is refused (`E_INVALID_STATE`), since Enter would
-/// answer the dialog. A caller already in the lane (inside
-/// `deferred::send_direct`) calls [`send_system_prompt`] itself.
+/// at a dialog or stuck, or one being moved (review w44-5: a turn typed
+/// into the source during the carry forks it), is refused
+/// (`E_INVALID_STATE`), since Enter would answer the dialog. A caller
+/// already in the lane (inside `deferred::send_direct`) calls
+/// [`send_system_prompt`] itself.
 pub async fn send_system_prompt_in_lane(
     host_alias: &str,
     tmux_name: &str,
@@ -1034,6 +1036,36 @@ pub async fn send_system_prompt_in_lane(
     store: &Mutex<Store>,
     ssh: &Arc<SshClient>,
 ) -> Result<(), IpcError> {
+    match send_system_prompt_in_lane_unless_busy(host_alias, tmux_name, prompt, submit, store, ssh)
+        .await?
+    {
+        LaneSend::Sent => Ok(()),
+        LaneSend::NotNow(e) => Err(e),
+    }
+}
+
+/// What [`send_system_prompt_in_lane_unless_busy`] did.
+#[derive(Debug)]
+pub enum LaneSend {
+    Sent,
+    /// Nothing was typed, for a reason that passes (a dialog, a stuck
+    /// session, a move in flight): the `E_INVALID_STATE` refusal
+    /// [`send_system_prompt_in_lane`] returns. A caller that retries on a
+    /// later pass treats it as "not now" rather than a failure (review
+    /// w44-4).
+    NotNow(IpcError),
+}
+
+/// [`send_system_prompt_in_lane`], telling a refusal that passes apart from
+/// a failure.
+pub async fn send_system_prompt_in_lane_unless_busy(
+    host_alias: &str,
+    tmux_name: &str,
+    prompt: &str,
+    submit: bool,
+    store: &Mutex<Store>,
+    ssh: &Arc<SshClient>,
+) -> Result<LaneSend, IpcError> {
     let id = crate::ipc_error::lock(store)?
         .get_session(tmux_name, host_alias)?
         .map(|r| r.id)
@@ -1044,18 +1076,38 @@ pub async fn send_system_prompt_in_lane(
             )
         })?;
     let _lane = super::deferred::typing_lane(store, id).await;
+    if let Some(e) = lane_refusal(store, id, tmux_name, submit)? {
+        return Ok(LaneSend::NotNow(e));
+    }
+    send_system_prompt(host_alias, tmux_name, prompt, submit, store, ssh).await?;
+    Ok(LaneSend::Sent)
+}
+
+/// Why nothing may be typed into session `id` now, read in its lane.
+fn lane_refusal(
+    store: &Mutex<Store>,
+    id: i64,
+    tmux_name: &str,
+    submit: bool,
+) -> Result<Option<IpcError>, IpcError> {
+    if crate::service::move_session::move_in_flight(store, id) {
+        return Ok(Some(IpcError::new(
+            codes::E_INVALID_STATE,
+            format!("session {tmux_name} is being moved; nothing was typed"),
+        )));
+    }
     if let Some(row) = crate::ipc_error::lock(store)?.get_session_by_id(id)? {
         if submit && (row.claude_status.as_deref() == Some("blocked") || row.stuck_kind.is_some()) {
-            return Err(IpcError::new(
+            return Ok(Some(IpcError::new(
                 codes::E_INVALID_STATE,
                 format!(
                     "session {tmux_name} is waiting on {}; nothing was typed",
                     row.stuck_kind.as_deref().unwrap_or("a dialog")
                 ),
-            ));
+            )));
         }
     }
-    send_system_prompt(host_alias, tmux_name, prompt, submit, store, ssh).await
+    Ok(None)
 }
 
 // --- broadcast_prompt (fan-out to matching work sessions) ------------------

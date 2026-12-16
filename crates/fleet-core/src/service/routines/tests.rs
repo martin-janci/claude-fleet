@@ -42,6 +42,8 @@ struct FakeSpawn {
     untypable: Mutex<Option<String>>,
     /// The finished runs' sessions closed: `(host, tmux name)`.
     closed: Mutex<Vec<(String, String)>>,
+    /// Closing a session fails (review w43-7).
+    close_fails: AtomicBool,
 }
 
 #[async_trait::async_trait]
@@ -89,6 +91,9 @@ impl tick::Spawn for FakeSpawn {
         Ok(())
     }
     async fn close(&self, host_alias: &str, tmux_name: &str) -> Result<(), IpcError> {
+        if self.close_fails.load(Ordering::SeqCst) {
+            return Err(IpcError::new(codes::E_SSH, "tmux said no"));
+        }
         self.closed
             .lock()
             .unwrap()
@@ -160,6 +165,7 @@ fn fx() -> Fx {
         typed: Mutex::new(Vec::new()),
         untypable: Mutex::new(None),
         closed: Mutex::new(Vec::new()),
+        close_fails: AtomicBool::new(false),
     });
     let deps = Deps {
         store: Arc::clone(&store),
@@ -922,7 +928,35 @@ async fn a_finished_runs_idle_session_is_closed_unless_kept() {
             rusqlite::params![later, queued],
         )
         .unwrap();
+    // Review w43-7: the journal records a close only once the kill landed,
+    // not on every pass a failing kill is tried again.
+    lock(&f.store)
+        .unwrap()
+        .conn_ref()
+        .execute(
+            "UPDATE sessions SET claude_session_id = 'c-run4' WHERE id = ?1",
+            [sids[4].0],
+        )
+        .unwrap();
+    let journaled = || -> i64 {
+        lock(&f.store)
+            .unwrap()
+            .conn_ref()
+            .query_row(
+                "SELECT COUNT(*) FROM work_journal WHERE claude_session_id = 'c-run4' \
+                 AND kind = 'tidy'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    f.fake.close_fails.store(true, Ordering::SeqCst);
+    tick_once(&f.deps, later + 10).await;
+    tick_once(&f.deps, later + 15).await;
+    assert_eq!(journaled(), 0, "no close was made");
+    f.fake.close_fails.store(false, Ordering::SeqCst);
     tick_once(&f.deps, later + 20).await;
+    assert_eq!(journaled(), 1);
     let closed: Vec<String> = f
         .fake
         .closed

@@ -294,13 +294,17 @@ pub fn name_session_work_as(
 /// create sends the title, notes and parent read when Promote was pressed,
 /// and the read-back then writes them over the task, so an edit made
 /// meanwhile was lost and a new parent ignored.
-fn refuse_while_promoting(s: &Store, item: &WorkItemRow) -> Result<(), IpcError> {
+///
+/// A status set is refused too (review w44-2): the read-back wrote the
+/// tracker's status over it. Once the ticket exists, fleet refuses edits to
+/// a tracker's ticket, so the refusal sends the person to the tracker.
+pub(crate) fn refuse_while_promoting(s: &Store, item: &WorkItemRow) -> Result<(), IpcError> {
     match s.promotion_of(item.id)? {
         Some(w) if w.state == "pending" => Err(IpcError::new(
             codes::E_INVALID_STATE,
             format!(
-                "{} is being created at its tracker; change it once it is the ticket \
-                 (or its promotion failed)",
+                "{} is being created at its tracker; change it at the tracker once it is \
+                 created (or here, after its promotion failed)",
                 item.key.as_deref().unwrap_or("this task")
             ),
         )),

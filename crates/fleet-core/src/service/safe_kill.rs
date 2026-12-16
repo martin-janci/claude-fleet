@@ -160,7 +160,7 @@ fn make_nonce() -> String {
 /// give fleet a deterministic signal regardless of how Claude phrases the
 /// rest of its reply.
 pub fn build_safe_kill_prompt(nonce: &str) -> String {
-    build_safe_kill_prompt_for(nonce, None)
+    build_safe_kill_prompt_for(nonce, None, false)
 }
 
 /// [`build_safe_kill_prompt`] for a session whose pull request `merged_pr`
@@ -168,14 +168,29 @@ pub fn build_safe_kill_prompt(nonce: &str) -> String {
 /// feature branch with an open PR" made Claude commit a leftover untracked
 /// file, push (recreating the deleted branch) and open a second PR of
 /// commits that were already merged.
-pub fn build_safe_kill_prompt_for(nonce: &str, merged_pr: Option<&str>) -> String {
+///
+/// `removes_tree`: fleet will remove the session's tracked worktree once
+/// the reply is READY (no other session works in it). Only then is Claude
+/// asked to clear untracked leftovers, and never by naming a local secrets
+/// file: in a main checkout, or a tree another session keeps, fleet removes
+/// nothing and a deleted `.env.local` would be lost for nothing (review
+/// w44-1).
+pub fn build_safe_kill_prompt_for(
+    nonce: &str,
+    merged_pr: Option<&str>,
+    removes_tree: bool,
+) -> String {
+    let untracked = if removes_tree {
+        "fleet then removes this worktree, and only a clean one: delete untracked build \
+         output; if an untracked file must be kept, reply FAILED and name it."
+    } else {
+        "fleet removes no files here: leave untracked build or local files alone."
+    };
     let merged = match merged_pr {
         Some(url) => format!(
             " This branch's pull request {url} is already merged: work that is in it is \
              preserved. Do not push this branch again and do not open another pull request for \
-             it. fleet removes only a clean worktree: delete untracked files that are not work \
-             (build output, local copies such as `.env.local`); if any must be kept, reply \
-             FAILED and name them. Only work that is NOT in the merged pull request still has to \
+             it. {untracked} Only work that is NOT in the merged pull request still has to \
              be preserved, on a new branch."
         ),
         None => String::new(),
@@ -306,7 +321,7 @@ pub async fn safe_kill_session(
 
     // Read + state-update happens under one lock; the SSH send afterwards is
     // off-lock.
-    let (row, nonce, merged_pr) = {
+    let (row, nonce, merged_pr, removes_tree) = {
         let s = lock(store)?;
         let row = s
             .get_session(&args.tmux_name, &args.host_alias)?
@@ -351,11 +366,22 @@ pub async fn safe_kill_session(
         // Best-effort timeline entry.
         let _ = s.insert_session_event(row.id, "safe_kill_requested", Some(&nonce));
         let merged_pr = merged_pr_of(&s, &row);
-        (row, nonce, merged_pr)
+        // Whether READY ends in a worktree removal (review w44-1).
+        let removes_tree = match merged_pr {
+            Some(_) => {
+                let base = match row.project_id {
+                    Some(pid) => s.project_base_path(pid)?,
+                    None => None,
+                };
+                removable_tree(&s, row.id, row.worktree_id, base.as_deref())?.is_some()
+            }
+            None => false,
+        };
+        (row, nonce, merged_pr, removes_tree)
     };
     let session_id = row.id;
 
-    let prompt = build_safe_kill_prompt_for(&nonce, merged_pr.as_deref());
+    let prompt = build_safe_kill_prompt_for(&nonce, merged_pr.as_deref(), removes_tree);
     // Reuse the existing send-keys path. send_prompt validates inputs again
     // (harmless) and records a `prompt_sent` timeline entry. Typed as a
     // direct send: in the session's typing lane, taking its idle moment, so
@@ -1402,17 +1428,25 @@ mod tests {
     #[test]
     fn the_prompt_for_a_merged_pr_asks_for_no_second_push_or_pr() {
         let url = "https://github.com/acme/app/pull/7";
-        let p = build_safe_kill_prompt_for("deadbeef", Some(url));
+        let p = build_safe_kill_prompt_for("deadbeef", Some(url), true);
         assert!(p.contains(url), "{p}");
         assert!(p.contains("already merged"), "{p}");
         assert!(p.contains("do not open another pull request"), "{p}");
         // Review w30-3: fleet removes only a clean tree, so the prompt does
         // not tell Claude to leave untracked files where they are.
-        assert!(p.contains("fleet removes only a clean worktree"), "{p}");
+        assert!(p.contains("only a clean one"), "{p}");
         assert!(!p.contains("alone"), "{p}");
+        // Review w44-1: a local secrets file is never named for deletion.
+        assert!(!p.contains(".env"), "{p}");
         assert!(p.contains("SAFE_REMOVE_READY_deadbeef"));
+        // No tree to remove (a main checkout, or a tree another session
+        // keeps): nothing is to be deleted.
+        let kept = build_safe_kill_prompt_for("deadbeef", Some(url), false);
+        assert!(kept.contains("already merged"), "{kept}");
+        assert!(!kept.contains("delete"), "{kept}");
+        assert!(kept.contains("alone"), "{kept}");
         assert_eq!(
-            build_safe_kill_prompt_for("deadbeef", None),
+            build_safe_kill_prompt_for("deadbeef", None, false),
             build_safe_kill_prompt("deadbeef")
         );
         assert!(!build_safe_kill_prompt("deadbeef").contains("already merged"));
@@ -1468,7 +1502,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(merged_pr_of(&s, &row()).as_deref(), Some(url));
-        let p = build_safe_kill_prompt_for("n", merged_pr_of(&s, &row()).as_deref());
+        let p = build_safe_kill_prompt_for("n", merged_pr_of(&s, &row()).as_deref(), false);
         assert!(p.contains("already merged"), "{p}");
     }
 

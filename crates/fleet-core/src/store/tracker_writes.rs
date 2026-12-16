@@ -133,6 +133,9 @@ fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TrackerWriteRow> {
 /// ([`Store::mark_tracker_write_sending`]).
 pub const WRITE_SENDING: &str = "sending";
 
+/// An ended link's PR: `(link id, PR url, org, source)`.
+pub type EndedPrLink = (i64, String, Option<i64>, String);
+
 impl Store {
     /// Queue a write, due now. `true` when a row was added; `false` when the
     /// same write is already queued, done or given up.
@@ -448,6 +451,23 @@ impl Store {
              ORDER BY s.id",
         )?;
         let rows = stmt.query_map([item_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// The ended confirmed links to `item_id` whose session had a PR, as
+    /// their snapshot keeps it: `(link id, PR url, org, source)` (review
+    /// w44-3: after a merge the session is usually gone, and its PR lives
+    /// only in the ended link).
+    pub fn ended_pr_links_of_item(&self, item_id: i64) -> Result<Vec<EndedPrLink>, IpcError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, snap_pr_url, snap_org_id, source FROM work_links \
+             WHERE item_id = ?1 AND ended_at IS NOT NULL AND state = 'confirmed' \
+               AND snap_pr_url IS NOT NULL AND snap_pr_url <> '' \
+             ORDER BY id",
+        )?;
+        let rows = stmt.query_map([item_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 

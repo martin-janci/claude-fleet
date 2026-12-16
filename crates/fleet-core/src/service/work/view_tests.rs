@@ -3651,3 +3651,79 @@ fn a_flat_page_ignores_the_org_order_and_done_since_drops_old_done_tasks() {
         "a recent done task stays"
     );
 }
+
+/// Review w44-7: `done_since` is the client's Done window. What it leaves
+/// out is counted in `done_hidden`, not in "Hidden by filters"; a done
+/// subtask of an open parent stays on its card, while one under an old
+/// done root goes with it; and a cursor stays valid when the next page
+/// sends another `done_since`.
+#[test]
+fn done_since_is_the_done_window_not_a_filter() {
+    let w = world();
+    done_item(&w, "9", "TK-9");
+    let (open_parent, done_kid, done_root, kid_of_done) = {
+        let s = w.st.lock().unwrap();
+        let mk = |key: &str, status: &str, parent: Option<i64>| {
+            let id = s.create_local_work_item(Some(key), key).unwrap().id;
+            s.set_item_status(id, status).unwrap();
+            if parent.is_some() {
+                s.set_local_parent(id, parent).unwrap();
+            }
+            id
+        };
+        let open_parent = mk("LOC-1", "todo", None);
+        let done_kid = mk("LOC-2", "done", Some(open_parent));
+        let done_root = mk("LOC-3", "done", None);
+        let kid_of_done = mk("LOC-4", "todo", Some(done_root));
+        (open_parent, done_kid, done_root, kid_of_done)
+    };
+    let since = crate::store::now_unix() + 3_600;
+    let filters = WorkTreeFilters {
+        done_since: Some(since),
+        ..Default::default()
+    };
+    let p = page(&w, &OrgScope::All, filters.clone());
+    let ids: Vec<&str> = p.tasks.iter().map(|t| t.task_id.as_str()).collect();
+    let id = |i: i64| format!("item:{i}");
+    assert!(ids.contains(&id(open_parent).as_str()), "{ids:?}");
+    assert!(
+        ids.contains(&id(done_kid).as_str()),
+        "a done subtask of an open parent stays"
+    );
+    assert!(!ids.contains(&id(done_root).as_str()), "{ids:?}");
+    assert!(
+        !ids.contains(&id(kid_of_done).as_str()),
+        "it goes with its root"
+    );
+    assert!(!keys(&p).contains(&"TK-9".to_string()));
+    assert_eq!(p.hidden_by_filters, 0, "no filter is set");
+    assert_eq!(p.done_hidden, 2, "TK-9 and LOC-3, not LOC-4");
+
+    // Paging: the first page's cursor serves a next read with another
+    // `done_since`.
+    let first = tree(
+        &w.st,
+        &vs(&OrgScope::All),
+        &TreeArgs {
+            filters: filters.clone(),
+            limit: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let cursor = first.next_cursor.expect("more than one task");
+    tree(
+        &w.st,
+        &vs(&OrgScope::All),
+        &TreeArgs {
+            filters: WorkTreeFilters {
+                done_since: Some(since + 60),
+                ..filters
+            },
+            cursor: Some(cursor),
+            limit: Some(1),
+            ..Default::default()
+        },
+    )
+    .expect("the cursor holds across done_since");
+}

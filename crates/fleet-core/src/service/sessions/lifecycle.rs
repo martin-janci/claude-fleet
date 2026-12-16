@@ -2270,7 +2270,11 @@ pub(super) async fn kill_session_with(
     // still ghosts the row, as before.
     if let Ok(s) = store.lock() {
         record_kill(&s, id, claude_sid.as_deref());
-        crate::service::routines::tick::on_session_killed(&s, id, now_unix());
+        // Not a move's kill of its source: the turn goes on on the target
+        // (review w43-3), and the run settles from there.
+        if !crate::service::move_session::move_in_flight(store, id) {
+            crate::service::routines::tick::on_session_killed(&s, id, now_unix());
+        }
         match s.mark_session_killed(id, now_unix()) {
             // Already a ghost before this kill: a resumable loss
             // (`host_reboot`, `tmux_server_gone`, `process_died`) is exempt

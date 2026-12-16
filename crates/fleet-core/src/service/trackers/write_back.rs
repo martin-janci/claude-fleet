@@ -176,6 +176,47 @@ pub fn on_pr(s: &Store, session_id: i64, pr_url: &str) -> Result<usize, IpcError
     Ok(queued)
 }
 
+/// [`on_pr`] for the PRs of `item_id`'s ended links (their session is
+/// gone; the snapshot keeps its PR and org), onto the ticket of `t` the
+/// item just became (review w44-3). The same checks: a person's confirmed
+/// link, the setting, the org. Returns how many writes were newly queued.
+pub fn on_ended_prs(s: &Store, t: &TrackerRow, item_id: i64) -> Result<usize, IpcError> {
+    if !writes_pr_links(t) {
+        return Ok(0);
+    }
+    let Some(key) = s
+        .get_work_item(item_id)?
+        .filter(|i| i.tracker_id == Some(t.id))
+        .and_then(|i| i.key)
+    else {
+        return Ok(0);
+    };
+    let mut queued = 0;
+    for (link_id, url, org, source) in s.ended_pr_links_of_item(item_id)? {
+        if !PERSON_SOURCES.contains(&source.as_str()) || crosses(org, t.org_id) {
+            continue;
+        }
+        let Some(title) = pr_title(&url) else {
+            continue;
+        };
+        if s.enqueue_tracker_write(&NewTrackerWrite {
+            tracker_id: t.id,
+            item_key: &key,
+            op: WRITE_OP_PR_REMOTE_LINK,
+            url: &url,
+            title: &title,
+            link_id: Some(link_id),
+            claude_session_id: None,
+            session_org_id: org,
+            body: None,
+            external_id: None,
+        })? {
+            queued += 1;
+        }
+    }
+    Ok(queued)
+}
+
 /// [`on_pr`] for the PR `session_id` already has, if any: a person just
 /// linked or confirmed its work, or the sync bound its bare key.
 pub fn on_session_pr(s: &Store, session_id: i64) -> Result<usize, IpcError> {
@@ -553,6 +594,13 @@ async fn created(
             {
                 if let Err(e) = on_pr(&s, session_id, &url) {
                     tracing::debug!(session = session_id, error = %e.message, "[write-back] PR link not queued on promotion");
+                }
+            }
+            // And the PRs of its sessions that have ended, from the ended
+            // links' snapshots (review w44-3): the usual case after a merge.
+            if let Some(item) = item_id {
+                if let Err(e) = on_ended_prs(&s, t, item) {
+                    tracing::debug!(item, error = %e.message, "[write-back] ended PR links not queued on promotion");
                 }
             }
         }

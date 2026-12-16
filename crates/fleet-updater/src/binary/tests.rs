@@ -563,6 +563,34 @@ async fn an_interrupted_install_resumes_its_validation() {
     assert_eq!(o, Outcome::Updated(Version::new(0, 5, 4)));
 }
 
+/// Review w34-3 / w50-4: a prepare that failed before any swap, its
+/// updater killed while it reported it, resumes idle on restart: nothing
+/// to roll back, so the running hub is never stopped.
+#[tokio::test]
+async fn a_failed_prepare_interrupted_does_not_stop_the_running_hub() {
+    for phase in [UpdatePhase::Failed, UpdatePhase::RollingBack] {
+        let mut r = rig(Behaviour::Good, Component::Hub);
+        // No decision now: whatever the tick does is the resume alone.
+        r.hub.lock().unwrap().outcome = None;
+        r.u.state.phase = phase;
+        r.u.state.candidate = Some(Candidate {
+            version: Version::new(0, 5, 4),
+            sha256: sha256_hex(&tarball("0.5.4")),
+            schema_to: None,
+        });
+        assert!(r.u.state.previous.is_none());
+        let (o, _) = r.u.tick().await;
+        assert!(
+            !matches!(o, Outcome::RollbackFailed(_) | Outcome::Blocked),
+            "{phase:?}: {o:?}"
+        );
+        assert_eq!(r.u.state.phase, UpdatePhase::Idle, "{phase:?}");
+        let m = r.m.lock().unwrap();
+        assert_eq!(m.stopped, 0, "{phase:?}: the hub was stopped");
+        assert_eq!(m.running.as_deref(), Some("0.5.3"), "{phase:?}");
+    }
+}
+
 /// Review w09-2: in process nothing counts restarts, so a candidate that
 /// keeps dying while it is validated was resumed (and soaked again) forever.
 #[tokio::test]

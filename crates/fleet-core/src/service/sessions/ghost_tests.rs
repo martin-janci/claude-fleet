@@ -260,3 +260,35 @@ fn set_session_tags_replaces_validates_and_clears() {
     .expect_err("missing");
     assert_eq!(err.code, "E_NOTFOUND");
 }
+
+/// Review w44-5: a fleet prompt is not typed into a session being moved
+/// (a turn on the source during the carry forks it). Refused before any
+/// SSH, so the real client is never reached.
+#[test]
+fn a_system_prompt_waits_while_its_session_is_moved() {
+    let store = std::sync::Mutex::new(Store::open_in_memory().unwrap());
+    let id = {
+        let s = store.lock().unwrap();
+        s.upsert_host("local").unwrap();
+        s.upsert_session("dev", "local", None, None, 1, 1, "running", None)
+            .unwrap()
+    };
+    let _claim = crate::service::move_session::MoveClaim::acquire(&store, id).unwrap();
+    let ssh = std::sync::Arc::new(crate::ssh::SshClient::new());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let out = rt
+        .block_on(send_system_prompt_in_lane_unless_busy(
+            "local", "dev", "hello", true, &store, &ssh,
+        ))
+        .unwrap();
+    assert!(
+        matches!(out, LaneSend::NotNow(ref e) if e.code == "E_INVALID_STATE"),
+        "{out:?}"
+    );
+    let err = rt
+        .block_on(send_system_prompt_in_lane(
+            "local", "dev", "hello", true, &store, &ssh,
+        ))
+        .unwrap_err();
+    assert!(err.message.contains("being moved"), "{}", err.message);
+}

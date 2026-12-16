@@ -520,6 +520,33 @@ impl Store {
         self.get_card(self.conn.last_insert_rowid())
     }
 
+    /// Open again the card `decision_id` the loop closed as `stale`, now
+    /// that it asks the same again (review w43-5): `add_card` answers
+    /// `None` for an id already carded, and a held item released and failed
+    /// the same way would otherwise wait with no card. Decided fields are
+    /// cleared and `created_at` is now, so it reads as new activity.
+    pub fn reopen_stale_card(
+        &self,
+        mission_id: i64,
+        decision_id: &str,
+    ) -> Result<Option<CardRow>, IpcError> {
+        let id: Option<i64> = self
+            .conn
+            .query_row(
+                "UPDATE orchestration_cards SET state = 'open', decided_by = NULL, \
+                   decided_at = NULL, note = NULL, created_at = ?3 \
+                 WHERE orchestration_project_id = ?1 AND decision_id = ?2 AND state = 'stale' \
+                 RETURNING id",
+                rusqlite::params![mission_id, decision_id, now_unix()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match id {
+            Some(id) => self.get_card(id),
+            None => Ok(None),
+        }
+    }
+
     pub fn get_card(&self, id: i64) -> Result<Option<CardRow>, IpcError> {
         Ok(self
             .conn

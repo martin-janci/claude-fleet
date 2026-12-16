@@ -10417,3 +10417,86 @@ fn a_connection_lost_mid_probe_gets_the_redial_grace() {
         "a protocol error with no connection_lost flag is a real failure"
     );
 }
+
+/// Reviews w27-1, w43-3, w50-3, through the real kill path: a person's
+/// Kill of a run's session closes its open run as killed; a run whose turn
+/// had finished (it only waited for its cost read) closes done.
+#[tokio::test]
+async fn killing_a_routine_runs_session_closes_its_run() {
+    use crate::service::routines::fix::E_RUN_KILLED;
+    async fn killed_run(turn_done: bool) -> crate::store::RoutineRunRow {
+        let store = Mutex::new(Store::open_in_memory().expect("store"));
+        store.lock().unwrap().upsert_host("mefistos").unwrap();
+        let deps = identity_deps(
+            "mefistos",
+            vec![tmux_session("x")],
+            Some(boot_a_pid(Some(1))),
+            vec![],
+        );
+        reconcile_sessions_with(&store, &deps).await.unwrap();
+        let run = {
+            let s = store.lock().unwrap();
+            let id = s.get_session("x", "mefistos").unwrap().expect("row").id;
+            let routine = s
+                .insert_routine(
+                    None,
+                    None,
+                    &crate::store::RoutineFields {
+                        name: "sweep".into(),
+                        trigger: "cron".into(),
+                        host_alias: "mefistos".into(),
+                        prompt: "go".into(),
+                        overlap: "skip".into(),
+                        ..Default::default()
+                    },
+                    None,
+                    0,
+                )
+                .unwrap();
+            s.set_session_origin(id, &crate::store::SessionOrigin::routine(routine.id))
+                .unwrap();
+            if turn_done {
+                s.insert_session_event(id, "turn_done", None).unwrap();
+            }
+            s.insert_routine_run(&crate::store::NewRoutineRun {
+                routine_id: routine.id,
+                trigger: "run_now",
+                trigger_ref: None,
+                state: "running",
+                reason: None,
+                session_id: Some(id),
+                scheduled_for: None,
+                at: 1,
+                error_code: None,
+                host_alias: Some("mefistos"),
+            })
+            .unwrap()
+        };
+        let deps = identity_deps("mefistos", vec![], Some(boot_a_pid(Some(1))), vec![]);
+        let ssh = Arc::new(SshClient::new());
+        kill_session_with(
+            KillSessionArgs {
+                host_alias: "mefistos".into(),
+                name: "x".into(),
+                force: false,
+            },
+            &store,
+            &ssh,
+            &deps,
+        )
+        .await
+        .expect("killed");
+        let after = store
+            .lock()
+            .unwrap()
+            .get_routine_run(run.id)
+            .unwrap()
+            .unwrap();
+        after
+    }
+    let run = killed_run(false).await;
+    assert_eq!(run.state, "failed", "{run:?}");
+    assert_eq!(run.error_code.as_deref(), Some(E_RUN_KILLED));
+    let run = killed_run(true).await;
+    assert_eq!(run.state, "done", "{run:?}");
+}

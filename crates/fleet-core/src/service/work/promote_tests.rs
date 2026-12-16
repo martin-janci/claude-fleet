@@ -422,6 +422,11 @@ async fn a_subtask_of_a_jira_ticket_becomes_its_sub_task_and_keeps_everything() 
             .code,
         codes::E_INVALID_STATE
     );
+    // Review w44-2: and a status set, which the read-back would overwrite.
+    let e = crate::service::work::status::set_status(&f.store, &OrgScope::All, f.subtask, "done")
+        .unwrap_err();
+    assert_eq!(e.code, codes::E_INVALID_STATE);
+    assert!(e.message.contains("at the tracker"), "{}", e.message);
     {
         let s = f.store.lock().unwrap();
         let w = s.promotion_of(f.subtask).unwrap().unwrap();

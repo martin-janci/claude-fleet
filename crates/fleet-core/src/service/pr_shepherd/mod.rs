@@ -186,6 +186,26 @@ pub struct Seen {
     /// `(session, head, condition)` whose PR another session was already
     /// nudged about, in an earlier tick (w40-1).
     pub nudged_elsewhere: HashSet<(i64, String, &'static str)>,
+    /// When a nudge last found a person attached to the session's pane,
+    /// by `(session, head, condition)` (review w30-5).
+    pub attached: HashMap<(i64, String, &'static str), i64>,
+}
+
+/// How long a pane found attached is left alone before it is probed
+/// again (review w30-5): each probe is an SSH round trip per tick.
+pub const ATTACHED_RECHECK_SECS: i64 = crate::service::outcome::PR_PROBE_TTL.as_secs() as i64;
+
+type AttachedKey = (usize, i64, String, &'static str);
+
+/// Process-local: when a nudge found a person attached, keyed by the store
+/// (parallel tests keep their own) and `(session, head, condition)`.
+fn attached_seen() -> &'static Mutex<HashMap<AttachedKey, i64>> {
+    static SEEN: std::sync::OnceLock<Mutex<HashMap<AttachedKey, i64>>> = std::sync::OnceLock::new();
+    SEEN.get_or_init(Default::default)
+}
+
+fn store_key(s: &Store) -> usize {
+    s as *const Store as usize
 }
 
 /// What the planner makes of one candidate this tick.
@@ -301,6 +321,12 @@ pub fn judge(
         return Judged::Waiting(format!("it has not been idle for {IDLE_GRACE_SECS} s yet"));
     } else if seen.nudges.get(&c.session_id).copied().unwrap_or(0) >= MAX_NUDGES_PER_DAY {
         Action::Record("skipped:budget".into())
+    } else if seen
+        .attached
+        .get(&(c.session_id, head.clone(), condition.as_str()))
+        .is_some_and(|at| now - at < ATTACHED_RECHECK_SECS)
+    {
+        return Judged::Waiting("a person is attached to its pane".into());
     } else {
         let failing: Vec<String> = c
             .evidence
@@ -444,6 +470,11 @@ pub enum NudgeOutcome {
     /// A person is attached to the pane; nothing was typed. The episode is
     /// left open and tried again on a later tick.
     Attached,
+    /// The session turned busy (a dialog, a move) between the plan and the
+    /// send; nothing was typed, and the next tick plans it again.
+    NotNow,
+    /// The attach probe failed (no such pane): nothing was typed.
+    NoPane,
 }
 
 /// What a merge attempt did.
@@ -537,14 +568,18 @@ impl ShepherdExec for RealShepherdExec {
             std::time::Duration::from_secs(10),
         )
         .await?;
-        if !attached.status.success()
-            || crate::service::playbooks::pane_is_attached(&String::from_utf8_lossy(
-                &attached.stdout,
-            ))
-        {
+        // A probe that fails found no pane, which is not a person attached
+        // (review w30-5): tried again next tick.
+        if !attached.status.success() {
+            return Ok(NudgeOutcome::NoPane);
+        }
+        if crate::service::playbooks::pane_is_attached(&String::from_utf8_lossy(&attached.stdout)) {
             return Ok(NudgeOutcome::Attached);
         }
-        crate::service::sessions::send_system_prompt_in_lane(
+        // A dialog that opened since the tick's snapshot is "not now", as
+        // an attached pane is: recorded `failed:`, it spent the episode for
+        // this head (review w44-4).
+        match crate::service::sessions::send_system_prompt_in_lane_unless_busy(
             host_alias,
             tmux_name,
             prompt,
@@ -552,8 +587,11 @@ impl ShepherdExec for RealShepherdExec {
             &self.store,
             &self.ssh,
         )
-        .await?;
-        Ok(NudgeOutcome::Sent)
+        .await?
+        {
+            crate::service::sessions::LaneSend::Sent => Ok(NudgeOutcome::Sent),
+            crate::service::sessions::LaneSend::NotNow(_) => Ok(NudgeOutcome::NotNow),
+        }
     }
 
     async fn merge_if_green(
@@ -699,6 +737,15 @@ fn snapshot(s: &Store, now: i64) -> (Vec<Candidate>, HashMap<i64, ShepherdRuleRo
         if let Ok(n) = s.count_shepherd_nudges_since(c.session_id, now - NUDGE_WINDOW_SECS) {
             seen.nudges.insert(c.session_id, n);
         }
+        let key = (store_key(s), c.session_id, head.to_string(), cond.as_str());
+        if let Some(at) = attached_seen()
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&key).copied())
+        {
+            seen.attached
+                .insert((c.session_id, head.to_string(), cond.as_str()), at);
+        }
     }
     (candidates, rules, seen)
 }
@@ -720,7 +767,7 @@ fn still_allowed(store: &Mutex<Store>, project_id: i64, levels: &[&str], now: i6
 /// Plan and apply one tick: nudges first, then at most one merge per
 /// project. Returns the number of episodes and merges recorded.
 pub async fn run_with(store: &Mutex<Store>, exec: &dyn ShepherdExec, now: i64) -> usize {
-    let (planned, merges) = {
+    let (store_key, planned, merges) = {
         let Ok(s) = store.lock() else {
             return 0;
         };
@@ -729,7 +776,13 @@ pub async fn run_with(store: &Mutex<Store>, exec: &dyn ShepherdExec, now: i64) -
             return 0;
         }
         let (candidates, rules, seen) = snapshot(&s, now);
+        let key = store_key(&s);
+        // Forget what no longer applies: past the recheck, or a store gone.
+        if let Ok(mut m) = attached_seen().lock() {
+            m.retain(|k, at| k.0 != key || now - *at < ATTACHED_RECHECK_SECS);
+        }
         (
+            key,
             plan(&candidates, &rules, &seen, now),
             merge::plan_merges(
                 &candidates,
@@ -753,7 +806,23 @@ pub async fn run_with(store: &Mutex<Store>, exec: &dyn ShepherdExec, now: i64) -
             Action::Record(o) => o.clone(),
             Action::Nudge(prompt) => match exec.nudge(&p.host_alias, &p.tmux_name, prompt).await {
                 Ok(NudgeOutcome::Sent) => "nudged".to_string(),
-                Ok(NudgeOutcome::Attached) => continue,
+                Ok(NudgeOutcome::Attached) => {
+                    // Left alone for a while, not probed every tick, and
+                    // `explain` says why (review w30-5).
+                    if let Ok(mut m) = attached_seen().lock() {
+                        m.insert(
+                            (
+                                store_key,
+                                p.session_id,
+                                p.head_oid.clone(),
+                                p.condition.as_str(),
+                            ),
+                            now,
+                        );
+                    }
+                    continue;
+                }
+                Ok(NudgeOutcome::NotNow | NudgeOutcome::NoPane) => continue,
                 Err(e) => {
                     tracing::warn!(
                         host = %p.host_alias,

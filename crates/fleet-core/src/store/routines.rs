@@ -953,6 +953,15 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// Point the open runs of session `from` at `to`: a move's target goes
+    /// on with the source's turn (review w43-3). Returns how many moved.
+    pub fn repoint_open_routine_runs(&self, from: i64, to: i64) -> Result<usize, IpcError> {
+        Ok(self.conn.execute(
+            "UPDATE routine_runs SET session_id = ?2 WHERE session_id = ?1 AND state = 'running'",
+            rusqlite::params![from, to],
+        )?)
+    }
+
     /// Record why a run failed, as a code.
     pub fn set_routine_run_error_code(&self, id: i64, code: &str) -> Result<(), IpcError> {
         self.conn.execute(
