@@ -271,8 +271,16 @@
     e.preventDefault();
     rows[Math.max(0, Math.min(to, rows.length - 1))]?.focus();
   }
+  // Only when the list opens: a list that remounts still open (the last
+  // task ended, a new one started) must not pull the keyboard out of the
+  // composer (review w09-7).
+  let bgWasOpen = false;
   $effect(() => {
-    if (backgroundOpen) bgList?.querySelector('button')?.focus();
+    const open = backgroundOpen;
+    const list = bgList;
+    if (open && !bgWasOpen && list) list.querySelector('button')?.focus();
+    // An open list that is not mounted (no task left) is still "open".
+    if (!open || list) bgWasOpen = open;
   });
   // The count on the button and the gate on the whole control: the panel's
   // flat list, re-added rather than passed twice.

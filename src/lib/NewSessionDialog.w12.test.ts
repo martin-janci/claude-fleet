@@ -338,6 +338,19 @@ describe('w45: a ticket start and the project memory', () => {
     await fireEvent.input(screen.getByTestId('new-worktree-name'), { target: { value: 'main' } });
     await tick();
     expect((screen.getByTestId('create-btn') as HTMLButtonElement).disabled).toBe(true);
+    // The reason is by the field, not only on the disabled button (w09-6).
+    const name = screen.getByTestId('new-worktree-name');
+    expect(screen.getByTestId('new-worktree-error').textContent).toContain('main or master');
+    expect(name.getAttribute('aria-describedby')).toBe(screen.getByTestId('new-worktree-error').id);
+    // A bad base branch marks the base, not the name.
+    await fireEvent.input(name, { target: { value: 'fix-login' } });
+    await fireEvent.input(screen.getByTestId('new-worktree-base'), { target: { value: 'release..1' } });
+    await tick();
+    expect(screen.queryByTestId('new-worktree-error')).toBeNull();
+    expect(name.getAttribute('aria-invalid')).toBe('false');
+    expect(screen.getByTestId('new-worktree-base').getAttribute('aria-invalid')).toBe('true');
+    expect(screen.getByTestId('new-worktree-base-error').textContent?.length).toBeGreaterThan(5);
+    expect((screen.getByTestId('create-btn') as HTMLButtonElement).disabled).toBe(true);
   });
 
   it('a new worktree whose tmux name is live on the host gets a free one (w45-4)', async () => {

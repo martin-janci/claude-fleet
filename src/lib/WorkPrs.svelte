@@ -265,8 +265,14 @@
               {:else}
                 <span data-testid="work-pr-session-gone">{pr.session_name}{#if pr.host_alias}&nbsp;· {pr.host_alias}{/if} (gone)</span>
                 <!-- Review w06-17: with its session gone the row is refreshed
-                     only by the hub's orphan pass, so say how fresh it is. -->
-                {#if pr.state === 'OPEN'}<span data-testid="work-pr-checked">· checked {timeAgo(pr.updated_at)}</span>{/if}
+                     only by the hub's orphan pass, so say how fresh it is.
+                     `updated_at` moves when the row CHANGED, not on every
+                     read, so that is what it says (review w07-4). -->
+                {#if pr.state === 'OPEN'}<span
+                    data-testid="work-pr-checked"
+                    title="When this pull request last changed on the hub. It is still re-read while it is open."
+                    >· last changed {timeAgo(pr.updated_at)}</span
+                  >{/if}
               {/if}
             </div>
           {/if}
