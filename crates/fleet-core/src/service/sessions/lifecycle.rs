@@ -1120,6 +1120,18 @@ pub(crate) fn claude_id_and_pane_cmd(args: &NewSessionArgs) -> (Option<String>, 
     }
 }
 
+/// The Claude conversation a new session resumes, which [`new_session`]
+/// carries to where `claude --resume` under the start's login looks for it
+/// (review w21-3). `None` for a fresh start, a shell, or another agent.
+pub(crate) fn conversation_to_carry(args: &NewSessionArgs) -> Option<&str> {
+    let claude = args.kind.as_deref() != Some("shell")
+        && matches!(
+            args.agent.as_deref(),
+            None | Some(crate::store::AGENT_CLAUDE)
+        );
+    args.resume_claude_session_id.as_deref().filter(|_| claude)
+}
+
 /// Mint a tmux name for a `new_session` call that left `name` empty.
 ///
 /// The deterministic `dev-<owner>-<repo>[--<worktree>][-term]` is used when no
@@ -1588,6 +1600,28 @@ pub(super) async fn new_session_inner(
         args.profile.as_deref(),
     )
     .await;
+    // A resume under a login other than the one the conversation ran under
+    // (work resume's `last` moving off a spent or forbidden login, a resume
+    // into another folder) reads another `projects` directory when either
+    // login keeps its own: the conversation goes along first, or the pane's
+    // fallback opens an empty one under the same id (review w21-3, as
+    // `restart_session` does). A failure refuses the start.
+    if let Some(id) = conversation_to_carry(&args) {
+        let carried = super::lost_found::carry_transcript(
+            ssh,
+            &args.host_alias,
+            &path.to_string_lossy(),
+            id,
+            args.profile.as_deref(),
+        )
+        .await;
+        match carried {
+            Err(e) if e.message.contains(super::lost_found::NO_SUCH_DIR) => {
+                tracing::warn!(host = %args.host_alias, cwd = %path.display(), "[new_session] no directory to carry the conversation to")
+            }
+            other => other?,
+        }
+    }
     let tmux = exec_for(&args.host_alias, ssh);
     // An ended session of this name may have left terminals running unseen
     // (review w27-8): close them, or this session's strip shows them.
@@ -2908,16 +2942,22 @@ pub async fn restart_session(
         // login too, and Control on a profile with its own `projects` is
         // where this was first seen (2026-12-13): the same carry, into the
         // directory the pane is about to be started in.
+        // A row with no directory of its own (an adopted or unclaimed
+        // session, `GonePaneCwd::Home`) is relaunched where it ran: the
+        // conversation goes to the project directory it is already filed
+        // under, on the new login's side (review w21-4).
         if let (true, Some(id)) = (
             repaired.is_none()
                 && runs_claude
                 && leaving != launch.profile
-                && gone_cwd.is_own_dir()
                 && !crate::store::has_no_pane(&kind),
             claude_id.as_deref(),
         ) {
-            let cwd =
-                resolve_gone_pane_cwd(gone_cwd.clone(), &args.host_alias, ssh.as_ref()).await?;
+            let cwd = if gone_cwd.is_own_dir() {
+                resolve_gone_pane_cwd(gone_cwd.clone(), &args.host_alias, ssh.as_ref()).await?
+            } else {
+                String::new()
+            };
             let carried = super::lost_found::carry_transcript(
                 ssh,
                 &args.host_alias,

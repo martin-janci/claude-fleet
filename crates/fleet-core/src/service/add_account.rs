@@ -704,11 +704,16 @@ pub const FLEET_CREDENTIAL_FILES: [&str; 3] = [SETUP_TOKEN_FILE, API_KEY_FILE, A
 ///
 /// A profile whose `projects` is a directory of its own (one first signed
 /// in by hand) holds the transcripts, session directories and memory of
-/// every session that ran under it. Those are moved to safety first: each
-/// entry is copied into `~/.claude/projects/<same project>`, never over one
-/// already there, where the ended sessions' rows (now naming the host's own
-/// login) resume them. A copy that fails stops the removal with the
-/// directory intact (review w04-3).
+/// every session that ran under it. Those are moved to safety first, file
+/// by file into `~/.claude/projects/<same project>`, where the ended
+/// sessions' rows (now naming the host's own login) resume them. A file
+/// the host lacks is copied; one the host holds too is replaced only when
+/// the profile's is newer and continues the host's (the host's is a prefix
+/// of it: a conversation carried over and then run on under the profile);
+/// any other pair is kept both ways, the profile's beside the host's as
+/// `<name>.from-<profile>`. So nothing written under the profile is lost,
+/// a `memory/` directory the host also has included (review w21-2). A copy
+/// that fails stops the removal with the directory intact (review w04-3).
 fn remove_login_script(profile: &str) -> String {
     let exact = quote(&crate::tmux::exact_session(&login_session_name(profile)));
     let files = FLEET_CREDENTIAL_FILES
@@ -717,23 +722,33 @@ fn remove_login_script(profile: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     format!(
-        "tmux kill-session -t {exact} 2>/dev/null; \
-         d=\"$HOME/.claude-profiles/\"{p}; \
-         if [ -L \"$d\" ]; then rm -f -- \"$d\" || exit 1; \
-         elif [ -d \"$d\" ]; then \
-           if [ -d \"$d/projects\" ] && [ ! -L \"$d/projects\" ]; then \
-             for e in \"$d\"/projects/*/; do \
-               [ -d \"$e\" ] || continue; \
-               t=\"$HOME/.claude/projects/$(basename -- \"$e\")\"; \
-               mkdir -p -- \"$t\" || exit 1; \
-               for x in \"$e\"* \"$e\".[!.]*; do \
-                 [ -e \"$x\" ] || continue; \
-                 [ -e \"$t/$(basename -- \"$x\")\" ] || cp -Rp -- \"$x\" \"$t/\" || exit 1; \
-               done; \
-             done; \
-           fi; \
-           rm -f -- {files} && rm -rf -- \"$d\" || exit 1; fi; \
-         [ -e \"$d\" ] || [ -L \"$d\" ] && exit 1; echo {OK_MARK}",
+        r#"tmux kill-session -t {exact} 2>/dev/null
+p={p}
+d="$HOME/.claude-profiles/$p"
+if [ -L "$d" ]; then rm -f -- "$d" || exit 1
+elif [ -d "$d" ]; then
+  if [ -d "$d/projects" ] && [ ! -L "$d/projects" ]; then
+    (cd -- "$d/projects" && find . ! -type d) | while IFS= read -r x; do
+      x=${{x#./}}
+      f="$d/projects/$x"
+      t="$HOME/.claude/projects/$x"
+      mkdir -p -- "$(dirname -- "$t")" || exit 1
+      if [ ! -e "$t" ] && [ ! -L "$t" ]; then cp -Pp -- "$f" "$t" || exit 1; continue; fi
+      cmp -s -- "$f" "$t" && continue
+      n=$(wc -c < "$t" | tr -d ' ')
+      if [ "$f" -nt "$t" ] && head -c "$n" -- "$f" | cmp -s - "$t"; then
+        cp -Pp -- "$f" "$t" || exit 1; continue
+      fi
+      n=$(wc -c < "$f" | tr -d ' ')
+      if [ "$t" -nt "$f" ] && head -c "$n" -- "$t" | cmp -s - "$f"; then continue; fi
+      cp -Pp -- "$f" "$t.from-$p" || exit 1
+    done || exit 1
+  fi
+  rm -f -- {files} && rm -rf -- "$d" || exit 1
+fi
+[ -e "$d" ] || [ -L "$d" ] && exit 1
+echo {OK_MARK}
+"#,
         p = quote(profile),
     )
 }
@@ -831,6 +846,11 @@ async fn remove_login(
         }
     }
     s.forget_login_fingerprints(&args.host_alias, Some(&args.profile))?;
+    crate::service::operator_login::forget_pin_on(
+        &s,
+        &args.host_alias,
+        Some(Some(args.profile.as_str())),
+    );
     crate::service::login_health::forget(&s, &args.host_alias, Some(&args.profile));
     // The ended and lost rows that ran under it (the guard above counts
     // only live ones) let go of the name: a Resume or a Restore of one

@@ -8900,6 +8900,45 @@ fn a_new_shell_session_refuses_a_profile() {
     assert_eq!(args.profile, None);
 }
 
+/// Review w21-3: a Claude resume carries its conversation to the login it
+/// starts under; a fresh start, a shell and another agent carry nothing.
+#[test]
+fn a_resumed_claude_start_carries_its_conversation() {
+    let mut args = NewSessionArgs {
+        host_alias: "local".into(),
+        project_id: 1,
+        worktree_id: None,
+        name: "x".into(),
+        call_id: None,
+        new_worktree: None,
+        base_branch: None,
+        kind: None,
+        start_command: None,
+        friendly_name: None,
+        resume_claude_session_id: None,
+        model: None,
+        effort: None,
+        profile: Some("work".into()),
+        agent: None,
+        origin: None,
+        over_limit_ok: false,
+        owner_person_id: None,
+        start_token: None,
+        env: None,
+    };
+    assert_eq!(conversation_to_carry(&args), None);
+    let id = "0192f3a4-0000-7000-8000-000000000001";
+    args.resume_claude_session_id = Some(id.into());
+    assert_eq!(conversation_to_carry(&args), Some(id));
+    args.agent = Some(crate::store::AGENT_CLAUDE.into());
+    assert_eq!(conversation_to_carry(&args), Some(id));
+    args.agent = Some(crate::store::AGENT_CODEX.into());
+    assert_eq!(conversation_to_carry(&args), None);
+    args.agent = None;
+    args.kind = Some("shell".into());
+    assert_eq!(conversation_to_carry(&args), None);
+}
+
 /// Review r05 F8: a launch read that fails fails the start (E_INTERNAL)
 /// instead of falling back to the host's login.
 #[test]

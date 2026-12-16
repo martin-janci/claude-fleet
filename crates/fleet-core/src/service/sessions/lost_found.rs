@@ -338,10 +338,17 @@ echo '{PLACED}copied'
 /// (subagents, tool results), unless the one already there is at least as
 /// new (a session relaunched there earlier writes that one). Through the
 /// usual link the destination is the same file as the source and nothing is
-/// copied. Prints `cf-place:copied`, `cf-place:kept`, or `cf-place:none`
+/// copied. A copy already there that the newer one does not continue (not
+/// a prefix of it: two conversations under one id, review w21-1) is moved
+/// aside as `<id>.jsonl.cf-before-carry.<unix time>` first, never
+/// overwritten, and the script says `cf-place:diverged`.
+/// Prints `cf-place:copied`, `cf-place:kept`, or `cf-place:none`
 /// when the host has no transcript with that id (a session that never took
 /// a prompt); exits 3 when `cwd` is not on the host. A profile name that
-/// fails [`crate::validate::claude_profile`] is ignored.
+/// fails [`crate::validate::claude_profile`] is ignored. An empty `cwd`
+/// (a session with no directory of its own, relaunched where it ran)
+/// carries into the project directory the newest copy is filed under
+/// (review w21-4).
 pub fn carry_script(cwd: &str, id: &str, profile: Option<&str>) -> String {
     let profile = profile.filter(|p| crate::validate::claude_profile(p).is_ok());
     format!(
@@ -350,8 +357,19 @@ cwd={cwd}
 id={id}
 prof={prof}
 [ -n "$HOME" ] || {{ echo 'HOME is not set' >&2; exit 5; }}
-p=$(cd -- "$cwd" 2>/dev/null && pwd -P) || {{ echo "{NO_SUCH_DIR}: $cwd" >&2; exit 3; }}
-enc=$(printf '%s' "$p" | sed 's/[^A-Za-z0-9]/-/g')
+if [ -n "$cwd" ]; then
+  case "$cwd" in "~") cwd=$HOME ;; '~/'*) cwd="$HOME/${{cwd#\~/}}" ;; esac
+  p=$(cd -- "$cwd" 2>/dev/null && pwd -P) || {{ echo "{NO_SUCH_DIR}: $cwd" >&2; exit 3; }}
+  enc=$(printf '%s' "$p" | sed 's/[^A-Za-z0-9]/-/g')
+else
+  nf=
+  for f in "$HOME"/.claude/projects/*/"$id.jsonl" "$HOME"/.claude-profiles/*/projects/*/"$id.jsonl"; do
+    [ -f "$f" ] || continue
+    if [ -z "$nf" ] || [ "$f" -nt "$nf" ]; then nf=$f; fi
+  done
+  [ -n "$nf" ] || {{ echo '{PLACED}none'; exit 0; }}
+  enc=$(basename -- "$(dirname -- "$nf")")
+fi
 root="$HOME/.claude/projects"
 pr="$HOME/.claude-profiles/$prof/projects"
 if [ -n "$prof" ] && [ -d "$pr" ]; then root="$pr"; fi
@@ -369,13 +387,21 @@ if [ -z "$src" ]; then
   exit 0
 fi
 if [ -e "$dst" ] && [ ! "$src" -nt "$dst" ]; then echo '{PLACED}kept'; exit 0; fi
+said=copied
+if [ -e "$dst" ]; then
+  n=$(wc -c < "$dst" | tr -d ' ')
+  if ! head -c "$n" -- "$src" | cmp -s - "$dst"; then
+    mv -- "$dst" "$dst.cf-before-carry.$(date +%s)" || exit 7
+    said=diverged
+  fi
+fi
 mkdir -p -- "$d" || exit 7
 cp -p -- "$src" "$dst" || exit 7
 sd="${{src%.jsonl}}"
 if [ -d "$sd" ]; then
   mkdir -p -- "$d/$id" && cp -Rp -- "$sd/." "$d/$id/" || echo "the session directory of $id was not copied" >&2
 fi
-echo '{PLACED}copied'
+echo "{PLACED}$said"
 "#,
         cwd = quote(cwd),
         id = quote(id),
@@ -410,6 +436,15 @@ pub(crate) async fn carry_transcript(
                 String::from_utf8_lossy(&out.stderr).trim()
             ),
         ));
+    }
+    if answer == Some("diverged") {
+        tracing::warn!(
+            host,
+            cwd,
+            id,
+            "[repair] two diverging transcripts under one id: the older one was kept \
+             beside the carried one as .cf-before-carry.<time>"
+        );
     }
     tracing::info!(
         host,
@@ -928,6 +963,38 @@ mod tests {
             "one\ntwo\n"
         );
 
+        // Review w21-1: the copy under the profile is newer but does not
+        // continue the host's (two conversations under one id): the host's
+        // is moved aside, never overwritten.
+        std::fs::write(host_dir.join(&file), "the long original\n").unwrap();
+        let later2 = later + std::time::Duration::from_secs(60);
+        std::fs::write(own_dir.join(&file), "accidental\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(own_dir.join(&file))
+            .unwrap()
+            .set_modified(later2)
+            .unwrap();
+        assert_eq!(run(None), "cf-place:diverged");
+        assert_eq!(
+            std::fs::read_to_string(host_dir.join(&file)).unwrap(),
+            "accidental\n"
+        );
+        let aside: Vec<_> = std::fs::read_dir(&host_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("{file}.cf-before-carry."))
+            })
+            .collect();
+        assert_eq!(aside.len(), 1, "the original survives beside it");
+        assert_eq!(
+            std::fs::read_to_string(aside[0].path()).unwrap(),
+            "the long original\n"
+        );
+
         // A profile with the usual link reads the host's file: the newest
         // copy is brought to it once, and then it is the same file.
         let linked = home_dir.join(".claude-profiles/linked");
@@ -937,6 +1004,25 @@ mod tests {
         assert_eq!(run(Some("linked")), "cf-place:kept");
         // A name that is no profile name is ignored, never interpolated.
         assert_eq!(run(Some("../x")), "cf-place:kept");
+
+        // Review w21-4: no directory of its own (an adopted session): the
+        // conversation follows the switch into the directory it is filed
+        // under.
+        let id2 = "0192f3a4-0000-7000-8000-0000000000aa";
+        std::fs::write(host_dir.join(format!("{id2}.jsonl")), "orphan\n").unwrap();
+        let out = std::process::Command::new("bash")
+            .args(["-c", &carry_script("", id2, Some("tech_chuck"))])
+            .env("HOME", &home_dir)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "cf-place:copied"
+        );
+        assert_eq!(
+            std::fs::read_to_string(own_dir.join(format!("{id2}.jsonl"))).unwrap(),
+            "orphan\n"
+        );
     }
 
     #[tokio::test]

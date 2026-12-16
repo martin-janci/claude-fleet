@@ -2099,8 +2099,20 @@ fn the_remove_scripts_touch_only_fleets_files() {
     std::fs::write(theirs.join("sid-1/subagents/a.jsonl"), "sub\n").unwrap();
     std::fs::write(theirs.join("memory/MEMORY.md"), "notes\n").unwrap();
     let ours = own.join("projects/-src-app");
-    std::fs::create_dir_all(&ours).unwrap();
+    std::fs::create_dir_all(ours.join("memory")).unwrap();
     std::fs::write(ours.join("sid-2.jsonl"), "the host's copy\n").unwrap();
+    // Review w21-2: the host has the memory dir and an older copy of a
+    // conversation carried to `work` and run on there.
+    std::fs::write(ours.join("memory/OTHER.md"), "host notes\n").unwrap();
+    std::fs::write(ours.join("sid-3.jsonl"), "one\n").unwrap();
+    std::fs::write(theirs.join("sid-3.jsonl"), "one\ntwo\n").unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+    std::fs::File::options()
+        .write(true)
+        .open(theirs.join("sid-3.jsonl"))
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
     let out = run_sh(&remove_login_script("work"));
     assert!(
         out.status.success(),
@@ -2115,8 +2127,16 @@ fn the_remove_scripts_touch_only_fleets_files() {
     assert_eq!(
         read("sid-2.jsonl"),
         "the host's copy\n",
-        "never overwritten"
+        "a diverged copy is never overwritten"
     );
+    assert_eq!(read("sid-2.jsonl.from-work"), "work's copy\n", "nor lost");
+    assert_eq!(
+        read("sid-3.jsonl"),
+        "one\ntwo\n",
+        "the newer continuation wins"
+    );
+    assert!(!ours.join("sid-3.jsonl.from-work").exists());
+    assert_eq!(read("memory/OTHER.md"), "host notes\n");
     assert!(profiles.join("keep/.fleet-api-key").exists());
     assert!(own.join(".credentials.json").exists() && own.join("settings.json").exists());
 
