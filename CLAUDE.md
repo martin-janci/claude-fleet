@@ -178,6 +178,16 @@ is on, which a fresh store defaults to. `test_tools()` in
 `a_one_person_fleet_still_sees_its_unclaimed_rows` failed alone and passed in
 the full suite (another test had taken the gate first).
 
+Not a code bug: in a sandbox whose `tar` on PATH is a wrapper that saves a
+symlink pointing out of the archive as a plain file (`/usr/local/bin/tar`
+with `links-stay-inside.so`, it prints `tar: saved as a file`), the move
+merge carries the fixture's `link-out` as a file. The three `claude_state`
+tests that count carried files (`session_state_is_listed_packed_staged_and_merged`,
+`merge_keeps_an_equal_or_larger_target_copy_and_replaces_a_smaller_one`,
+`session_scripts_refuse_a_bad_id_fail_cleanly_and_quote_everything`) probe
+for that once and leave the link out of their counts; plain GNU/BSD tar
+keeps it a link and never moves it.
+
 Not a flake:
 `cargo test -p fleet-core --lib -- --test-threads=1` took 23–25 minutes
 for 4.5k tests (measured on mercury, 2026-10-02); the crate now has about

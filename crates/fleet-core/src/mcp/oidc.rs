@@ -934,13 +934,25 @@ fn start_budget(
     key: &str,
     attempt_interval: Duration,
 ) -> Result<(), Duration> {
+    start_budget_at(rate, key, attempt_interval, std::time::Instant::now())
+}
+
+/// [`start_budget`] at `now`: the test drives the clock rather than
+/// sleeping (review w50-2).
+fn start_budget_at(
+    rate: &crate::mcp::guard::RateLimiter,
+    key: &str,
+    attempt_interval: Duration,
+    now: std::time::Instant,
+) -> Result<(), Duration> {
     let global = attempt_interval.min(GLOBAL_START_INTERVAL);
-    rate.peek("oidc-start:*", global)?;
-    rate.check(
+    rate.peek_at("oidc-start:*", now, global)?;
+    rate.check_at(
         &format!("oidc-start:{key}"),
+        now,
         attempt_interval.min(ATTEMPT_INTERVAL),
     )?;
-    rate.check("oidc-start:*", global)
+    rate.check_at("oidc-start:*", now, global)
 }
 
 fn too_many(left: Duration) -> Response {

@@ -293,6 +293,10 @@ pub(crate) const NO_SUCH_DIR: &str = "no such directory on this host";
 
 /// Marker the placement script prints before its answer.
 const PLACED: &str = "cf-place:";
+/// Marker [`carry_script`] prints before the path it moved a diverged copy
+/// to (review w41-3).
+const ASIDE: &str = "cf-aside:";
+use crate::service::transcript::ENC_SH;
 
 /// The script that copies transcript `id` under the directory Claude Code
 /// keys `root` by. Prints `cf-place:copied` or `cf-place:kept`; exits 3 when
@@ -311,11 +315,12 @@ for f in "$HOME"/.claude/projects/*/"$id.jsonl" "$HOME"/.claude-profiles/*/proje
   if [ -z "$src" ] || [ "$f" -nt "$src" ]; then src=$f; fi
 done
 [ -n "$src" ] || {{ echo "no transcript $id on this host" >&2; exit 4; }}
-enc=$(printf '%s' "$p" | sed 's/[^A-Za-z0-9]/-/g')
+enc=$(printf '%s' "$p" | {ENC_SH})
 d="$HOME/.claude/projects/$enc"
 mkdir -p -- "$d" || exit 7
 if [ -e "$d/$id.jsonl" ]; then echo '{PLACED}kept'; exit 0; fi
-cp -p -- "$src" "$d/$id.jsonl" || exit 7
+t="$d/$id.jsonl.cf-tmp.$$"
+cp -p -- "$src" "$t" && mv -f -- "$t" "$d/$id.jsonl" || {{ rm -f -- "$t"; exit 7; }}
 echo '{PLACED}copied'
 "#,
         root = quote(root),
@@ -341,7 +346,11 @@ echo '{PLACED}copied'
 /// copied. A copy already there that the newer one does not continue (not
 /// a prefix of it: two conversations under one id, review w21-1) is moved
 /// aside as `<id>.jsonl.cf-before-carry.<unix time>` first, never
-/// overwritten, and the script says `cf-place:diverged`.
+/// overwritten (its path on a `cf-aside:` line), and the script says
+/// `cf-place:diverged`. Every copy goes to a temporary name beside its
+/// target and is renamed over it, so a copy cut short (a full disk, a
+/// killed ssh) never leaves a truncated, newer target that the next carry
+/// would keep (review w41-1).
 /// Prints `cf-place:copied`, `cf-place:kept`, or `cf-place:none`
 /// when the host has no transcript with that id (a session that never took
 /// a prompt); exits 3 when `cwd` is not on the host. A profile name that
@@ -360,7 +369,7 @@ prof={prof}
 if [ -n "$cwd" ]; then
   case "$cwd" in "~") cwd=$HOME ;; '~/'*) cwd="$HOME/${{cwd#\~/}}" ;; esac
   p=$(cd -- "$cwd" 2>/dev/null && pwd -P) || {{ echo "{NO_SUCH_DIR}: $cwd" >&2; exit 3; }}
-  enc=$(printf '%s' "$p" | sed 's/[^A-Za-z0-9]/-/g')
+  enc=$(printf '%s' "$p" | {ENC_SH})
 else
   nf=
   for f in "$HOME"/.claude/projects/*/"$id.jsonl" "$HOME"/.claude-profiles/*/projects/*/"$id.jsonl"; do
@@ -391,12 +400,15 @@ said=copied
 if [ -e "$dst" ]; then
   n=$(wc -c < "$dst" | tr -d ' ')
   if ! head -c "$n" -- "$src" | cmp -s - "$dst"; then
-    mv -- "$dst" "$dst.cf-before-carry.$(date +%s)" || exit 7
+    aside="$dst.cf-before-carry.$(date +%s)"
+    mv -- "$dst" "$aside" || exit 7
+    echo "{ASIDE}$aside"
     said=diverged
   fi
 fi
 mkdir -p -- "$d" || exit 7
-cp -p -- "$src" "$dst" || exit 7
+t="$dst.cf-tmp.$$"
+cp -p -- "$src" "$t" && mv -f -- "$t" "$dst" || {{ rm -f -- "$t"; exit 7; }}
 sd="${{src%.jsonl}}"
 if [ -d "$sd" ]; then
   mkdir -p -- "$d/$id" && cp -Rp -- "$sd/." "$d/$id/" || echo "the session directory of $id was not copied" >&2
@@ -412,12 +424,16 @@ echo "{PLACED}$said"
 /// Run [`carry_script`] on `host`: `Ok` once `claude --resume` in `cwd`
 /// under the login `profile` will find conversation `id` (or the host never
 /// had it). An id that is not a Claude conversation id carries nothing.
+/// A diverged copy moved aside is written on `session`'s timeline as
+/// `transcript_diverged` with its path, so the person can find the history
+/// the relaunch does not show (review w41-3).
 pub(crate) async fn carry_transcript(
     ssh: &Arc<SshClient>,
     host: &str,
     cwd: &str,
     id: &str,
     profile: Option<&str>,
+    session: Option<(&Mutex<Store>, i64)>,
 ) -> Result<(), IpcError> {
     if crate::validate::claude_session_id(id).is_err() {
         return Ok(());
@@ -438,13 +454,36 @@ pub(crate) async fn carry_transcript(
         ));
     }
     if answer == Some("diverged") {
+        let aside = stdout
+            .lines()
+            .find_map(|l| l.trim().strip_prefix(ASIDE))
+            .unwrap_or_default()
+            .to_string();
         tracing::warn!(
             host,
             cwd,
             id,
+            aside,
             "[repair] two diverging transcripts under one id: the older one was kept \
              beside the carried one as .cf-before-carry.<time>"
         );
+        if let Some((store, session_id)) = session {
+            let detail = format!(
+                "another copy of this conversation was resumed; the one that was here is \
+                 kept on {host} at {aside}"
+            );
+            let noted = lock(store).and_then(|s| {
+                s.insert_session_event_for(
+                    session_id,
+                    Some(id),
+                    "transcript_diverged",
+                    Some(&detail),
+                )
+            });
+            if let Err(e) = noted {
+                tracing::warn!(host, id, error = %e, "[repair] the kept copy was not noted");
+            }
+        }
     }
     tracing::info!(
         host,
@@ -844,7 +883,9 @@ mod tests {
             "never overwrites: {s}"
         );
         assert!(s.contains("cp -p --"), "copies: {s}");
-        assert!(!s.contains("mv "), "never moves: {s}");
+        // Only its own temporary copy is renamed into place (review w41-1).
+        assert_eq!(s.matches("mv ").count(), 1, "never moves the source: {s}");
+        assert!(s.contains("mv -f -- \"$t\""), "{s}");
         assert!(s.contains("'~/'*) root=\"$HOME/"), "expands ~: {s}");
         assert!(s.contains(&format!("id='{ID}'")) || s.contains(&format!("id={ID}")));
     }
@@ -917,7 +958,13 @@ mod tests {
                 .output()
                 .unwrap();
             assert!(out.status.success(), "{out:?}");
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
+            // The answer; a diverged copy's `cf-aside:` line is checked
+            // below by the file it names.
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter(|l| !l.starts_with(ASIDE))
+                .collect::<Vec<_>>()
+                .join("\n")
         };
         let enc: String = cwd
             .to_str()

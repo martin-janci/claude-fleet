@@ -495,6 +495,9 @@ pub enum Beats {
     /// One beat per message; the agent answers each on its `oneshot` with
     /// whether the connection survived it.
     Manual(mpsc::UnboundedReceiver<oneshot::Sender<bool>>),
+    /// [`Beats::Manual`] whose beats also say what the wall clock reads at
+    /// them, so a test can drive the suspend check (review w50-6).
+    ManualAt(mpsc::UnboundedReceiver<(std::time::SystemTime, oneshot::Sender<bool>)>),
 }
 
 impl Beats {
@@ -511,6 +514,7 @@ impl Beats {
                 Ticker::Every(i)
             }
             Beats::Manual(rx) => Ticker::Manual(rx),
+            Beats::ManualAt(rx) => Ticker::ManualAt(rx),
         }
     }
 }
@@ -518,18 +522,24 @@ impl Beats {
 enum Ticker {
     Every(tokio::time::Interval),
     Manual(mpsc::UnboundedReceiver<oneshot::Sender<bool>>),
+    ManualAt(mpsc::UnboundedReceiver<(std::time::SystemTime, oneshot::Sender<bool>)>),
 }
 
 impl Ticker {
-    /// The next beat, and where to report the verdict on it, if anywhere.
-    async fn tick(&mut self) -> Option<oneshot::Sender<bool>> {
+    /// The next beat, where to report the verdict on it, if anywhere, and
+    /// the wall clock at it (`None`: read it now).
+    async fn tick(&mut self) -> (Option<oneshot::Sender<bool>>, Option<std::time::SystemTime>) {
         match self {
             Ticker::Every(i) => {
                 i.tick().await;
-                None
+                (None, None)
             }
             Ticker::Manual(rx) => match rx.recv().await {
-                Some(ack) => Some(ack),
+                Some(ack) => (Some(ack), None),
+                None => std::future::pending().await,
+            },
+            Ticker::ManualAt(rx) => match rx.recv().await {
+                Some((at, ack)) => (Some(ack), Some(at)),
                 None => std::future::pending().await,
             },
         }
@@ -798,7 +808,7 @@ where
                     Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
                 }
             }
-            ack = ticker.tick() => {
+            (ack, at) = ticker.tick() => {
                 if !welcomed {
                     // One heartbeat with no welcome at all: this hub is not
                     // going to send one. Treated the same as an
@@ -816,7 +826,7 @@ where
                 // after its own two silent beats and its kernel forgot the
                 // socket, but nothing here says so, and three more beats of
                 // awake time passed before the redial (review w14-1).
-                let now = std::time::SystemTime::now();
+                let now = at.unwrap_or_else(std::time::SystemTime::now);
                 let slept = now
                     .duration_since(std::mem::replace(&mut last_beat, now))
                     .is_ok_and(beat_gap_means_suspended);
@@ -2805,6 +2815,61 @@ mod tests {
     }
 
     // ── liveness ───────────────────────────────────────────────────────────
+
+    /// Review w50-6: a beat that comes three heartbeats of wall clock after
+    /// the last one ends the connection as `Suspended`, closed with Policy,
+    /// even though the hub was heard just before it.
+    #[tokio::test]
+    async fn a_beat_after_a_wall_clock_gap_ends_the_connection_as_suspended() {
+        let fake = FakeHub::new().await;
+        let dialer = fake.dialer();
+        let (beats, rx) = mpsc::unbounded_channel();
+        let agent = quiet_agent(None, crate::exec::MAX_CONCURRENT);
+        let served = tokio::spawn(async move {
+            let ws = dialer.dial().await.expect("the dial");
+            serve(ws, &agent, Beats::ManualAt(rx)).await
+        });
+        let (mut hub, _seen) = fake.accept().await;
+        match next_frame(&mut hub).await {
+            Some((AgentFrame::Hello { .. }, _)) => {}
+            other => panic!("the first frame must be hello, got {other:?}"),
+        }
+        send(&mut hub, &compatible_welcome()).await;
+        send(
+            &mut hub,
+            &HubFrame::Ping {
+                id: "barrier".into(),
+            },
+        )
+        .await;
+        match next_frame(&mut hub).await {
+            Some((AgentFrame::Pong { id }, _)) if id == "barrier" => {}
+            other => panic!("expected the barrier's pong, got {other:?}"),
+        }
+        let beat = |at: std::time::SystemTime| {
+            let (tx, rx) = oneshot::channel();
+            beats.send((at, tx)).unwrap();
+            rx
+        };
+        let now = std::time::SystemTime::now();
+        // One beat on time: the hub was heard, the connection stays.
+        let alive = tokio::time::timeout(PATIENCE, beat(now + HEARTBEAT))
+            .await
+            .unwrap()
+            .unwrap_or(false);
+        assert!(alive);
+        // The next one, three heartbeats of wall clock later.
+        let alive = tokio::time::timeout(PATIENCE, beat(now + HEARTBEAT * 4))
+            .await
+            .unwrap()
+            .unwrap_or(false);
+        assert!(!alive, "a suspended machine's connection goes");
+        let served = tokio::time::timeout(PATIENCE, served)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(served.end, SessionEnd::Suspended);
+    }
 
     #[tokio::test]
     async fn a_silent_hub_is_given_up_on_after_three_beats() {

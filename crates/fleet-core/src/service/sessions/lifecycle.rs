@@ -1613,6 +1613,7 @@ pub(super) async fn new_session_inner(
             &path.to_string_lossy(),
             id,
             args.profile.as_deref(),
+            None,
         )
         .await;
         match carried {
@@ -2936,6 +2937,7 @@ pub async fn restart_session(
                 &rep.cwd,
                 id,
                 launch.profile.as_deref(),
+                session_id.map(|sid| (store, sid)),
             )
             .await?;
         }
@@ -2965,6 +2967,7 @@ pub async fn restart_session(
                 &cwd,
                 id,
                 launch.profile.as_deref(),
+                session_id.map(|sid| (store, sid)),
             )
             .await;
             match carried {
@@ -3585,6 +3588,7 @@ pub async fn recreate_session(
                     &rep.cwd,
                     id,
                     login.as_deref(),
+                    Some((store, sess.id)),
                 )
                 .await?;
             }

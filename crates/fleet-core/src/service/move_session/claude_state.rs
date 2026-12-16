@@ -8,6 +8,7 @@ use crate::service::move_session::carry::{
     home_guard, id_guard, keep_existing_extract, payload, payload_str, IgnoredEntry, LeftBehind,
     LeftReason, FAILED, OUT_MARKER,
 };
+use crate::service::transcript::ENC_SH;
 use crate::shell::quote;
 use std::collections::HashSet;
 
@@ -388,7 +389,7 @@ fb={fb}
 pr={pr}
 {home_guard}
 fail() {{ printf '{FAILED} %s\n' "$1" >&2; exit 5; }}
-enc() {{ ( cd -- "$1" 2>/dev/null && pwd -P ) | sed 's/[^A-Za-z0-9]/-/g'; }}
+enc() {{ ( cd -- "$1" 2>/dev/null && pwd -P ) | {ENC_SH}; }}
 cd -- "$r" 2>/dev/null || fail cd
 g=$(git rev-parse --git-common-dir 2>/dev/null) || fail not-a-repo
 top=$( cd -- "$g" 2>/dev/null && cd .. && pwd -P ) || fail common-dir
@@ -826,6 +827,42 @@ mod tests {
     #[cfg(unix)]
     const ID: &str = "550e8400-e29b-41d4-a716-446655440000";
 
+    /// Whether this machine's `tar` extracts a link pointing out of the
+    /// archive as a link. A sandbox's wrapper (`links-stay-inside`) saves it
+    /// as a plain file holding the target's path, which the merge then
+    /// carries like any file (review w50-8; CLAUDE.md, known notes).
+    #[cfg(unix)]
+    fn tar_keeps_outside_links() -> bool {
+        static KEEPS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *KEEPS.get_or_init(|| {
+            let d = tempfile::tempdir().unwrap();
+            let (a, b) = (d.path().join("a"), d.path().join("b"));
+            std::fs::create_dir_all(&a).unwrap();
+            std::fs::create_dir_all(&b).unwrap();
+            std::os::unix::fs::symlink("/etc/hosts", a.join("l")).unwrap();
+            bash(
+                &format!(
+                    "cd {} && tar cf - l | (cd {} && tar xf -)",
+                    quote(&a.to_string_lossy()),
+                    quote(&b.to_string_lossy())
+                ),
+                d.path(),
+            );
+            std::fs::symlink_metadata(b.join("l")).is_ok_and(|m| m.file_type().is_symlink())
+        })
+    }
+
+    /// A merge's report, less the fixture's `link-out` where this machine's
+    /// `tar` turned it into a plain file ([`tar_keeps_outside_links`]).
+    #[cfg(unix)]
+    fn merged_of(stdout: &[u8]) -> MergeResult {
+        let mut merged = parse_merge(&String::from_utf8_lossy(stdout)).unwrap();
+        if !tar_keeps_outside_links() {
+            merged.carried.retain(|e| e.path != "link-out");
+        }
+        merged
+    }
+
     /// A source project dir whose NAME begins with `-`, like every real one.
     #[cfg(unix)]
     fn source_project(root: &std::path::Path) -> std::path::PathBuf {
@@ -937,7 +974,7 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let merged = parse_merge(&String::from_utf8_lossy(&out.stdout)).unwrap();
+        let merged = merged_of(&out.stdout);
         assert_eq!(merged.carried.len(), 6, "{merged:?}");
         assert!(merged.kept.is_empty() && merged.failed.is_empty());
 
@@ -955,7 +992,8 @@ mod tests {
             assert_eq!(mode(&tgt.join(ID).join(d)), 0o700, "{d}");
         }
         assert!(
-            std::fs::symlink_metadata(tgt.join(ID).join("link-out")).is_err(),
+            !tar_keeps_outside_links()
+                || std::fs::symlink_metadata(tgt.join(ID).join("link-out")).is_err(),
             "the symlink never travels"
         );
         assert!(
@@ -1017,7 +1055,7 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let merged = parse_merge(&String::from_utf8_lossy(&out.stdout)).unwrap();
+        let merged = merged_of(&out.stdout);
 
         // aa: smaller on target -> replaced by the source's copy.
         assert_eq!(
@@ -1797,7 +1835,7 @@ with tarfile.open(out, "w:gz") as tar:
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let merged = parse_merge(&String::from_utf8_lossy(&out.stdout)).unwrap();
+        let merged = merged_of(&out.stdout);
         assert_eq!(merged.carried.len(), 6);
     }
 

@@ -1730,12 +1730,26 @@ struct IdentityTmux {
     /// tests set this so a live tmux session picks up a `claude_session_id`
     /// via `claude_agents::find_for_session`'s by-name match.
     agents: Vec<crate::claude_agents::ClaudeAgentRow>,
+    /// Names killed so far, shared by every executor the deps hand out:
+    /// when set, a killed name is gone from later listings, as on real
+    /// tmux. `None` keeps listing it.
+    killed: Option<Arc<Mutex<Vec<String>>>>,
 }
 
 #[async_trait::async_trait]
 impl TmuxExec for IdentityTmux {
     async fn list_sessions(&self) -> Result<Vec<crate::tmux::TmuxSession>, IpcError> {
-        Ok(self.sessions.clone())
+        let gone = self
+            .killed
+            .as_ref()
+            .map(|k| k.lock().unwrap().clone())
+            .unwrap_or_default();
+        Ok(self
+            .sessions
+            .iter()
+            .filter(|t| !gone.contains(&t.name))
+            .cloned()
+            .collect())
     }
     async fn new_session(&self, _n: &str, _c: &std::path::Path, _p: &str) -> Result<(), IpcError> {
         Ok(())
@@ -1743,6 +1757,9 @@ impl TmuxExec for IdentityTmux {
     async fn kill_session(&self, n: &str) -> Result<(), IpcError> {
         // As real tmux answers a kill of a session it does not have.
         if self.sessions.iter().any(|t| t.name == n) {
+            if let Some(k) = &self.killed {
+                k.lock().unwrap().push(n.to_string());
+            }
             Ok(())
         } else {
             Err(IpcError::new(
@@ -2417,6 +2434,26 @@ fn send_script_run_again_after_its_paste_types_nothing() {
 }
 
 /// Reviews w09-4 / r5-03-2: ssh's own exit 255 may have typed only when
+/// Review w48-2: a typing run whose ssh exited 255 without the typing mark
+/// typed nothing, whatever ssh's words: `E_SSH`, which callers retry, never
+/// the "may have run" code.
+#[tokio::test]
+async fn a_typing_run_without_its_mark_is_never_may_have_run() {
+    for stderr in [
+        "Connection timed out during banner exchange",
+        "Bad owner or permissions on /home/u/.ssh/config",
+        "Connection to mac closed by remote host.",
+    ] {
+        let ssh = crate::ssh_fake::FakeSsh::new();
+        ssh.set_default(crate::ssh_fake::Reply::fail(255, stderr));
+        let e = prompt::run_tmux_script("mac", &ssh, "true")
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, codes::E_SSH, "{stderr}: {}", e.message);
+        assert!(!codes::may_have_run(&e.code), "{stderr}");
+    }
+}
+
 /// the script's first output came back; a connection that never ran it
 /// (refused, reset before auth, a failed login, a bad config) did not.
 #[cfg(unix)]
@@ -6802,6 +6839,7 @@ fn identity_deps(
                     sessions: sessions.clone(),
                     identity: identity.clone(),
                     agents: agents.clone(),
+                    killed: None,
                 })
             } else {
                 Box::new(IdentityTmux::default())
@@ -9233,12 +9271,23 @@ async fn killing_a_ghost_whose_tmux_is_gone_removes_it() {
 async fn killing_a_ghost_whose_tmux_name_is_alive_removes_it_too() {
     let store = Mutex::new(Store::open_in_memory().expect("store"));
     store.lock().unwrap().upsert_host("mefistos").unwrap();
-    let deps = identity_deps(
-        "mefistos",
-        vec![tmux_session("x")],
-        Some(boot_a_pid(Some(1))),
-        vec![],
-    );
+    // Review w50-1: a kill removes `x` from later listings, so the kill's
+    // trailing reconcile cannot revive the row and hide a kept ghost.
+    let gone = Arc::new(Mutex::new(Vec::<String>::new()));
+    let deps = {
+        let gone = gone.clone();
+        ReconcileDeps::fake(
+            move |_| {
+                Box::new(IdentityTmux {
+                    sessions: vec![tmux_session("x")],
+                    identity: Some(boot_a_pid(Some(1))),
+                    killed: Some(gone.clone()),
+                    ..Default::default()
+                })
+            },
+            std::time::Duration::from_secs(5),
+        )
+    };
     reconcile_sessions_with(&store, &deps).await.unwrap();
     let id = store
         .lock()
@@ -9269,15 +9318,13 @@ async fn killing_a_ghost_whose_tmux_name_is_alive_removes_it_too() {
         &deps,
     )
     .await;
-    // The trailing reconcile of the fake may list `x` again (it does not
-    // forget a killed name); the row this kill was for is what matters.
-    let _ = killed;
-    let row = store.lock().unwrap().get_session_by_id(id).unwrap();
+    assert!(killed.is_ok(), "{killed:?}");
     assert!(
-        row.as_ref()
-            .is_none_or(|r| r.lost_reason.as_deref() != Some("tmux_server_gone")),
-        "{row:?}"
+        gone.lock().unwrap().iter().any(|n| n == "x"),
+        "the kill reached tmux"
     );
+    let row = store.lock().unwrap().get_session_by_id(id).unwrap();
+    assert!(row.is_none(), "{row:?}");
 }
 
 /// A host whose `tmux kill-session` times out after it was sent: the kill

@@ -79,6 +79,7 @@ use crate::events::MoveStep;
 use crate::ipc_error::lock;
 use crate::ipc_error::{codes, IpcError};
 use crate::service::safe_kill::{parse_porcelain, DirtyFile};
+use crate::service::transcript::ENC_SH;
 use crate::shell::quote;
 use crate::ssh::{SshClient, SshExec};
 use crate::store::{SessionRow, Store};
@@ -552,9 +553,7 @@ fn precheck_wait(args: &MoveSessionArgs, store: &Mutex<Store>) -> Result<(), Ipc
 /// the tested reference for that rule.
 #[cfg(test)]
 pub fn encode_project_dir(cwd: &str) -> String {
-    cwd.chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect()
+    crate::service::transcript::encode_project_dir(cwd)
 }
 
 /// The size cap in bytes from the raw setting value.
@@ -1241,7 +1240,7 @@ if [ "$h" != "$want" ]; then
 fi
 h=$(git rev-parse HEAD 2>/dev/null)
 p=$(pwd -P)
-enc=$(printf '%s' "$p" | sed 's/[^A-Za-z0-9]/-/g')
+enc=$(printf '%s' "$p" | {ENC_SH})
 root="$HOME/.claude/projects"
 pr="$HOME/.claude-profiles/$prof/projects"
 if [ -n "$prof" ] && [ -d "$pr" ]; then root="$pr"; fi
@@ -8998,7 +8997,7 @@ mod tests {
         assert!(p.contains("cwd='x'\\''; rm -rf / #'"));
         assert!(p.contains("want='x'\\''; rm -rf / #'"));
         assert!(
-            p.contains("sed 's/[^A-Za-z0-9]/-/g'"),
+            p.contains(crate::service::transcript::ENC_SH),
             "host encoding mirrors encode_project_dir"
         );
         assert!(prefetch_script(evil, evil).contains("r='x'\\''; rm -rf / #'"));

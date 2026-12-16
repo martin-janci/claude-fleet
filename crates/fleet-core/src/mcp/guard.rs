@@ -2441,7 +2441,11 @@ impl RateLimiter {
 
     /// Whether [`Self::check`] would allow `key` now, recording nothing.
     pub fn peek(&self, key: &str, interval: Duration) -> Result<(), Duration> {
-        let now = Instant::now();
+        self.peek_at(key, Instant::now(), interval)
+    }
+
+    /// [`Self::peek`] at `now`, for tests that drive the clock.
+    pub fn peek_at(&self, key: &str, now: Instant, interval: Duration) -> Result<(), Duration> {
         let b = self
             .last
             .lock()

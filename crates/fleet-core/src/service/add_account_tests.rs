@@ -2109,6 +2109,14 @@ fn the_remove_scripts_touch_only_fleets_files() {
         .unwrap()
         .set_modified(later)
         .unwrap();
+    // Review w41-2: a `.from-work` an earlier removal kept is not
+    // overwritten; an equal one is enough.
+    std::fs::write(ours.join("sid-4.jsonl"), "host four\n").unwrap();
+    std::fs::write(theirs.join("sid-4.jsonl"), "work four, again\n").unwrap();
+    std::fs::write(ours.join("sid-4.jsonl.from-work"), "work four\n").unwrap();
+    std::fs::write(ours.join("sid-5.jsonl"), "host five\n").unwrap();
+    std::fs::write(theirs.join("sid-5.jsonl"), "work five\n").unwrap();
+    std::fs::write(ours.join("sid-5.jsonl.from-work"), "work five\n").unwrap();
     let out = run_sh(&remove_login_script("work"));
     assert!(
         out.status.success(),
@@ -2116,6 +2124,28 @@ fn the_remove_scripts_touch_only_fleets_files() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(!profiles.join("work").exists());
+    assert_eq!(
+        std::fs::read_to_string(ours.join("sid-4.jsonl.from-work")).unwrap(),
+        "work four\n",
+        "the earlier kept copy stays"
+    );
+    let kept: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.strip_prefix(KEPT_MARK).map(str::to_string))
+        .collect();
+    assert_eq!(kept.len(), 2, "sid-2 and sid-4 (review w41-3): {kept:?}");
+    let four = kept
+        .iter()
+        .find(|k| k.contains("sid-4.jsonl.from-work."))
+        .expect("a suffixed copy");
+    assert_eq!(std::fs::read_to_string(four).unwrap(), "work four, again\n");
+    assert!(kept.iter().any(|k| k.ends_with("sid-2.jsonl.from-work")));
+    let leftovers = std::fs::read_dir(&ours)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".cf-tmp."))
+        .count();
+    assert_eq!(leftovers, 0, "every copy was renamed into place");
     let read = |f: &str| std::fs::read_to_string(ours.join(f)).unwrap();
     assert_eq!(read("sid-1.jsonl"), "under work\n");
     assert_eq!(read("sid-1/subagents/a.jsonl"), "sub\n");

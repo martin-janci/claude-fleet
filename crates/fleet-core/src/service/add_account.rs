@@ -92,6 +92,9 @@ const WRITE_WALL_CLOCK: Duration = Duration::from_secs(30);
 /// Lines of the login pane `login_status` hands back.
 const PANE_LINES: usize = 24;
 const OK_MARK: &str = "__fleet_ok__";
+/// Marker [`remove_login_script`] prints before each `.from-<profile>`
+/// copy it kept beside the host's file (review w41-3).
+const KEPT_MARK: &str = "cf-kept:";
 const LOGIN_PROFILE_MARK: &str = "__fleet_login_profile__";
 const API_KEY_PROFILE_MARK: &str = "__fleet_api_key_profile__";
 
@@ -654,6 +657,12 @@ pub struct LoginRemoved {
     /// their login mid-turn and need a Switch account (review w26-4).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub started_meanwhile: Vec<String>,
+    /// The profile's files that differ from the host's copy and continue
+    /// neither, kept beside it as `<name>.from-<profile>` (or with a
+    /// `.<unix time>` suffix when such a copy was already there), by their
+    /// path on the host. Claude reads none of them (review w41-3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept_beside: Vec<String>,
 }
 
 /// A new login's `.claude.json` gets the host's MCP servers and fleet's own
@@ -698,8 +707,12 @@ pub const FLEET_CREDENTIAL_FILES: [&str; 3] = [SETUP_TOKEN_FILE, API_KEY_FILE, A
 /// the profile's is newer and continues the host's (the host's is a prefix
 /// of it: a conversation carried over and then run on under the profile);
 /// any other pair is kept both ways, the profile's beside the host's as
-/// `<name>.from-<profile>`. So nothing written under the profile is lost,
-/// a `memory/` directory the host also has included (review w21-2). A copy
+/// `<name>.from-<profile>` (an equal one already there is enough; a
+/// different one gets a `.<unix time>` suffix, review w41-2), each named on
+/// a `cf-kept:` line. So nothing written under the profile is lost,
+/// a `memory/` directory the host also has included (review w21-2). Every
+/// copy goes to a temporary name beside its target and is renamed over it,
+/// so one cut short never leaves a truncated target (review w41-1). A copy
 /// that fails stops the removal with the directory intact (review w04-3).
 fn remove_login_script(profile: &str) -> String {
     let exact = quote(&crate::tmux::exact_session(&login_session_name(profile)));
@@ -712,6 +725,7 @@ fn remove_login_script(profile: &str) -> String {
         r#"tmux kill-session -t {exact} 2>/dev/null
 p={p}
 d="$HOME/.claude-profiles/$p"
+put() {{ cp -Pp -- "$1" "$2.cf-tmp.$$" && mv -f -- "$2.cf-tmp.$$" "$2" || {{ rm -f -- "$2.cf-tmp.$$"; exit 1; }}; }}
 if [ -L "$d" ]; then rm -f -- "$d" || exit 1
 elif [ -d "$d" ]; then
   if [ -d "$d/projects" ] && [ ! -L "$d/projects" ]; then
@@ -720,15 +734,21 @@ elif [ -d "$d" ]; then
       f="$d/projects/$x"
       t="$HOME/.claude/projects/$x"
       mkdir -p -- "$(dirname -- "$t")" || exit 1
-      if [ ! -e "$t" ] && [ ! -L "$t" ]; then cp -Pp -- "$f" "$t" || exit 1; continue; fi
+      if [ ! -e "$t" ] && [ ! -L "$t" ]; then put "$f" "$t"; continue; fi
       cmp -s -- "$f" "$t" && continue
       n=$(wc -c < "$t" | tr -d ' ')
       if [ "$f" -nt "$t" ] && head -c "$n" -- "$f" | cmp -s - "$t"; then
-        cp -Pp -- "$f" "$t" || exit 1; continue
+        put "$f" "$t"; continue
       fi
       n=$(wc -c < "$f" | tr -d ' ')
       if [ "$t" -nt "$f" ] && head -c "$n" -- "$t" | cmp -s - "$f"; then continue; fi
-      cp -Pp -- "$f" "$t.from-$p" || exit 1
+      k="$t.from-$p"
+      if [ -e "$k" ] || [ -L "$k" ]; then
+        cmp -s -- "$f" "$k" && continue
+        k="$k.$(date +%s)"
+      fi
+      put "$f" "$k"
+      echo "{KEPT_MARK}$k"
     done || exit 1
   fi
   rm -f -- {files} && rm -rf -- "$d" || exit 1
@@ -804,12 +824,25 @@ async fn remove_login(
         )
         .with_details(serde_json::json!({ "uses": uses })));
     }
-    run_tmux(
+    let said = run_tmux(
         tmux,
         &remove_login_script(&args.profile),
         "remove the login profile",
     )
     .await?;
+    let kept_beside: Vec<String> = said
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix(KEPT_MARK))
+        .map(str::to_string)
+        .collect();
+    if !kept_beside.is_empty() {
+        tracing::warn!(
+            host = %args.host_alias,
+            profile = %args.profile,
+            kept = ?kept_beside,
+            "[add-account] files the host had too were kept beside its own as .from-<profile>"
+        );
+    }
     let s = lock(store)?;
     // Nothing held off a start under the login between the check above and
     // the removal: say so rather than claim a clean one (review w26-4).
@@ -877,6 +910,7 @@ async fn remove_login(
         accounts_removed,
         sessions_reset,
         started_meanwhile,
+        kept_beside,
     })
 }
 
