@@ -113,7 +113,9 @@ pub mod routed {
                     fleet_core::store::now_unix(),
                 )
                 .await?;
-                Ok(FindingView::from(&row))
+                // As the list shows it: with whether, and when, fleet tries
+                // again by itself, read now (the fix may have run a while).
+                api::get(&*lock(store)?, row.id, fleet_core::store::now_unix())
             }
         }
     }

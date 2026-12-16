@@ -146,6 +146,13 @@ fn switch_login(r: &SessionRow, profile: &str, same_account: bool) -> Fix {
 const CONTROLLER: &str = " This is Control's own session, and fleet never types into it: open it \
                           and answer the prompt yourself.";
 
+/// Control's own sign-in menu: `operator_account` switches Control's login
+/// (it pre-trusts the profile and honours a pinned login); this fix would
+/// do neither.
+const OPERATOR_LOGIN: &str = " This is Control's own session, so fleet offers no login switch \
+                              here: Control's own account switching moves it to a signed-in \
+                              login (never away from a pinned one), or sign in on the host.";
+
 pub fn scan(cx: &ScanCx) -> Vec<Finding> {
     let mut out = Vec::new();
     for r in &cx.sessions {
@@ -163,10 +170,14 @@ pub fn scan(cx: &ScanCx) -> Vec<Finding> {
         {
             continue;
         }
-        let controller = cx
-            .controller
-            .as_ref()
-            .is_some_and(|(h, t)| h == &r.host_alias && t == &r.tmux_name);
+        // The registered controller or Control's own operator session
+        // (which can never be the controller): fleet steers neither.
+        let is = |x: &Option<(String, String)>| {
+            x.as_ref()
+                .is_some_and(|(h, t)| h == &r.host_alias && t == &r.tmux_name)
+        };
+        let operator = is(&cx.operator);
+        let controller = operator || is(&cx.controller);
         let n = name(r);
         let host = r.host_alias.as_str();
         let pb = &cx.playbooks;
@@ -289,7 +300,9 @@ pub fn scan(cx: &ScanCx) -> Vec<Finding> {
             ),
             _ => continue,
         };
-        let (explanation, fix) = if controller && fix.is_some() {
+        let (explanation, fix) = if operator && kind == "auth_menu" {
+            (format!("{explanation}{OPERATOR_LOGIN}"), None)
+        } else if controller && fix.is_some() {
             (format!("{explanation}{CONTROLLER}"), None)
         } else {
             (explanation, fix)
@@ -567,6 +580,48 @@ mod tests {
             assert!(f.body.fix.is_none(), "{kind}");
             assert!(f.body.explanation.contains("Control"), "{kind}");
         }
+    }
+
+    /// r05-3: Control's own operator session can never be the registered
+    /// controller, so the detector knows it by itself: explained, no fix.
+    #[test]
+    fn the_operator_session_is_explained_but_never_sent_keys() {
+        for kind in ["reconnect", "trust_prompt", "press_enter", "oom"] {
+            let mut c = cx(kind);
+            c.operator = Some(("h1".into(), "work-1".into()));
+            c.playbooks = PlaybookConfig {
+                press_enter: true,
+                oom_recreate: true,
+                ..Default::default()
+            };
+            let f = only(&c);
+            assert!(f.body.fix.is_none(), "{kind}");
+            assert!(f.body.explanation.contains("Control"), "{kind}");
+            // Another session on the host is still offered its fix.
+            c.operator = Some(("h1".into(), "ux-agent".into()));
+            assert!(only(&c).body.fix.is_some(), "{kind}");
+        }
+    }
+
+    /// r05-7: Control at the sign-in menu gets no login switch from autofix
+    /// (`operator_account` owns that: it pre-trusts and honours the pin),
+    /// though another login of its account is signed in. The sign-in action
+    /// and the explanation stay.
+    #[test]
+    fn the_operator_at_an_auth_menu_is_offered_no_login_switch() {
+        let mut c = auth_cx(&[("tok", "a", false)]);
+        assert!(switch_to(&c).is_some(), "an ordinary session is offered it");
+        c.operator = Some(("h1".into(), "work-1".into()));
+        let f = only(&c);
+        assert!(f.body.fix.is_none());
+        assert!(f.body.action.is_some(), "signing in is still offered");
+        assert!(
+            f.body
+                .explanation
+                .contains("Control's own account switching"),
+            "{}",
+            f.body.explanation
+        );
     }
 
     #[test]

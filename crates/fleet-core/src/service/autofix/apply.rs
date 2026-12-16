@@ -13,8 +13,59 @@ use std::sync::{Arc, Mutex};
 pub const AUTOFIX_RETRY_SECS: i64 = 600;
 
 /// How long after an attempt a manual apply on a `verifying` row is refused,
-/// because that fix may still be running.
+/// because that fix may still be running. Only the fallback, for a fix
+/// started by a process that has since gone (a hub restart): within one
+/// process the claim in [`FIXES_IN_FLIGHT`] says exactly when a fix ends.
 pub const AUTOFIX_INFLIGHT_SECS: i64 = 60;
+
+/// The fixes running in this process, as `(store, kind, subject)`: a fix
+/// for a `(kind, subject)` is never started while another is still going,
+/// however long that takes (a provision or an agent update outlives any
+/// fixed window). Keyed by the store's address as well, so that two
+/// stores in one process (tests) do not see each other's claims; a hub
+/// has one.
+static FIXES_IN_FLIGHT: std::sync::LazyLock<Mutex<std::collections::BTreeSet<FixKey>>> =
+    std::sync::LazyLock::new(Default::default);
+type FixKey = (usize, String, String);
+
+/// RAII claim on one `(kind, subject)` in [`FIXES_IN_FLIGHT`], held from
+/// the attempt's mark to the end of the re-scan.
+struct FixClaim(FixKey);
+
+impl FixClaim {
+    /// `None` while another fix for the same `(kind, subject)` runs.
+    fn take(store: &Mutex<Store>, kind: &str, subject: &str) -> Option<FixClaim> {
+        let key = (
+            std::ptr::from_ref(store) as usize,
+            kind.to_string(),
+            subject.to_string(),
+        );
+        // `then`, not `then_some`: a claim built on a refusal would be
+        // dropped at once, under this guard (a deadlock) and removing the
+        // running fix's own key.
+        let taken = FIXES_IN_FLIGHT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone());
+        taken.then(|| FixClaim(key))
+    }
+}
+
+impl Drop for FixClaim {
+    fn drop(&mut self) {
+        FIXES_IN_FLIGHT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
+/// `now`, moved on by the time that passed since `since`: what a step
+/// after a slow fix stamps and judges with. (tokio's clock, so a test with
+/// a paused one can make a fix "slow".)
+fn later(now: i64, since: tokio::time::Instant) -> i64 {
+    now + i64::try_from(since.elapsed().as_secs()).unwrap_or(0)
+}
 
 /// The window `autofix.max_attempts` counts over, across every episode of
 /// one `(kind, subject)`: a state that clears and comes back each pass
@@ -162,25 +213,47 @@ pub fn sync_scan(
     now: i64,
 ) -> Result<SyncOutcome, IpcError> {
     let retire = |r: &AutofixRow| !cfg.detector_on(&r.kind) || subject_gone(cx, &r.subject);
-    let judge = Judge {
+    sync_with(s, found, Scope::All, &judge_of(cx, &retire), now)
+}
+
+/// What a sync of a scan of `cx` may not conclude: nothing about an
+/// unreachable host, and nothing from the MCP-entry detector about a host
+/// it has no reading of (after a hub restart, or while its probe fails) or,
+/// when the hub's own URL cannot be read, about any host. A row that was
+/// not looked for was not fixed.
+fn judge_of<'a>(cx: &'a ScanCx, retire: &'a dyn Fn(&AutofixRow) -> bool) -> Judge<'a> {
+    const MCP: &str = "host_mcp_entry";
+    Judge {
         unjudged_hosts: cx
             .health
             .iter()
             .filter(|h| !h.reachable)
             .map(|h| h.alias.as_str())
             .collect(),
-        retire: Some(&retire),
-    };
-    sync_with(s, found, Scope::All, &judge, now)
+        unjudged_for: cx
+            .host_token_shas
+            .iter()
+            .map(|(h, _)| h.as_str())
+            .filter(|h| !cx.mcp_probes.iter().any(|p| p.alias == *h))
+            .map(|h| (MCP, h))
+            .collect(),
+        unjudged_detectors: cx.mcp_url.is_none().then_some(MCP).into_iter().collect(),
+        retire: Some(retire),
+    }
 }
 
-/// Whether the host or session a subject names no longer exists.
+/// Whether what a subject names is no longer there to judge: a host or a
+/// session that no longer exists, or a session that is not running in a
+/// pane any more (it stopped, or was lost: no detector reports it, and
+/// that is not its finding being fixed).
 fn subject_gone(cx: &ScanCx, subject: &str) -> bool {
     match subject.split_once(':') {
         Some(("host", alias)) => !cx.hosts.iter().any(|h| h.alias == alias),
-        Some(("session", id)) => id
-            .parse::<i64>()
-            .is_ok_and(|id| !cx.sessions.iter().any(|r| r.id == id)),
+        Some(("session", id)) => id.parse::<i64>().is_ok_and(|id| {
+            !cx.sessions
+                .iter()
+                .any(|r| r.id == id && r.status == "running" && !crate::store::has_no_pane(&r.kind))
+        }),
         _ => false,
     }
 }
@@ -220,9 +293,17 @@ pub trait FixExec: Send + Sync {
         tmux_name: &str,
         profile: &str,
     ) -> Result<(), IpcError>;
-    /// Restart the host's `fleet-agent` service over SSH, past the agent
-    /// transport (`host_unreachable::RESTART_AGENT_SCRIPT`).
-    async fn restart_agent(&self, host: &str) -> Result<(), IpcError>;
+    /// Restart `host`'s `fleet-agent` service over SSH, past the agent
+    /// transport (`host_unreachable::RESTART_AGENT_SCRIPT`). `ssh_target`
+    /// is the host's `ssh_alias`, where the agent was installed from and
+    /// where `probe_host` connects: the fleet alias is a name of fleet's
+    /// own, and may be nothing, or another machine, to ssh.
+    async fn restart_agent(&self, host: &str, ssh_target: &str) -> Result<(), IpcError>;
+    /// Whether `host`'s agent is connected right now, by the live registry
+    /// (the host row lags it by a probe).
+    fn agent_connected(&self, _host: &str) -> bool {
+        false
+    }
 }
 
 /// The connected agents as `(alias, agent version)`, for the re-scan.
@@ -371,18 +452,24 @@ impl FixExec for SshFixExec<'_> {
         .map(|_| ())
     }
 
-    async fn restart_agent(&self, host: &str) -> Result<(), IpcError> {
+    async fn restart_agent(&self, host: &str, ssh_target: &str) -> Result<(), IpcError> {
         let script = crate::shell::quote(super::host_unreachable::RESTART_AGENT_SCRIPT);
+        // `run_over_ssh` never goes through the agent router: the one call
+        // that reaches a host whose agent is the thing that is down.
         let out = self
             .ssh
             .run_over_ssh(
-                host,
+                ssh_target,
                 &["bash", "-c", &script],
                 std::time::Duration::from_secs(10),
                 std::time::Duration::from_secs(30),
             )
             .await?;
         restart_result(host, &out)
+    }
+
+    fn agent_connected(&self, host: &str) -> bool {
+        self.ssh.agent_registry().is_some_and(|r| r.connected(host))
     }
 }
 
@@ -506,6 +593,7 @@ pub fn gather(s: &Store, live_agents: &[(String, String)], now: i64) -> Result<S
         health: rows,
         sessions,
         controller: s.get_controller()?,
+        operator: crate::service::operator::operator_ref(s).map(|r| (r.host_alias, r.tmux_name)),
         playbooks: crate::service::playbooks::PlaybookConfig::from_store(s),
         mcp_url: crate::service::hub::HubBase::read(s)
             .ok()
@@ -531,22 +619,52 @@ pub fn body_of(row: &AutofixRow) -> Result<FindingBody, IpcError> {
     })
 }
 
-async fn execute(store: &Mutex<Store>, exec: &dyn FixExec, plan: &FixPlan) -> Result<(), IpcError> {
+/// Why a fix did not go through.
+#[derive(Debug)]
+enum Stop {
+    /// Refused before anything was done (the pane is attached, the agent
+    /// is back, the session moved on or is Control's own): no attempt was
+    /// made, so none is counted and the row is not `apply_failed`.
+    Refused(IpcError),
+    /// The fix ran and failed.
+    Failed(IpcError),
+}
+
+impl Stop {
+    fn error(&self) -> &IpcError {
+        match self {
+            Stop::Refused(e) | Stop::Failed(e) => e,
+        }
+    }
+}
+
+fn refused(code: &str, message: impl Into<String>) -> Stop {
+    Stop::Refused(IpcError::new(code, message))
+}
+
+async fn execute(store: &Mutex<Store>, exec: &dyn FixExec, plan: &FixPlan) -> Result<(), Stop> {
     match plan {
         FixPlan::BindOperator => {
-            let s = lock(store)?;
-            let owner = s.personal_owner_id()?.ok_or_else(|| {
-                IpcError::new(
-                    codes::E_NOTFOUND,
-                    "this hub has no owner to link the token to",
-                )
-            })?;
-            s.set_client_person(crate::service::operator::OPERATOR_CLIENT_NAME, Some(owner))?;
-            Ok(())
+            let bind = || -> Result<(), IpcError> {
+                let s = lock(store)?;
+                let owner = s.personal_owner_id()?.ok_or_else(|| {
+                    IpcError::new(
+                        codes::E_NOTFOUND,
+                        "this hub has no owner to link the token to",
+                    )
+                })?;
+                s.set_client_person(crate::service::operator::OPERATOR_CLIENT_NAME, Some(owner))?;
+                Ok(())
+            };
+            bind().map_err(Stop::Failed)
         }
-        FixPlan::ProvisionContent { host } => exec.provision_content(host).await,
-        FixPlan::UpdateAgent { host } => exec.update_agent(host).await,
-        FixPlan::RewriteMcpEntry { host } => exec.rewrite_mcp_entry(host).await,
+        FixPlan::ProvisionContent { host } => {
+            exec.provision_content(host).await.map_err(Stop::Failed)
+        }
+        FixPlan::UpdateAgent { host } => exec.update_agent(host).await.map_err(Stop::Failed),
+        FixPlan::RewriteMcpEntry { host } => {
+            exec.rewrite_mcp_entry(host).await.map_err(Stop::Failed)
+        }
         FixPlan::PressEnter {
             session_id,
             host,
@@ -556,9 +674,9 @@ async fn execute(store: &Mutex<Store>, exec: &dyn FixExec, plan: &FixPlan) -> Re
             // The keys go to the pane the checks just ran on: a plan made
             // before a rename (or a move) names a pane that may now be
             // someone else's, so it is refused rather than followed.
-            let row = still_stuck(store, *session_id, stuck_kind)?;
+            let row = still_stuck(store, *session_id, stuck_kind).map_err(Stop::Refused)?;
             if row.host_alias != *host || row.tmux_name != *tmux_name {
-                return Err(IpcError::new(
+                return Err(refused(
                     codes::E_INVALID,
                     format!(
                         "that session is now {} on {}, not the {tmux_name} on {host} this \
@@ -572,13 +690,13 @@ async fn execute(store: &Mutex<Store>, exec: &dyn FixExec, plan: &FixPlan) -> Re
             // and chooses the yes row (a plan stored before this build is
             // the same `press_enter`, so it takes this path too).
             let sent = if stuck_kind == "trust_prompt" {
-                exec.accept_trust(&row.host_alias, &row.tmux_name).await?
+                exec.accept_trust(&row.host_alias, &row.tmux_name).await
             } else {
-                exec.press_enter(&row.host_alias, &row.tmux_name).await?
+                exec.press_enter(&row.host_alias, &row.tmux_name).await
             };
-            match sent {
+            match sent.map_err(Stop::Failed)? {
                 PressEnterOutcome::Sent => Ok(()),
-                PressEnterOutcome::SkippedAttached => Err(IpcError::new(
+                PressEnterOutcome::SkippedAttached => Err(refused(
                     codes::E_INVALID,
                     "someone is attached to that session, so nothing was typed into it; \
                      answer the prompt there, or apply again once they detach",
@@ -586,14 +704,14 @@ async fn execute(store: &Mutex<Store>, exec: &dyn FixExec, plan: &FixPlan) -> Re
             }
         }
         FixPlan::Recreate { session_id } => {
-            let row = still_stuck(store, *session_id, "oom")?;
+            let row = still_stuck(store, *session_id, "oom").map_err(Stop::Refused)?;
             if row.claude_status.as_deref() == Some("working") {
-                return Err(IpcError::new(
+                return Err(refused(
                     codes::E_INVALID,
                     "that session is running a turn: the out-of-memory text is old, so it was not recreated",
                 ));
             }
-            exec.recreate(*session_id).await
+            exec.recreate(*session_id).await.map_err(Stop::Failed)
         }
         FixPlan::SwitchLogin {
             session_id,
@@ -604,9 +722,9 @@ async fn execute(store: &Mutex<Store>, exec: &dyn FixExec, plan: &FixPlan) -> Re
             // As for the keystrokes: the plan names a pane, and it is
             // followed only while that pane is still this session's and
             // still shows the sign-in menu.
-            let row = still_stuck(store, *session_id, "auth_menu")?;
+            let row = still_stuck(store, *session_id, "auth_menu").map_err(Stop::Refused)?;
             if row.host_alias != *host || row.tmux_name != *tmux_name {
-                return Err(IpcError::new(
+                return Err(refused(
                     codes::E_INVALID,
                     format!(
                         "that session is now {} on {}, not the {tmux_name} on {host} this \
@@ -617,31 +735,45 @@ async fn execute(store: &Mutex<Store>, exec: &dyn FixExec, plan: &FixPlan) -> Re
             }
             exec.switch_login(&row.host_alias, &row.tmux_name, profile)
                 .await
+                .map_err(Stop::Failed)
         }
         FixPlan::RestartAgent { host } => {
             // Re-read under the guard: an agent that redialled while the
             // finding waited needs no restart, and one would drop the calls
-            // it is carrying.
-            {
-                let s = lock(store)?;
+            // it is carrying. The host row lags the agent by a probe, so
+            // the live registry is asked too.
+            let ssh_target = {
+                let s = lock(store).map_err(Stop::Refused)?;
                 let row = s
-                    .get_host_row(host)?
-                    .ok_or_else(|| IpcError::new(codes::E_NOTFOUND, format!("no host {host}")))?;
-                if row.reachable {
-                    return Err(IpcError::new(
+                    .get_host_row(host)
+                    .map_err(|e| Stop::Refused(e.into()))?
+                    .ok_or_else(|| refused(codes::E_NOTFOUND, format!("no host {host}")))?;
+                if row.reachable || exec.agent_connected(host) {
+                    return Err(refused(
                         codes::E_INVALID,
                         format!("{host} answers again; its agent was not restarted"),
                     ));
                 }
-            }
-            exec.restart_agent(host).await
+                row.ssh_alias.filter(|a| !a.is_empty()).ok_or_else(|| {
+                    refused(
+                        codes::E_INVALID,
+                        format!(
+                            "{host} has no SSH alias to sign in at; its agent was not restarted"
+                        ),
+                    )
+                })?
+            };
+            exec.restart_agent(host, &ssh_target)
+                .await
+                .map_err(Stop::Failed)
         }
     }
 }
 
-/// The session a keystroke or recreate fix targets, re-read under the
-/// guard: refused when it is gone, no longer shows `stuck_kind`, or is the
-/// controller (fleet never types into Control's own pane).
+/// The session a keystroke, recreate or login-switch fix targets, re-read
+/// under the guard: refused when it is gone, no longer shows `stuck_kind`,
+/// or is one fleet never steers by itself: the registered controller or
+/// Control's own operator session (`operator::is_self_steering`).
 fn still_stuck(
     store: &Mutex<Store>,
     session_id: i64,
@@ -653,9 +785,7 @@ fn still_stuck(
         .into_iter()
         .find(|r| r.id == session_id)
         .ok_or_else(|| IpcError::new(codes::E_NOTFOUND, format!("no session {session_id}")))?;
-    if s.get_controller()?
-        .is_some_and(|(h, t)| h == row.host_alias && t == row.tmux_name)
-    {
+    if crate::service::operator::is_self_steering(&s, &row.host_alias, &row.tmux_name)? {
         return Err(IpcError::new(
             codes::E_FORBIDDEN,
             "fleet never types into Control's own session",
@@ -673,7 +803,10 @@ fn still_stuck(
 /// Run one finding's fix on a person's say-so, re-scan its detector, and
 /// return the row as it now stands: `cleared` when the state is gone,
 /// `verifying` when it still shows (the next passes decide), `apply_failed`
-/// when the fix itself errored.
+/// when the fix itself errored, and as it was before (with why in
+/// `last_error`) when the fix was refused before it did anything. When the
+/// episode ended while the fix ran and the re-scan still finds the state,
+/// the row returned is the new live episode of the same `(kind, subject)`.
 pub async fn apply_one(
     store: &Mutex<Store>,
     exec: &dyn FixExec,
@@ -694,9 +827,12 @@ async fn apply_scanned(
     now: i64,
     auto: bool,
 ) -> Result<AutofixRow, IpcError> {
+    let started = tokio::time::Instant::now();
     apply_with(store, exec, id, actor, now, auto, &|s| {
+        // The time the re-scan runs at, not the one the fix started at: a
+        // detector with a silence threshold judges by it.
         Ok(scan_enabled(
-            &gather(s, live_agents, now)?,
+            &gather(s, live_agents, later(now, started))?,
             &Config::read(s),
         ))
     })
@@ -708,8 +844,10 @@ async fn apply_scanned(
 /// `auto` is the runner's own apply: under the same guard as the attempt is
 /// marked, it re-reads the settings and refuses unless the row is still
 /// eligible (not dismissed or already tried since, automation not paused).
-/// A manual apply refuses a fix that started less than
-/// [`AUTOFIX_INFLIGHT_SECS`] ago and may still be running.
+/// Either kind of apply is refused while a fix for the same
+/// `(kind, subject)` is running in this process ([`FIXES_IN_FLIGHT`]); a
+/// manual one also within [`AUTOFIX_INFLIGHT_SECS`] of an attempt nobody
+/// here holds a claim for.
 async fn apply_with(
     store: &Mutex<Store>,
     exec: &dyn FixExec,
@@ -719,7 +857,8 @@ async fn apply_with(
     auto: bool,
     scan: &(dyn Fn(&Store) -> Result<Vec<Finding>, IpcError> + Sync),
 ) -> Result<AutofixRow, IpcError> {
-    let (row, fix) = {
+    let started = tokio::time::Instant::now();
+    let (row, fix, _claim) = {
         let s = lock(store)?;
         let row = s
             .autofix_finding(id)?
@@ -758,16 +897,27 @@ async fn apply_with(
                 "a fix for this finding is already running; try again in a minute",
             ));
         }
-        // The check above and this mark share one guard, so nothing can
+        // Taken under the guard that marks the attempt, released when this
+        // call returns: no second fix of this state starts in between.
+        let Some(claim) = FixClaim::take(store, &row.kind, &row.subject) else {
+            return Err(IpcError::new(
+                codes::E_INVALID,
+                "a fix for this finding is already running; try again when it has finished",
+            ));
+        };
+        // The checks above and this mark share one guard, so nothing can
         // change the row between them.
         if !s.mark_autofix_attempt(id, now)? {
             return s
                 .autofix_finding(id)?
                 .ok_or_else(|| IpcError::new(codes::E_NOTFOUND, format!("no finding {id}")));
         }
-        (row, fix)
+        (row, fix, claim)
     };
     let result = execute(store, exec, &fix.plan).await;
+    // The fix may have taken minutes: what follows is stamped and judged
+    // with the time it is, not the time the fix started.
+    let now = later(now, started);
     let s = lock(store)?;
     s.record_admin_event_or_log(&AdminEvent {
         actor_person: actor.person,
@@ -781,14 +931,20 @@ async fn apply_with(
             "actor": actor.label,
             "plan": fix.plan,
             "ok": result.is_ok(),
-            "error": result.as_ref().err().map(|e| e.message.clone()),
+            "refused": matches!(result, Err(Stop::Refused(_))),
+            "error": result.as_ref().err().map(|e| e.error().message.clone()),
         }),
     });
     match result {
-        Err(e) => {
-            // False when a sync resolved the row while the fix ran: the row
-            // stays as that sync left it.
-            s.set_autofix_state(id, "apply_failed", Some(&e.message), now)?;
+        Err(Stop::Refused(e)) => {
+            // Nothing was done, so nothing was tried: the attempt goes
+            // back and the row is as it was, with why.
+            s.refuse_autofix_attempt(id, &row.state, &e.message)?;
+        }
+        Err(Stop::Failed(e)) => {
+            // Only a row still `verifying` fails: one a person dismissed, or
+            // a sync resolved, while the fix ran stays as that left it.
+            s.fail_autofix_attempt(id, &e.message, now)?;
         }
         Ok(()) => {
             let detector = detector_of(&row.kind).map(|d| d.id).unwrap_or("");
@@ -796,8 +952,8 @@ async fn apply_with(
                 .into_iter()
                 .filter(|f| detector_of(&f.kind).is_some_and(|d| d.id == detector))
                 .collect();
-            // Judged as a full pass is (w40-3): a row on a host nobody could
-            // reach stays as it is, and one whose detector is off or whose
+            // Judged as a full pass is (w40-3): a row nothing could look
+            // for stays as it is, and one whose detector is off or whose
             // host or session is gone is retired, never `cleared` as fixed.
             // Without the live agent list an agent host reads unreachable
             // here, which only leaves its rows alone.
@@ -805,16 +961,19 @@ async fn apply_with(
             let cfg = Config::read(&s);
             let retire =
                 |r: &AutofixRow| !cfg.detector_on(&r.kind) || subject_gone(&cx, &r.subject);
-            let judge = Judge {
-                unjudged_hosts: cx
-                    .health
-                    .iter()
-                    .filter(|h| !h.reachable)
-                    .map(|h| h.alias.as_str())
-                    .collect(),
-                retire: Some(&retire),
-            };
-            sync_with(&s, &found, Scope::Detector(detector), &judge, now)?;
+            sync_with(
+                &s,
+                &found,
+                Scope::Detector(detector),
+                &judge_of(&cx, &retire),
+                now,
+            )?;
+            // The episode ended while the fix ran (a pass missed the state
+            // once) and the re-scan opened it again: that live row is the
+            // answer, not the closed one.
+            if let Some(live) = s.live_autofix_finding_of(&row.kind, &row.subject)? {
+                return Ok(live);
+            }
         }
     }
     s.autofix_finding(id)?
@@ -873,7 +1032,11 @@ pub(crate) async fn run_pass_with(
         (synced, due)
     };
     let mut applied = Vec::new();
+    let started = tokio::time::Instant::now();
     for id in due {
+        // Each fix is stamped with the time it starts: an earlier one in
+        // this pass may have run for minutes.
+        let now = later(now, started);
         match apply_scanned(store, exec, id, &Actor::auto(), live_agents, now, true).await {
             Ok(_) => applied.push(id),
             Err(e) => {
@@ -903,8 +1066,10 @@ mod tests {
         }
     }
 
+    type Hook<'a> = Box<dyn Fn() + Send + Sync + 'a>;
+
     #[derive(Default)]
-    struct FakeExec {
+    struct FakeExec<'a> {
         provisions: AtomicUsize,
         updates: AtomicUsize,
         rewrites: AtomicUsize,
@@ -914,11 +1079,30 @@ mod tests {
         switches: Mutex<Vec<String>>,
         attached: bool,
         fail: bool,
+        /// The live registry says the agent is connected.
+        connected: bool,
+        /// Run while a provision is "on the wire": what a person or a
+        /// tick's pass does to the store meanwhile.
+        during: Option<Hook<'a>>,
+        /// A provision says it started on `.0`, then waits for `.1`.
+        gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+        /// How long a provision takes (tokio's clock).
+        takes_secs: u64,
     }
     #[async_trait::async_trait]
-    impl FixExec for FakeExec {
+    impl FixExec for FakeExec<'_> {
         async fn provision_content(&self, _host: &str) -> Result<(), IpcError> {
             self.provisions.fetch_add(1, Ordering::SeqCst);
+            if let Some(during) = &self.during {
+                during();
+            }
+            if let Some((started, release)) = &self.gate {
+                started.notify_one();
+                release.notified().await;
+            }
+            if self.takes_secs > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(self.takes_secs)).await;
+            }
             if self.fail {
                 Err(IpcError::new(codes::E_SSH, "boom"))
             } else {
@@ -973,12 +1157,15 @@ mod tests {
                 .push(format!("{host}/{tmux_name}/{profile}"));
             Ok(())
         }
-        async fn restart_agent(&self, host: &str) -> Result<(), IpcError> {
+        async fn restart_agent(&self, host: &str, ssh_target: &str) -> Result<(), IpcError> {
             self.switches
                 .lock()
                 .unwrap()
-                .push(format!("restart-agent/{host}"));
+                .push(format!("restart-agent/{host}@{ssh_target}"));
             Ok(())
+        }
+        fn agent_connected(&self, _host: &str) -> bool {
+            self.connected
         }
     }
 
@@ -1180,6 +1367,13 @@ mod tests {
         )
         .unwrap()
         .opened[0];
+        // A stuck finding names its session, as the detector's do.
+        s.conn_ref()
+            .execute(
+                "UPDATE autofix_findings SET subject = ?2 WHERE id = ?1",
+                rusqlite::params![id, format!("session:{sid}")],
+            )
+            .unwrap();
         (Mutex::new(s), id, sid)
     }
 
@@ -1214,10 +1408,12 @@ mod tests {
     /// Enter.
     #[tokio::test]
     async fn a_trust_prompt_is_answered_through_the_pane_reader_never_a_bare_enter() {
-        let (store, id, _) = stuck_seed("trust_prompt", press_plan("trust_prompt"));
+        let (store, id, sid) = stuck_seed("trust_prompt", press_plan("trust_prompt"));
         let exec = FakeExec::default();
         let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &|_| {
-            Ok(vec![finding_with(safe_fix(true), "stuck.trust_prompt")])
+            let mut f = finding_with(safe_fix(true), "stuck.trust_prompt");
+            f.subject = format!("session:{sid}");
+            Ok(vec![f])
         })
         .await
         .unwrap();
@@ -1237,7 +1433,11 @@ mod tests {
         let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there)
             .await
             .unwrap();
-        assert_eq!(row.state, "apply_failed");
+        assert_eq!(
+            (row.state.as_str(), row.attempts),
+            ("open", 0),
+            "refused before anything was sent: no attempt spent"
+        );
         assert!(row.last_error.unwrap().contains("attached"));
     }
 
@@ -1254,7 +1454,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(exec.presses.load(Ordering::SeqCst), 0);
-        assert_eq!(row.state, "apply_failed");
+        assert_eq!(
+            (row.state.as_str(), row.attempts),
+            ("open", 0),
+            "refused before anything was sent: no attempt spent"
+        );
         assert!(row.last_error.unwrap().contains("Control"));
     }
 
@@ -1270,7 +1474,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(exec.presses.load(Ordering::SeqCst), 0);
-        assert_eq!(row.state, "apply_failed");
+        assert_eq!(
+            (row.state.as_str(), row.attempts),
+            ("open", 0),
+            "refused before anything was sent: no attempt spent"
+        );
     }
 
     #[tokio::test]
@@ -1293,7 +1501,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(exec.presses.load(Ordering::SeqCst), 0);
-        assert_eq!(row.state, "apply_failed");
+        assert_eq!(
+            (row.state.as_str(), row.attempts),
+            ("open", 0),
+            "refused before anything was sent: no attempt spent"
+        );
         assert!(row.last_error.unwrap().contains("nothing was sent"));
     }
 
@@ -1348,7 +1560,11 @@ mod tests {
             .await
             .unwrap();
         assert!(exec.switches.lock().unwrap().is_empty());
-        assert_eq!(row.state, "apply_failed");
+        assert_eq!(
+            (row.state.as_str(), row.attempts),
+            ("open", 0),
+            "refused before anything was sent: no attempt spent"
+        );
     }
 
     #[tokio::test]
@@ -1364,7 +1580,11 @@ mod tests {
             .await
             .unwrap();
         assert!(exec.switches.lock().unwrap().is_empty());
-        assert_eq!(row.state, "apply_failed");
+        assert_eq!(
+            (row.state.as_str(), row.attempts),
+            ("open", 0),
+            "refused before anything was sent: no attempt spent"
+        );
     }
 
     /// A live `host_unreachable` finding for agent host `h1`, with the
@@ -1394,7 +1614,7 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(*exec.switches.lock().unwrap(), ["restart-agent/h1"]);
+        assert_eq!(*exec.switches.lock().unwrap(), ["restart-agent/h1@h1"]);
         assert_eq!(row.state, "verifying");
     }
 
@@ -1406,7 +1626,11 @@ mod tests {
             .await
             .unwrap();
         assert!(exec.switches.lock().unwrap().is_empty());
-        assert_eq!(row.state, "apply_failed");
+        assert_eq!(
+            (row.state.as_str(), row.attempts),
+            ("open", 0),
+            "refused before anything was sent: no attempt spent"
+        );
     }
 
     #[cfg(unix)]
@@ -1455,7 +1679,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(exec.recreates.load(Ordering::SeqCst), 0);
-        assert_eq!(row.state, "apply_failed");
+        assert_eq!(
+            (row.state.as_str(), row.attempts),
+            ("open", 0),
+            "refused before anything was sent: no attempt spent"
+        );
         assert!(row.last_error.unwrap().contains("running a turn"));
     }
 
@@ -1470,6 +1698,10 @@ mod tests {
             let s = store.lock().unwrap();
             s.insert_host("h1", Some("h1")).unwrap();
             s.update_host_probe("h1", true, None, None, 5).unwrap();
+            // And the hub's own URL can be read: without it the detector
+            // judges nothing (r01-5).
+            s.set_setting(crate::mcp::SETTING_PORT, "4180").unwrap();
+            s.set_setting(crate::mcp::SETTING_TOKEN, "tok").unwrap();
         }
         let exec = FakeExec::default();
         let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &|_| Ok(vec![]))
@@ -1930,7 +2162,7 @@ mod tests {
         async fn switch_login(&self, _h: &str, _t: &str, _p: &str) -> Result<(), IpcError> {
             Ok(())
         }
-        async fn restart_agent(&self, _host: &str) -> Result<(), IpcError> {
+        async fn restart_agent(&self, _host: &str, _ssh: &str) -> Result<(), IpcError> {
             Ok(())
         }
     }
@@ -2116,5 +2348,518 @@ mod tests {
         .unwrap();
         assert_eq!(exec.provisions.load(Ordering::SeqCst), 1);
         assert_eq!(row.attempts, 2);
+    }
+
+    // ---- 2026-12-16 review rounds ----
+
+    /// r01-1 / r10-2: Later, pressed while the fix runs, outlives the fix's
+    /// failure, and the runner does not then run what the person put off.
+    #[tokio::test]
+    async fn a_dismissal_made_while_the_fix_ran_survives_its_failure() {
+        let (store, id) = seed(safe_fix(true), "host.hooks_silent");
+        let exec = FakeExec {
+            fail: true,
+            during: Some(Box::new(|| {
+                let s = store.lock().unwrap();
+                assert!(s.dismiss_autofix_finding(id, 10_000).unwrap());
+            })),
+            ..Default::default()
+        };
+        let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there)
+            .await
+            .unwrap();
+        assert_eq!(
+            (row.state.as_str(), row.dismissed_until, row.attempts),
+            ("dismissed", Some(10_000), 1)
+        );
+        assert_eq!(row.last_error.as_deref(), Some("boom"));
+        {
+            let s = store.lock().unwrap();
+            assert_eq!(auto_next_at_of(&s, &row, 20).unwrap(), None);
+        }
+        let later_exec = FakeExec::default();
+        let out = run_pass_with(&store, &later_exec, &[], 20 + AUTOFIX_RETRY_SECS, |_| {
+            vec![hooks_silent_finding()]
+        })
+        .await
+        .unwrap();
+        assert!(out.applied.is_empty(), "{out:?}");
+        assert_eq!(later_exec.provisions.load(Ordering::SeqCst), 0);
+    }
+
+    /// r01-2 / r10-3: while a fix runs, however long, no second fix of the
+    /// same state starts: not a person's, 65 s on, and not the runner's.
+    #[tokio::test]
+    async fn a_second_apply_is_refused_while_the_same_fix_is_still_running() {
+        let (store, id) = seed(safe_fix(true), "host.hooks_silent");
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let exec = FakeExec {
+            gate: Some((Arc::clone(&started), Arc::clone(&release))),
+            ..Default::default()
+        };
+        let actor = test_actor();
+        let first = apply_with(&store, &exec, id, &actor, 100, false, &still_there);
+        let second = async {
+            started.notified().await;
+            let manual = apply_with(
+                &store,
+                &exec,
+                id,
+                &test_actor(),
+                100 + AUTOFIX_INFLIGHT_SECS + 5,
+                false,
+                &still_there,
+            )
+            .await
+            .unwrap_err();
+            // Eligible by every stored fact a day on (the budget window
+            // moved past the running try); only the claim says no.
+            {
+                let s = store.lock().unwrap();
+                s.set_autofix_state(id, "open", None, 101).unwrap();
+            }
+            let auto = apply_with(
+                &store,
+                &exec,
+                id,
+                &Actor::auto(),
+                100 + AUTOFIX_RETRY_SECS,
+                true,
+                &still_there,
+            )
+            .await
+            .unwrap_err();
+            release.notify_one();
+            (manual, auto)
+        };
+        let (first, (manual, auto)) = tokio::join!(first, second);
+        first.unwrap();
+        for e in [manual, auto] {
+            assert_eq!(e.code, codes::E_INVALID);
+            assert!(e.message.contains("already running"), "{}", e.message);
+        }
+        assert_eq!(exec.provisions.load(Ordering::SeqCst), 1, "ran once");
+        let row = store.lock().unwrap().autofix_finding(id).unwrap().unwrap();
+        assert_eq!(row.attempts, 1, "the refused applies counted nothing");
+        // The claim ends with the fix.
+        release.notify_one();
+        apply_with(
+            &store,
+            &exec,
+            id,
+            &test_actor(),
+            100 + AUTOFIX_RETRY_SECS,
+            false,
+            &still_there,
+        )
+        .await
+        .unwrap();
+        assert_eq!(exec.provisions.load(Ordering::SeqCst), 2);
+    }
+
+    /// r01-2: each fix of a pass is stamped with the time it starts, not the
+    /// time the pass did: the first here takes 90 s.
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_stamps_each_fix_with_the_time_it_started() {
+        let store = Mutex::new(Store::open_in_memory().unwrap());
+        {
+            // h2 exists and does not answer, so the re-scan after h1's fix
+            // (the real detectors, which report neither) leaves its row.
+            let s = store.lock().unwrap();
+            s.insert_host("h2", Some("h2")).unwrap();
+            s.update_host_probe("h2", false, None, None, 5).unwrap();
+        }
+        let exec = FakeExec {
+            takes_secs: 90,
+            ..Default::default()
+        };
+        let mut on_h2 = hooks_silent_finding();
+        on_h2.subject = "host:h2".into();
+        on_h2.host_alias = Some("h2".into());
+        let found = vec![hooks_silent_finding(), on_h2];
+        let out = run_pass_with(&store, &exec, &[], 1000, |_| found.clone())
+            .await
+            .unwrap();
+        assert_eq!(out.applied.len(), 2);
+        let s = store.lock().unwrap();
+        let at = |id: i64| s.autofix_finding(id).unwrap().unwrap().last_attempt_at;
+        assert_eq!(at(out.applied[0]), Some(1000));
+        assert_eq!(at(out.applied[1]), Some(1090));
+    }
+
+    /// r01-3: an agent that redialled before its restart cost no attempt,
+    /// did not fail, and is not something fleet fixed once it clears.
+    #[tokio::test]
+    async fn a_refused_fix_spends_no_attempt_and_is_never_listed_as_fixed() {
+        let (store, id) = agent_down_seed(true);
+        let exec = FakeExec::default();
+        let row = apply_with(&store, &exec, id, &Actor::auto(), 20, true, &|_| Ok(vec![]))
+            .await
+            .unwrap();
+        assert_eq!((row.state.as_str(), row.attempts), ("open", 0));
+        assert!(row.last_error.unwrap().contains("answers again"));
+        let s = store.lock().unwrap();
+        // The refused try still spaces the next one.
+        assert_eq!(
+            auto_next_at_of(&s, &s.autofix_finding(id).unwrap().unwrap(), 30).unwrap(),
+            Some(20 + AUTOFIX_RETRY_SECS)
+        );
+        let o = sync(&s, &[], Scope::All, 40).unwrap();
+        assert_eq!(o.cleared, vec![id]);
+        assert!(s.recently_fixed_autofix_findings(0).unwrap().is_empty());
+        let events = s
+            .admin_events(&crate::store::AdminEventQuery {
+                resource_type: Some("autofix_finding".into()),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].representation["refused"], true);
+        assert_eq!(events[0].representation["ok"], false);
+    }
+
+    /// r01-3: a row that had failed before stays `apply_failed` when a later
+    /// try is refused, with the earlier try still counted.
+    #[tokio::test]
+    async fn a_refusal_puts_a_failed_row_back_as_it_was() {
+        let (store, id, _) = stuck_seed("reconnect", press_plan("reconnect"));
+        {
+            let s = store.lock().unwrap();
+            s.mark_autofix_attempt(id, 12).unwrap();
+            s.fail_autofix_attempt(id, "boom", 13).unwrap();
+        }
+        let exec = FakeExec {
+            attached: true,
+            ..Default::default()
+        };
+        let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there)
+            .await
+            .unwrap();
+        assert_eq!((row.state.as_str(), row.attempts), ("apply_failed", 1));
+        assert!(row.last_error.unwrap().contains("attached"));
+    }
+
+    /// r01-5: after a hub restart the MCP-entry detector has no reading of a
+    /// host: its rows there are not "fixed". Nor is any, while the hub's
+    /// own URL cannot be read.
+    #[test]
+    fn mcp_entry_rows_stay_while_their_detector_has_no_reading() {
+        let s = Store::open_in_memory().unwrap();
+        s.insert_host("r015-host", Some("r015-host")).unwrap();
+        let mut f = finding_with(safe_fix(true), "host_mcp_entry.missing");
+        f.subject = "host:r015-host".into();
+        f.host_alias = Some("r015-host".into());
+        let id = sync(&s, &[f], Scope::All, 10).unwrap().opened[0];
+        let mut cx = gather(&s, &[], 20).unwrap();
+        cx.health = vec![crate::service::health::HostHealthRow {
+            alias: "r015-host".into(),
+            reachable: true,
+            ..Default::default()
+        }];
+        cx.mcp_url = Some("https://hub/mcp".into());
+        cx.host_token_shas = vec![("r015-host".into(), "sha".into())];
+        cx.mcp_probes = vec![];
+        let o = sync_scan(&s, &cx, &cfg(), &[], 20).unwrap();
+        assert!(o.cleared.is_empty(), "no reading: {o:?}");
+        assert_eq!(s.autofix_finding(id).unwrap().unwrap().state, "open");
+        // A reading, but no URL to hold it against.
+        cx.mcp_probes = vec![crate::service::autofix::mcp_entry::HostProbe {
+            alias: "r015-host".into(),
+            at: 20,
+            probe: crate::service::autofix::mcp_entry::EntryProbe::Missing,
+        }];
+        cx.mcp_url = None;
+        let o = sync_scan(&s, &cx, &cfg(), &[], 30).unwrap();
+        assert!(o.cleared.is_empty(), "no hub URL: {o:?}");
+        // Both there, and the scan reports nothing: now it is gone.
+        cx.mcp_url = Some("https://hub/mcp".into());
+        let o = sync_scan(&s, &cx, &cfg(), &[], 40).unwrap();
+        assert_eq!(o.cleared, vec![id]);
+    }
+
+    /// r01-9: a pass missed the state once while the fix ran and closed the
+    /// episode; the re-scan finds it again. The answer is that live row.
+    #[tokio::test]
+    async fn an_apply_answers_with_the_live_episode_when_its_own_was_closed_meanwhile() {
+        let (store, id) = seed(safe_fix(true), "host.hooks_silent");
+        let exec = FakeExec {
+            during: Some(Box::new(|| {
+                let s = store.lock().unwrap();
+                s.set_autofix_state(id, "cleared", None, 15).unwrap();
+            })),
+            ..Default::default()
+        };
+        let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there)
+            .await
+            .unwrap();
+        assert_ne!(row.id, id);
+        assert_eq!(
+            (row.state.as_str(), row.kind.as_str(), row.subject.as_str()),
+            ("open", "host.hooks_silent", "host:h1")
+        );
+    }
+
+    /// r10-4: the relaunch after a login switch died. No detector reports a
+    /// session that is not running, and that is not its finding fixed.
+    #[tokio::test]
+    async fn a_stuck_finding_whose_session_stopped_is_retired_not_fixed() {
+        let (store, id, sid) = stuck_seed("auth_menu", switch_plan);
+        let exec = FakeExec::default();
+        let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &|s| {
+            s.conn_ref()
+                .execute("UPDATE sessions SET status = 'lost' WHERE id = ?1", [sid])
+                .unwrap();
+            Ok(scan_all(&gather(s, &[], 20)?))
+        })
+        .await
+        .unwrap();
+        assert_eq!(exec.switches.lock().unwrap().len(), 1);
+        assert_eq!(row.state, "retired");
+        let s = store.lock().unwrap();
+        assert!(s.recently_fixed_autofix_findings(0).unwrap().is_empty());
+    }
+
+    /// r10-4, between two passes.
+    #[tokio::test]
+    async fn a_pass_retires_a_stuck_finding_whose_session_stopped() {
+        let (store, id, sid) = stuck_seed("auth_menu", switch_plan);
+        {
+            let s = store.lock().unwrap();
+            s.mark_autofix_attempt(id, 12).unwrap();
+            s.conn_ref()
+                .execute("UPDATE sessions SET status = 'lost' WHERE id = ?1", [sid])
+                .unwrap();
+        }
+        let out = run_pass(&store, &FakeExec::default(), &[], 20)
+            .await
+            .unwrap();
+        assert!(out.sync.cleared.is_empty(), "{out:?}");
+        let s = store.lock().unwrap();
+        assert_eq!(s.autofix_finding(id).unwrap().unwrap().state, "retired");
+        assert!(s.recently_fixed_autofix_findings(0).unwrap().is_empty());
+    }
+
+    fn make_operator(store: &Mutex<Store>) {
+        crate::service::operator::set_operator_ref(
+            &store.lock().unwrap(),
+            &crate::service::operator::OperatorRef {
+                host_alias: "h1".into(),
+                tmux_name: "work-1".into(),
+            },
+        )
+        .unwrap();
+    }
+
+    /// r05-3: Control's own operator session is never the registered
+    /// controller, so the guard has to know it by itself. No keystroke, no
+    /// trust answer, no recreate, no login switch.
+    #[tokio::test]
+    async fn the_operator_session_is_never_steered_by_a_fix() {
+        type PlanOf = Box<dyn Fn(i64) -> FixPlan>;
+        let plans: [(&str, PlanOf); 4] = [
+            ("reconnect", Box::new(press_plan("reconnect"))),
+            ("trust_prompt", Box::new(press_plan("trust_prompt"))),
+            ("oom", Box::new(|sid| FixPlan::Recreate { session_id: sid })),
+            ("auth_menu", Box::new(switch_plan)),
+        ];
+        for (kind, plan) in plans {
+            let (store, id, _) = stuck_seed(kind, plan);
+            make_operator(&store);
+            assert!(store.lock().unwrap().get_controller().unwrap().is_none());
+            let exec = FakeExec::default();
+            let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there)
+                .await
+                .unwrap();
+            let sent = exec.presses.load(Ordering::SeqCst)
+                + exec.trusts.load(Ordering::SeqCst)
+                + exec.recreates.load(Ordering::SeqCst)
+                + exec.switches.lock().unwrap().len();
+            assert_eq!(sent, 0, "{kind}");
+            assert_eq!((row.state.as_str(), row.attempts), ("open", 0), "{kind}");
+            assert!(row.last_error.unwrap().contains("Control"), "{kind}");
+        }
+    }
+
+    /// r03-1: the restart signs in where the agent was installed from (the
+    /// host's ssh alias), never at the fleet alias.
+    #[tokio::test]
+    async fn an_agent_is_restarted_at_the_hosts_ssh_alias() {
+        let (store, id) = agent_down_seed(false);
+        store
+            .lock()
+            .unwrap()
+            .conn_ref()
+            .execute(
+                "UPDATE hosts SET ssh_alias = 'laptop.example' WHERE alias = 'h1'",
+                [],
+            )
+            .unwrap();
+        let exec = FakeExec::default();
+        apply_with(&store, &exec, id, &test_actor(), 20, false, &|_| Ok(vec![]))
+            .await
+            .unwrap();
+        assert_eq!(
+            *exec.switches.lock().unwrap(),
+            ["restart-agent/h1@laptop.example"]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_agent_host_without_an_ssh_alias_is_not_restarted() {
+        let (store, id) = agent_down_seed(false);
+        store
+            .lock()
+            .unwrap()
+            .conn_ref()
+            .execute("UPDATE hosts SET ssh_alias = NULL WHERE alias = 'h1'", [])
+            .unwrap();
+        let exec = FakeExec::default();
+        let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &|_| Ok(vec![]))
+            .await
+            .unwrap();
+        assert!(exec.switches.lock().unwrap().is_empty());
+        assert_eq!((row.state.as_str(), row.attempts), ("open", 0));
+        assert!(row.last_error.unwrap().contains("no SSH alias"));
+    }
+
+    /// r03-6: the host row still says unreachable (it lags by a probe), but
+    /// the agent has dialled in again: a restart would drop its calls.
+    #[tokio::test]
+    async fn an_agent_the_live_registry_holds_is_not_restarted() {
+        let (store, id) = agent_down_seed(false);
+        let exec = FakeExec {
+            connected: true,
+            ..Default::default()
+        };
+        let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &|_| Ok(vec![]))
+            .await
+            .unwrap();
+        assert!(exec.switches.lock().unwrap().is_empty());
+        assert_eq!((row.state.as_str(), row.attempts), ("open", 0));
+        assert!(row.last_error.unwrap().contains("answers again"));
+    }
+
+    // r10-5: refusals in `execute` nothing covered.
+
+    /// The one plan with no host/pane re-check of its own: the guard in
+    /// `still_stuck` is all that keeps a recreate off the controller.
+    #[tokio::test]
+    async fn the_controller_is_never_recreated() {
+        let (store, id, _) = stuck_seed("oom", |sid| FixPlan::Recreate { session_id: sid });
+        store
+            .lock()
+            .unwrap()
+            .set_controller("h1", "work-1")
+            .unwrap();
+        let exec = FakeExec::default();
+        let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there)
+            .await
+            .unwrap();
+        assert_eq!(exec.recreates.load(Ordering::SeqCst), 0);
+        assert_eq!((row.state.as_str(), row.attempts), ("open", 0));
+        assert!(row.last_error.unwrap().contains("Control"));
+    }
+
+    #[tokio::test]
+    async fn a_renamed_session_is_not_switched_onto_another_login() {
+        let (store, id, _) = stuck_seed("auth_menu", switch_plan);
+        {
+            let s = store.lock().unwrap();
+            s.rename_session_row("h1", "work-1", "work-2", 15).unwrap();
+            s.upsert_session("work-1", "h1", None, None, 0, 0, "running", None)
+                .unwrap();
+        }
+        let exec = FakeExec::default();
+        let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there)
+            .await
+            .unwrap();
+        assert!(exec.switches.lock().unwrap().is_empty());
+        assert_eq!((row.state.as_str(), row.attempts), ("open", 0));
+        assert!(row.last_error.unwrap().contains("not restarted"));
+    }
+
+    #[tokio::test]
+    async fn an_attached_pane_gets_no_trust_keys() {
+        let (store, id, _) = stuck_seed("trust_prompt", press_plan("trust_prompt"));
+        let exec = FakeExec {
+            attached: true,
+            ..Default::default()
+        };
+        let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there)
+            .await
+            .unwrap();
+        // The trust path was asked (it is what reads the pane and finds
+        // someone attached); a bare Enter never was.
+        assert_eq!(exec.trusts.load(Ordering::SeqCst), 1);
+        assert_eq!(exec.presses.load(Ordering::SeqCst), 0);
+        assert_eq!((row.state.as_str(), row.attempts), ("open", 0));
+        assert!(row.last_error.unwrap().contains("attached"));
+    }
+
+    #[tokio::test]
+    async fn a_session_deleted_before_its_fix_gets_nothing() {
+        let (store, id, sid) = stuck_seed("reconnect", press_plan("reconnect"));
+        store.lock().unwrap().delete_session(sid).unwrap();
+        let exec = FakeExec::default();
+        let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &still_there)
+            .await
+            .unwrap();
+        assert_eq!(exec.presses.load(Ordering::SeqCst), 0);
+        assert_eq!((row.state.as_str(), row.attempts), ("open", 0));
+        assert!(row.last_error.unwrap().contains("no session"));
+    }
+
+    #[tokio::test]
+    async fn binding_the_operator_without_an_owner_fails_and_changes_nothing() {
+        let store = Mutex::new(Store::open_in_memory().unwrap());
+        let id = {
+            let s = store.lock().unwrap();
+            s.insert_client_token(OPERATOR_CLIENT_NAME, "aa11", "full")
+                .unwrap();
+            let cx = gather(&s, &[], 10).unwrap();
+            let id = sync(&s, &crate::service::autofix::scan_all(&cx), Scope::All, 10)
+                .unwrap()
+                .opened[0];
+            s.conn_ref()
+                .execute("UPDATE people SET is_personal_owner = 0", [])
+                .unwrap();
+            id
+        };
+        let row = apply_with(
+            &store,
+            &FakeExec::default(),
+            id,
+            &test_actor(),
+            20,
+            false,
+            &|_| Ok(vec![]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(row.state, "apply_failed");
+        assert!(row.last_error.unwrap().contains("no owner"));
+        let s = store.lock().unwrap();
+        let t = s
+            .active_client_tokens()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.name == OPERATOR_CLIENT_NAME)
+            .unwrap();
+        assert_eq!(t.person_id, None);
+    }
+
+    #[tokio::test]
+    async fn a_restart_for_a_removed_host_is_refused() {
+        let (store, id) = agent_down_seed(false);
+        store.lock().unwrap().delete_host("h1").unwrap();
+        let exec = FakeExec::default();
+        let row = apply_with(&store, &exec, id, &test_actor(), 20, false, &|_| Ok(vec![]))
+            .await
+            .unwrap();
+        assert!(exec.switches.lock().unwrap().is_empty());
+        assert_eq!((row.state.as_str(), row.attempts), ("open", 0));
+        assert!(row.last_error.unwrap().contains("no host h1"));
     }
 }

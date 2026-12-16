@@ -92,13 +92,13 @@ pub struct Planned {
 pub fn plan(
     rows: &[SessionRow],
     cfg: &PlaybookConfig,
-    controller: Option<&(String, String)>,
+    never_steered: &[(String, String)],
     now: i64,
 ) -> Vec<Planned> {
     plan_with_attempts(
         rows,
         cfg,
-        controller,
+        never_steered,
         now,
         &std::collections::HashMap::new(),
     )
@@ -136,12 +136,14 @@ pub fn oom_recreate_refusal(
 ///
 /// A row qualifies when it is a live tmux session (`status == running`, not a
 /// pane-less `bg` / `external` sentinel) with a `stuck_kind` AND a `stuck_since` stamp that is newer
-/// than its `last_playbook_at`. Keystroke actions never target the registered
-/// controller session (it would be steering itself); notify still applies.
+/// than its `last_playbook_at`. Keystroke and recreate actions never target a
+/// `never_steered` session, `(host, tmux_name)`: the registered controller
+/// (it would be steering itself) and Control's own operator session
+/// (`operator::self_steering`); notify still applies.
 pub fn plan_with_attempts(
     rows: &[SessionRow],
     cfg: &PlaybookConfig,
-    controller: Option<&(String, String)>,
+    never_steered: &[(String, String)],
     now: i64,
     oom_attempts: &std::collections::HashMap<i64, u32>,
 ) -> Vec<Planned> {
@@ -156,9 +158,9 @@ pub fn plan_with_attempts(
         if r.last_playbook_at.map(|lp| lp >= since).unwrap_or(false) {
             continue; // already acted on this episode
         }
-        let is_controller = controller
-            .map(|(h, t)| h == &r.host_alias && t == &r.tmux_name)
-            .unwrap_or(false);
+        let is_controller = never_steered
+            .iter()
+            .any(|(h, t)| h == &r.host_alias && t == &r.tmux_name);
         let action = match kind {
             "press_enter" if cfg.press_enter && !is_controller => PlaybookAction::PressEnter,
             "oom" if cfg.oom_recreate && !is_controller => {
@@ -587,7 +589,11 @@ pub async fn run_with(
             return 0;
         }
         let rows = s.list_all_sessions().unwrap_or_default();
-        let controller = s.get_controller().ok().flatten();
+        // A store that cannot say who Control is plans nothing: a
+        // keystroke into Control's own pane is the one thing never risked.
+        let Ok(controller) = crate::service::operator::self_steering(&s) else {
+            return 0;
+        };
         let attempts: std::collections::HashMap<i64, u32> = rows
             .iter()
             .filter(|r| r.stuck_kind.as_deref() == Some("oom"))
@@ -601,7 +607,7 @@ pub async fn run_with(
             .collect();
         (rows, controller, attempts)
     };
-    let planned = plan_with_attempts(&rows, cfg, controller.as_ref(), now, &attempts);
+    let planned = plan_with_attempts(&rows, cfg, &controller, now, &attempts);
     let mut applied = 0;
     for p in planned {
         let result = match p.action {
@@ -774,13 +780,13 @@ mod tests {
             row(3, "c", Some("auth_menu"), Some(100), None),
         ];
         let off = PlaybookConfig::default();
-        let planned = plan(&rows, &off, None, 200);
+        let planned = plan(&rows, &off, &[], 200);
         // Only the notify-only kind survives with everything off.
         assert_eq!(planned.len(), 1);
         assert_eq!(planned[0].session_id, 3);
         assert_eq!(planned[0].action, PlaybookAction::Notify);
 
-        let planned = plan(&rows, &ALL_ON, None, 200);
+        let planned = plan(&rows, &ALL_ON, &[], 200);
         let actions: Vec<_> = planned.iter().map(|p| (p.session_id, p.action)).collect();
         assert_eq!(
             actions,
@@ -801,7 +807,7 @@ mod tests {
             // A NEW episode (stuck_since moved past the last playbook) runs again.
             row(3, "c", Some("press_enter"), Some(300), Some(150)),
         ];
-        let ids: Vec<_> = plan(&rows, &ALL_ON, None, 400)
+        let ids: Vec<_> = plan(&rows, &ALL_ON, &[], 400)
             .iter()
             .map(|p| p.session_id)
             .collect();
@@ -812,7 +818,7 @@ mod tests {
     fn plan_never_targets_external_rows() {
         let mut ext = row(1, "bg:x", Some("press_enter"), Some(1), None);
         ext.kind = "external".into();
-        assert!(plan(&[ext], &ALL_ON, None, 10).is_empty());
+        assert!(plan(&[ext], &ALL_ON, &[], 10).is_empty());
     }
 
     #[test]
@@ -823,17 +829,17 @@ mod tests {
         bg.kind = "bg".into();
         let no_stamp = row(3, "n", Some("press_enter"), None, None);
         let not_stuck = row(4, "ok", None, Some(1), None);
-        assert!(plan(&[ghost, bg, no_stamp, not_stuck], &ALL_ON, None, 10).is_empty());
+        assert!(plan(&[ghost, bg, no_stamp, not_stuck], &ALL_ON, &[], 10).is_empty());
     }
 
     #[test]
     fn oom_recreate_is_rate_limited_to_once_per_hour() {
         // New episode 10 minutes after the last recreate ⇒ still throttled.
         let throttled = row(1, "a", Some("oom"), Some(5000), Some(4400));
-        assert!(plan(&[throttled], &ALL_ON, None, 5000).is_empty());
+        assert!(plan(&[throttled], &ALL_ON, &[], 5000).is_empty());
         // Same shape but the last recreate was over an hour ago ⇒ runs.
         let due = row(2, "b", Some("oom"), Some(9000), Some(4400));
-        let planned = plan(&[due], &ALL_ON, None, 9000);
+        let planned = plan(&[due], &ALL_ON, &[], 9000);
         assert_eq!(planned.len(), 1);
         assert_eq!(planned[0].action, PlaybookAction::Recreate);
     }
@@ -846,7 +852,7 @@ mod tests {
     fn oom_recreate_is_refused_while_the_row_is_working_and_says_so() {
         let mut r = oom_row(1, 100);
         r.claude_status = Some("working".into());
-        let planned = plan(&[r], &ALL_ON, None, 200);
+        let planned = plan(&[r], &ALL_ON, &[], 200);
         assert_eq!(
             planned.len(),
             1,
@@ -867,7 +873,7 @@ mod tests {
         r.claude_status = Some("idle".into());
         r.last_turn_at = Some(150);
         assert_eq!(
-            plan(&[r], &ALL_ON, None, 200)[0].action,
+            plan(&[r], &ALL_ON, &[], 200)[0].action,
             PlaybookAction::Skipped {
                 action: "recreate",
                 why: "turn_after_stuck"
@@ -877,7 +883,7 @@ mod tests {
         let mut r = oom_row(2, 100);
         r.last_turn_at = Some(50);
         assert_eq!(
-            plan(&[r], &ALL_ON, None, 200)[0].action,
+            plan(&[r], &ALL_ON, &[], 200)[0].action,
             PlaybookAction::Recreate
         );
     }
@@ -888,7 +894,7 @@ mod tests {
         let mut spent = HashMap::new();
         spent.insert(1, 2);
         assert_eq!(
-            plan_with_attempts(std::slice::from_ref(&r), &ALL_ON, None, 200, &spent)[0].action,
+            plan_with_attempts(std::slice::from_ref(&r), &ALL_ON, &[], 200, &spent)[0].action,
             PlaybookAction::Skipped {
                 action: "recreate",
                 why: "attempts"
@@ -896,7 +902,7 @@ mod tests {
         );
         spent.insert(1, 1);
         assert_eq!(
-            plan_with_attempts(&[r], &ALL_ON, None, 200, &spent)[0].action,
+            plan_with_attempts(&[r], &ALL_ON, &[], 200, &spent)[0].action,
             PlaybookAction::Recreate
         );
     }
@@ -946,9 +952,47 @@ mod tests {
             row(2, "ctl", Some("oom"), Some(1), None),
             row(3, "ctl", Some("reconnect"), Some(1), None),
         ];
-        let planned = plan(&rows, &ALL_ON, Some(&ctl), 10);
+        let planned = plan(&rows, &ALL_ON, std::slice::from_ref(&ctl), 10);
         assert_eq!(planned.len(), 1);
         assert_eq!(planned[0].action, PlaybookAction::Notify);
+    }
+
+    /// r05-3: the operator can never be the registered controller, so the
+    /// runner asks for both: Control's own pane gets no Enter and no
+    /// recreate from a playbook, with every toggle on and no controller set.
+    #[tokio::test]
+    async fn run_with_never_steers_controls_own_operator_session() {
+        let operator = |store: &Mutex<Store>, tmux_name: &str| {
+            crate::service::operator::set_operator_ref(
+                &store.lock().unwrap(),
+                &crate::service::operator::OperatorRef {
+                    host_alias: "local".into(),
+                    tmux_name: tmux_name.into(),
+                },
+            )
+            .unwrap();
+        };
+        for kind in ["press_enter", "oom"] {
+            let store = Mutex::new(Store::open_in_memory().unwrap());
+            seed_stuck(&store, "ux-agent", kind);
+            operator(&store, "ux-agent");
+            assert!(store.lock().unwrap().get_controller().unwrap().is_none());
+            let exec = FakeExec {
+                enters: AtomicUsize::new(0),
+                recreates: AtomicUsize::new(0),
+                fail: false,
+                attached: false,
+            };
+            let acted =
+                || exec.enters.load(Ordering::SeqCst) + exec.recreates.load(Ordering::SeqCst);
+            let now = now_unix() + 10;
+            assert_eq!(run_with(&store, &exec, &ALL_ON, now).await, 0, "{kind}");
+            assert_eq!(acted(), 0, "{kind}: nothing sent to Control's own pane");
+            // The same pane, once it is nobody's operator: the playbook runs.
+            operator(&store, "some-other");
+            assert_eq!(run_with(&store, &exec, &ALL_ON, now).await, 1, "{kind}");
+            assert_eq!(acted(), 1, "{kind}");
+        }
     }
 
     #[test]

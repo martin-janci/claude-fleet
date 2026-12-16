@@ -160,6 +160,10 @@ pub struct ScanCx {
     pub sessions: Vec<SessionRow>,
     /// The registered controller `(host, tmux_name)`: never sent keys.
     pub controller: Option<(String, String)>,
+    /// Control's own operator session `(host, tmux_name)`
+    /// (`operator::operator_ref`): never sent keys, restarted or switched
+    /// to another login by a fix either.
+    pub operator: Option<(String, String)>,
     pub playbooks: PlaybookConfig,
     /// Detector 2: the hub's MCP URL, `None` when it cannot be read.
     pub mcp_url: Option<String>,

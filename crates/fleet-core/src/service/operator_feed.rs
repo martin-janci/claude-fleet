@@ -585,39 +585,90 @@ pub fn mission_condition(id: i64, name: &str, reason: &str) -> Condition {
     }
 }
 
+/// PURE: a failed fix's reason for the feed: the first line of its error,
+/// at most 120 characters.
+fn failure_reason(error: &str) -> Option<String> {
+    const FAILURE_REASON_MAX: usize = 120;
+    let line = error.lines().map(str::trim).find(|l| !l.is_empty())?;
+    Some(if line.chars().count() > FAILURE_REASON_MAX {
+        let cut: String = line.chars().take(FAILURE_REASON_MAX - 1).collect();
+        format!("{}…", cut.trim_end())
+    } else {
+        line.to_string()
+    })
+}
+
 /// PURE: the autofix lines. A live finding whose fix needs a person (or
-/// that has no fix fleet can run, or whose automatic fix stopped working)
-/// is a problem, as is a safe fix fleet will not run by itself
-/// (`auto_runs` is false); a safe fix fleet applied by itself and that
-/// cleared within [`EVENT_MAX_AGE_SECS`] is news. A safe fix still to run,
-/// or one a loop owns (`auto: false`), says nothing yet. Titles are fleet's own words
-/// (the detectors'), never a session's.
+/// that has no fix fleet can run) is a problem, as is a safe fix fleet
+/// will not run by itself (`auto_runs` is false). A fix that was tried and
+/// did not work says so, with fleet's own short reason: "it needs you"
+/// only when fleet will not try again by itself; while a retry is
+/// scheduled the line says when, and which try of `max_attempts` it is. A
+/// safe fix fleet applied by itself and that cleared within
+/// [`EVENT_MAX_AGE_SECS`] is news. A safe fix still to run, or one a loop
+/// owns (`auto: false`), says nothing yet. A failed row's key carries its
+/// state and try, so a failure after "needs your approval", and each
+/// further failed try, is told as news. Titles are fleet's own words (the
+/// detectors'), never a session's; so is the reason (the hub's error, or
+/// what ssh, tmux or systemctl said), never pane text.
 pub fn autofix_conditions(
     live: &[crate::service::autofix::api::FindingView],
     fixed: &[crate::service::autofix::api::FindingView],
+    max_attempts: i64,
     now: i64,
 ) -> Vec<Condition> {
     use crate::service::autofix::Safety;
     let mut out = Vec::new();
     for f in live {
-        if !matches!(f.state.as_str(), "open" | "apply_failed") {
-            continue;
-        }
         let title = f.title.as_deref().unwrap_or(&f.kind);
         let subject = crate::service::autofix::api::subject_words(&f.subject);
-        let tail = match &f.fix {
-            Some(x) if x.safety == Safety::NeedsApproval => "fix needs your approval",
-            Some(x) if x.auto && f.state == "apply_failed" => {
-                "the automatic fix did not work; it needs you"
+        let (key, tail) = match (f.state.as_str(), &f.fix) {
+            ("apply_failed", Some(_)) => {
+                let why = f
+                    .last_error
+                    .as_deref()
+                    .and_then(failure_reason)
+                    .map(|r| format!(" ({r})"))
+                    .unwrap_or_default();
+                if f.auto_runs == Some(true) {
+                    let when = match f.auto_next_at.map(|t| (t - now + 59) / 60) {
+                        Some(m) if m > 0 => format!("in about {m} min"),
+                        _ => "on its next pass".to_string(),
+                    };
+                    (
+                        format!("af{}:retry{}", f.id, f.attempts),
+                        format!(
+                            "the automatic fix did not work yet{why}; fleet tries again {when} \
+                             (try {} of {max_attempts}), nothing for you to do",
+                            f.attempts + 1
+                        ),
+                    )
+                } else {
+                    (
+                        format!("af{}:failed{}", f.id, f.attempts),
+                        format!(
+                            "the fix was tried and did not work{why}; fleet will not try it \
+                             again by itself, it needs you"
+                        ),
+                    )
+                }
             }
-            // Automatic fixes are off (or paused, or out of tries): a safe
-            // fix that will not run by itself waits like any other.
-            Some(x) if x.auto && f.auto_runs == Some(false) => "fix waiting for you",
-            Some(_) => continue,
-            None => "fleet has no fix for it; it needs you",
+            ("open" | "apply_failed", fix) => (
+                format!("af{}", f.id),
+                match fix {
+                    Some(x) if x.safety == Safety::NeedsApproval => "fix needs your approval",
+                    // Automatic fixes are off (or paused, or out of tries): a
+                    // safe fix that will not run by itself waits like any other.
+                    Some(x) if x.auto && f.auto_runs == Some(false) => "fix waiting for you",
+                    Some(_) => continue,
+                    None => "fleet has no fix for it; it needs you",
+                }
+                .to_string(),
+            ),
+            _ => continue,
         };
         out.push(Condition {
-            key: format!("af{}", f.id),
+            key,
             text: format!(
                 "problem: {title} ({subject}) — {tail} (autofix finding #{})",
                 f.id
@@ -856,7 +907,13 @@ fn conditions(
         out.extend(host_conditions(&h.alias, h.reachable, disk, mem));
     }
     if let Ok(found) = crate::service::autofix::api::list(s, None, false, now) {
-        out.extend(autofix_conditions(&found.findings, &found.fixed, now));
+        let max_attempts = crate::service::autofix::apply::Config::read(s).max_attempts;
+        out.extend(autofix_conditions(
+            &found.findings,
+            &found.fixed,
+            max_attempts,
+            now,
+        ));
     }
     // Accounts at their limit and signed-out logins (control review F9).
     out.extend(crate::service::account_feed::conditions(s, &hosts, now));

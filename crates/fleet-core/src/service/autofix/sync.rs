@@ -46,11 +46,33 @@ pub struct Judge<'a> {
     /// rows are left as they are, since a finding that was not looked for is
     /// not a finding that went away.
     pub unjudged_hosts: std::collections::BTreeSet<&'a str>,
+    /// `(detector id, host)`: hosts one detector alone could not judge (it
+    /// has no reading of them yet), though they answer.
+    pub unjudged_for: std::collections::BTreeSet<(&'a str, &'a str)>,
+    /// Detectors that could judge nothing this pass (an input they all
+    /// need could not be read).
+    pub unjudged_detectors: std::collections::BTreeSet<&'a str>,
     /// A row that dropped out for a reason other than a fix (its detector is
     /// off, its host or session is gone). It is `retired`, not `cleared`, so
     /// it never shows as fixed. `None`: every dropped row is `cleared`.
     #[allow(clippy::type_complexity)]
     pub retire: Option<&'a dyn Fn(&AutofixRow) -> bool>,
+}
+
+impl Judge<'_> {
+    /// Why nothing looked for `row` this pass, when nothing did.
+    fn unjudged(&self, row: &AutofixRow) -> Option<String> {
+        let host = row.host_alias.as_deref();
+        if let Some(h) = host.filter(|h| self.unjudged_hosts.contains(h)) {
+            return Some(format!("{h} is unreachable"));
+        }
+        let detector = detector_of(&row.kind).map(|d| d.id)?;
+        if self.unjudged_detectors.contains(detector) {
+            return Some("fleet could not run this check".to_string());
+        }
+        let h = host.filter(|h| self.unjudged_for.contains(&(detector, *h)))?;
+        Some(format!("fleet has no reading of {h} yet"))
+    }
 }
 
 /// [`sync`], with a [`Judge`] saying which dropped rows were not judged
@@ -102,13 +124,25 @@ pub fn sync_with(
                 s.set_autofix_state(row.id, "retired", None, now)?;
                 continue;
             }
-            let unjudged = row
-                .host_alias
-                .as_deref()
-                .is_some_and(|h| judge.unjudged_hosts.contains(h));
-            let dismissed =
-                row.state == "dismissed" && row.dismissed_until.is_some_and(|u| u > now);
-            if unjudged || dismissed {
+            if let Some(why) = judge.unjudged(&row) {
+                // A fix nobody can check is not a fix that failed, and not
+                // one still being checked for ever: past the verify window
+                // the row waits, open, for the next look.
+                if row.state == "verifying"
+                    && row
+                        .last_attempt_at
+                        .is_some_and(|t| now - t >= AUTOFIX_VERIFY_SECS)
+                {
+                    s.set_autofix_state(
+                        row.id,
+                        "open",
+                        Some(&format!("could not check: {why}")),
+                        now,
+                    )?;
+                }
+                continue;
+            }
+            if row.state == "dismissed" && row.dismissed_until.is_some_and(|u| u > now) {
                 continue;
             }
             s.set_autofix_state(row.id, "cleared", None, now)?;
@@ -244,6 +278,70 @@ mod tests {
         assert_eq!(s.autofix_finding(id).unwrap().unwrap().state, "verifying");
         let o = sync(&s, &[], Scope::All, 30).unwrap();
         assert_eq!(o.cleared, vec![id], "judged and gone: cleared");
+    }
+
+    /// r01-6: a fix nobody can check (the host stopped answering) does not
+    /// stay `verifying` for ever: past the window it waits, open, with why.
+    #[test]
+    fn an_unjudged_verifying_row_goes_back_to_open_after_the_verify_window() {
+        let s = Store::open_in_memory().unwrap();
+        let mut on_h1 = f("host.hooks_silent");
+        on_h1.subject = "host:h1".into();
+        on_h1.host_alias = Some("h1".into());
+        let id = sync(&s, &[on_h1], Scope::All, 10).unwrap().opened[0];
+        s.mark_autofix_attempt(id, 15).unwrap();
+        let judge = Judge {
+            unjudged_hosts: std::collections::BTreeSet::from(["h1"]),
+            ..Default::default()
+        };
+        sync_with(&s, &[], Scope::All, &judge, 15 + AUTOFIX_VERIFY_SECS - 1).unwrap();
+        assert_eq!(s.autofix_finding(id).unwrap().unwrap().state, "verifying");
+        let o = sync_with(&s, &[], Scope::All, &judge, 15 + AUTOFIX_VERIFY_SECS).unwrap();
+        assert!(o.cleared.is_empty() && o.failed.is_empty(), "{o:?}");
+        let row = s.autofix_finding(id).unwrap().unwrap();
+        assert_eq!(row.state, "open");
+        assert_eq!(
+            row.last_error.as_deref(),
+            Some("could not check: h1 is unreachable")
+        );
+        assert_eq!(row.attempts, 1, "the try that ran still counts");
+    }
+
+    /// r01-5: one detector with no reading of a host leaves its own rows
+    /// there alone, and only its own.
+    #[test]
+    fn a_detector_without_a_reading_leaves_only_its_own_rows() {
+        let s = Store::open_in_memory().unwrap();
+        let on = |kind: &str| {
+            let mut x = f(kind);
+            x.subject = "host:h1".into();
+            x.host_alias = Some("h1".into());
+            x
+        };
+        let o = sync(
+            &s,
+            &[on("host_mcp_entry.missing"), on("host.hooks_silent")],
+            Scope::All,
+            10,
+        )
+        .unwrap();
+        let (mcp, hooks) = (o.opened[0], o.opened[1]);
+        let judge = Judge {
+            unjudged_for: std::collections::BTreeSet::from([("host_mcp_entry", "h1")]),
+            ..Default::default()
+        };
+        let o = sync_with(&s, &[], Scope::All, &judge, 20).unwrap();
+        assert_eq!(o.cleared, vec![hooks]);
+        assert_eq!(s.autofix_finding(mcp).unwrap().unwrap().state, "open");
+        // A detector that could run nothing: every row of it stays.
+        let judge = Judge {
+            unjudged_detectors: std::collections::BTreeSet::from(["host_mcp_entry"]),
+            ..Default::default()
+        };
+        let o = sync_with(&s, &[], Scope::All, &judge, 30).unwrap();
+        assert!(o.cleared.is_empty());
+        let o = sync(&s, &[], Scope::All, 40).unwrap();
+        assert_eq!(o.cleared, vec![mcp]);
     }
 
     #[test]

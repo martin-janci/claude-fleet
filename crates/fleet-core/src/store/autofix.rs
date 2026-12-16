@@ -161,6 +161,61 @@ impl Store {
         Ok(n == 1)
     }
 
+    /// The fix of row `id` ran and failed. Only a row still `verifying`
+    /// becomes `apply_failed`: one a person dismissed (or a sync moved on)
+    /// while the fix ran keeps its state and gets only the error, so a
+    /// failure never undoes a Later. Returns whether the state changed.
+    pub fn fail_autofix_attempt(&self, id: i64, error: &str, now: i64) -> Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE autofix_findings
+             SET state = 'apply_failed', last_error = ?2, last_seen_at = MAX(last_seen_at, ?3)
+             WHERE id = ?1 AND state = 'verifying'",
+            rusqlite::params![id, error, now],
+        )?;
+        if n == 0 {
+            self.conn.execute(
+                &format!(
+                    "UPDATE autofix_findings SET last_error = ?2 WHERE id = ?1 AND {LIVE_SQL}"
+                ),
+                rusqlite::params![id, error],
+            )?;
+        }
+        Ok(n == 1)
+    }
+
+    /// The fix of row `id` was refused before it did anything: give the
+    /// attempt [`Store::mark_autofix_attempt`] counted back, and put a row
+    /// still `verifying` back in `prev_state`. `last_attempt_at` stays, so
+    /// the retry gap still runs from the refused try; `note` (why nothing
+    /// was done) is kept in `last_error`. A row a person dismissed since
+    /// stays dismissed. Returns false when the row is no longer live.
+    pub fn refuse_autofix_attempt(&self, id: i64, prev_state: &str, note: &str) -> Result<bool> {
+        let n = self.conn.execute(
+            &format!(
+                "UPDATE autofix_findings
+                 SET attempts = MAX(attempts - 1, 0), last_error = ?3,
+                     state = CASE WHEN state = 'verifying' THEN ?2 ELSE state END
+                 WHERE id = ?1 AND {LIVE_SQL}"
+            ),
+            rusqlite::params![id, prev_state, note],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// The live episode of `(kind, subject)`, if there is one.
+    pub fn live_autofix_finding_of(&self, kind: &str, subject: &str) -> Result<Option<AutofixRow>> {
+        self.conn
+            .query_row(
+                &format!(
+                    "SELECT {COLS} FROM autofix_findings
+                     WHERE kind = ?1 AND subject = ?2 AND {LIVE_SQL}"
+                ),
+                rusqlite::params![kind, subject],
+                row,
+            )
+            .optional()
+    }
+
     /// The attempts of row `id` plus those of every other episode of
     /// `(kind, subject)` last tried at or after `since`, and the latest try.
     pub fn autofix_budget(
@@ -368,6 +423,76 @@ mod tests {
         assert_eq!(
             (row.state.as_str(), row.attempts, row.last_error),
             ("cleared", 0, None)
+        );
+    }
+
+    #[test]
+    fn a_failure_only_fails_a_verifying_row() {
+        let s = Store::open_in_memory().unwrap();
+        let (a, _) = s.upsert_autofix_finding(&new("k", "hub"), 10).unwrap();
+        s.mark_autofix_attempt(a, 12).unwrap();
+        // Later, pressed while the fix ran.
+        assert!(s.dismiss_autofix_finding(a, 999).unwrap());
+        assert!(!s.fail_autofix_attempt(a, "boom", 20).unwrap());
+        let row = s.autofix_finding(a).unwrap().unwrap();
+        assert_eq!(
+            (
+                row.state.as_str(),
+                row.dismissed_until,
+                row.last_error.as_deref()
+            ),
+            ("dismissed", Some(999), Some("boom"))
+        );
+        let (b, _) = s.upsert_autofix_finding(&new("k2", "hub"), 10).unwrap();
+        s.mark_autofix_attempt(b, 12).unwrap();
+        assert!(s.fail_autofix_attempt(b, "boom", 20).unwrap());
+        let row = s.autofix_finding(b).unwrap().unwrap();
+        assert_eq!(
+            (row.state.as_str(), row.last_error.as_deref()),
+            ("apply_failed", Some("boom"))
+        );
+        // A cleared row is history.
+        s.set_autofix_state(b, "cleared", None, 21).unwrap();
+        assert!(!s.fail_autofix_attempt(b, "again", 22).unwrap());
+        assert_eq!(s.autofix_finding(b).unwrap().unwrap().last_error, None);
+    }
+
+    #[test]
+    fn a_refused_attempt_is_given_back() {
+        let s = Store::open_in_memory().unwrap();
+        let (a, _) = s.upsert_autofix_finding(&new("k", "hub"), 10).unwrap();
+        s.mark_autofix_attempt(a, 12).unwrap();
+        assert!(s
+            .refuse_autofix_attempt(a, "open", "nothing was sent")
+            .unwrap());
+        let row = s.autofix_finding(a).unwrap().unwrap();
+        assert_eq!(
+            (row.state.as_str(), row.attempts, row.last_attempt_at),
+            ("open", 0, Some(12))
+        );
+        assert_eq!(row.last_error.as_deref(), Some("nothing was sent"));
+        // Cleared with no attempt that ran: not something fleet fixed.
+        s.set_autofix_state(a, "cleared", None, 20).unwrap();
+        assert!(s.recently_fixed_autofix_findings(0).unwrap().is_empty());
+        // Dismissed while the refused fix ran: it stays dismissed.
+        let (b, _) = s.upsert_autofix_finding(&new("k2", "hub"), 10).unwrap();
+        s.mark_autofix_attempt(b, 12).unwrap();
+        s.dismiss_autofix_finding(b, 999).unwrap();
+        assert!(s.refuse_autofix_attempt(b, "open", "x").unwrap());
+        let row = s.autofix_finding(b).unwrap().unwrap();
+        assert_eq!((row.state.as_str(), row.attempts), ("dismissed", 0));
+    }
+
+    #[test]
+    fn the_live_episode_of_a_kind_and_subject_is_found() {
+        let s = Store::open_in_memory().unwrap();
+        let (a, _) = s.upsert_autofix_finding(&new("k", "hub"), 10).unwrap();
+        s.set_autofix_state(a, "cleared", None, 11).unwrap();
+        assert!(s.live_autofix_finding_of("k", "hub").unwrap().is_none());
+        let (b, _) = s.upsert_autofix_finding(&new("k", "hub"), 12).unwrap();
+        assert_eq!(
+            s.live_autofix_finding_of("k", "hub").unwrap().unwrap().id,
+            b
         );
     }
 }
