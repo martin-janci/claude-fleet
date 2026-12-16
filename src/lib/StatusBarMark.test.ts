@@ -1,6 +1,6 @@
 // Redesign step 3.14: the status bar's 16 px mark, one state each.
 import { render, screen } from '@testing-library/svelte';
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest';
 import { tick } from 'svelte';
 import StatusBarMark from './StatusBarMark.svelte';
 import { hubStatus, STANDALONE } from './hub';
@@ -23,7 +23,28 @@ beforeEach(() => {
   resetStartup();
 });
 
+afterEach(() => {
+  vi.useRealTimers();
+});
+
 describe('StatusBarMark', () => {
+  it('rests after a while and moves again when the count changes', async () => {
+    vi.useFakeTimers();
+    render(StatusBarMark);
+    await tick();
+    expect(mark()?.dataset.settled).toBeUndefined();
+    vi.advanceTimersByTime(12_000);
+    await tick();
+    expect(mark()?.dataset.settled).toBe('true');
+    sessions.set([session('trn', 'a', { claude_status: 'blocked' })]);
+    await tick();
+    expect(mark()?.dataset.mark).toBe('halo');
+    expect(mark()?.dataset.settled).toBeUndefined();
+    vi.advanceTimersByTime(12_000);
+    await tick();
+    expect(mark()?.dataset.settled).toBe('true');
+  });
+
   it('breathes while idle and connected, standalone included', () => {
     render(StatusBarMark);
     expect(mark()?.dataset.mark).toBe('breathe');

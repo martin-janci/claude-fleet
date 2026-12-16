@@ -48,8 +48,12 @@ impl FleetTools {
             what: "the session",
         };
         // A stale-demoted row's `idle` is a guess: the wait asks its pane.
+        // Each wake reads one row and re-checks access: reads, served by
+        // the read pool so a wait twice a second never queues behind (or
+        // holds up) a reconcile write (perf BE-2). The pane probe writes,
+        // so it keeps the writer.
         let out = tasks::wait_for_session_probed(
-            &self.store,
+            self.reader(),
             row.id,
             cond,
             tasks::wait_timeout(p.timeout_s),
@@ -558,8 +562,9 @@ impl FleetTools {
         let before = delivered["turn_seq_before"]
             .as_i64()
             .unwrap_or(row.turn_seq);
+        // Read-only wakes, through the read pool (perf BE-2).
         let out = tasks::wait_for_session(
-            &self.store,
+            self.reader(),
             row.id,
             tasks::WaitCond::TurnGt(before),
             tasks::wait_timeout(p.timeout_s),
