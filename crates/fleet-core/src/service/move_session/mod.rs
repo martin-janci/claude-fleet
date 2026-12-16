@@ -15,10 +15,13 @@
 //!    `E_MOVE_UNPUSHED`). Nothing is ever pushed, committed or stashed on
 //!    the user's behalf, and the source worktree is never modified.
 //! 2. **Transcript** — the source JSONL is located (stored hook path, else
-//!    `~/.claude/projects/*/<id>.jsonl`), size-checked against
+//!    the newest `<id>.jsonl` under `~/.claude/projects/*/` and every login
+//!    profile's `~/.claude-profiles/*/projects/*/`), size-checked against
 //!    `move.max_transcript_mb` (`E_MOVE_TOO_LARGE`), read over ssh and
-//!    written to the target's `~/.claude/projects/<encoded target cwd>/<id>.jsonl`
-//!    through `SshExec::upload_file` stdin.
+//!    written to the target's `<projects>/<encoded target cwd>/<id>.jsonl`
+//!    through `SshExec::upload_file` stdin, where `<projects>` is
+//!    `~/.claude/projects`, or the target login profile's own `projects`
+//!    when it has one (`target_prep_script`).
 //! 3. **Target** — the target's main clone is seeded (present, cloned, or
 //!    `git init` when origin is unreachable), the source worktree is
 //!    snapshotted into private `refs/fleet/transfer/<id>/*` and bundled
@@ -1023,7 +1026,8 @@ printf '%s\036%s\036%s\036%s\036%s\036%s\036%s' "$wt" "$porcelain" "$head" "$cur
 /// (mtime via GNU `stat -c %Y`, else BSD `stat -f %m`; empty if neither).
 /// Without a stored path it searches `~/.claude/projects` and every login
 /// profile's own `~/.claude-profiles/<name>/projects` (a session run under a
-/// profile whose `projects` is a real directory writes there).
+/// profile whose `projects` is a real directory writes there), and takes
+/// the newest when the id is filed under more than one (review w04-6).
 pub fn locate_script(stored_path: Option<&str>, claude_id: &str) -> String {
     format!(
         r#"# cf-move:locate
@@ -1034,7 +1038,7 @@ f=''
 if [ -n "$sp" ] && [ -f "$sp" ]; then f="$sp"; fi
 if [ -z "$f" ]; then
   for c in "$HOME"/.claude/projects/*/"$id".jsonl "$HOME"/.claude-profiles/*/projects/*/"$id".jsonl; do
-    if [ -f "$c" ]; then f="$c"; break; fi
+    if [ -f "$c" ] && {{ [ -z "$f" ] || [ "$c" -nt "$f" ]; }}; then f="$c"; fi
   done
 fi
 if [ -z "$f" ]; then printf '{NO_TRANSCRIPT} %s\n' "$id" >&2; exit 4; fi
@@ -1200,11 +1204,13 @@ exit 0
 /// "reconcile the branch".
 ///
 /// The project dir is under `~/.claude/projects`, unless the session resumes
-/// under a login `profile` whose `~/.claude-profiles/<name>/projects` is a
-/// real directory (not the usual link back to `~/.claude/projects`): Claude
-/// run with that `CLAUDE_CONFIG_DIR` reads its transcripts there, so a copy
-/// left in `~/.claude/projects` would not be found by `--resume`. A profile
-/// name that fails [`crate::validate::claude_profile`] is ignored.
+/// under a login `profile` that has a `~/.claude-profiles/<name>/projects`:
+/// Claude run with that `CLAUDE_CONFIG_DIR` reads its transcripts there, so
+/// a copy left in `~/.claude/projects` would not be found by `--resume`
+/// when that is a directory of its own or a link to somewhere else (review
+/// w04-5). Through the usual link back to `~/.claude/projects` it is the
+/// same file under another name. A profile name that fails
+/// [`crate::validate::claude_profile`] is ignored.
 pub fn target_prep_script(
     cwd: &str,
     want_head: &str,
@@ -1238,7 +1244,7 @@ p=$(pwd -P)
 enc=$(printf '%s' "$p" | sed 's/[^A-Za-z0-9]/-/g')
 root="$HOME/.claude/projects"
 pr="$HOME/.claude-profiles/$prof/projects"
-if [ -n "$prof" ] && [ -d "$pr" ] && [ ! -L "$pr" ]; then root="$pr"; fi
+if [ -n "$prof" ] && [ -d "$pr" ]; then root="$pr"; fi
 d="$root/$enc"
 mkdir -p -- "$d" || exit 7
 f="$d/$id.jsonl"
@@ -1762,6 +1768,7 @@ async fn carry_session_state(
 /// `Err` carries the report built so far: this half never fails a move
 /// either, and files already extracted on the target stay reported as
 /// carried even when the index step goes on to fail.
+#[allow(clippy::too_many_arguments)]
 async fn carry_memory(
     ssh: &dyn SshExec,
     src: &str,
@@ -1770,6 +1777,9 @@ async fn carry_memory(
     tgt_project_root: &str,
     target_dir: &str,
     id: &str,
+    // The `projects` directory each side's login reads, when it is a login
+    // profile's own and not `~/.claude/projects` (reviews w04-4, w11-5).
+    roots: (Option<&str>, Option<&str>),
 ) -> Result<carry::MemoryReport, (carry::MemoryReport, String)> {
     let nothing = carry::MemoryReport::default;
     // The source is keyed by the worktree's repo root, with the worktree
@@ -1777,7 +1787,7 @@ async fn carry_memory(
     let out = sh_soft(
         ssh,
         src,
-        &claude_state::memory_list_script(src_worktree, Some(src_worktree)),
+        &claude_state::memory_list_script(src_worktree, Some(src_worktree), roots.0),
         "listing the memory",
     )
     .await
@@ -1794,7 +1804,7 @@ async fn carry_memory(
     let out = sh_soft(
         ssh,
         target,
-        &claude_state::memory_list_script(tgt_project_root, None),
+        &claude_state::memory_list_script(tgt_project_root, None, roots.1),
         "listing the memory",
     )
     .await
@@ -3578,6 +3588,10 @@ async fn move_session_inner(
         &project_root,
         &target_dir,
         &id,
+        (
+            claude_state::profile_projects_root(&located.path).as_deref(),
+            claude_state::profile_projects_root(&prep.path).as_deref(),
+        ),
     )
     .await
     {
@@ -4853,6 +4867,51 @@ mod tests {
                 "handoff:done",
             ]
         );
+    }
+
+    /// Review w04-8: the prep is told the login the TARGET resumes under
+    /// (`target_login_in`), which decides the `projects` directory the
+    /// transcript is written to. Not the source row's login, and not none:
+    /// either brings back the empty conversation of 2026-12-13.
+    #[tokio::test]
+    async fn the_target_prep_is_told_the_login_the_target_resumes_under() {
+        use crate::service::account_limits::seed_usage;
+        let prof_of = |f: &Fixture| -> String {
+            f.fake
+                .calls()
+                .iter()
+                .filter(|c| c.host == "beta")
+                .filter_map(|c| c.script().map(|s| s.to_string()))
+                .find(|s| s.contains("# cf-move:prep"))
+                .and_then(|s| {
+                    s.lines()
+                        .find_map(|l| l.strip_prefix("prof="))
+                        .map(|p| p.trim_matches('\'').to_string())
+                })
+                .expect("the prep ran")
+        };
+        // The target's own login.
+        let f = fixture();
+        let hooks = FakeHooks::new(&f.fake, f.project_id, f.worktree_id);
+        run(&f, &hooks, false).await.expect("move");
+        assert_eq!(prof_of(&f), "");
+
+        // The project forbids the account of the target's own login, so
+        // the session lands on `work` there, a login the source never had.
+        let f = fixture();
+        {
+            let s = f.store.lock().unwrap();
+            let now = crate::store::now_unix();
+            seed_usage(&s, "alpha", None, "acct-w", 10.0, now);
+            seed_usage(&s, "beta", None, "acct-x", 10.0, now);
+            s.set_account_forbidden_projects("acct-x", &[f.project_id])
+                .unwrap();
+            seed_usage(&s, "beta", Some("work"), "acct-y", 10.0, now);
+        }
+        let hooks = FakeHooks::new(&f.fake, f.project_id, f.worktree_id);
+        // Whether the rest of the move goes through is other tests' matter.
+        let _ = run(&f, &hooks, false).await;
+        assert_eq!(prof_of(&f), "work");
     }
 
     /// The target starts sourcing the session's environment, and the
@@ -9057,13 +9116,48 @@ mod tests {
         // No profile, or one without a projects dir: ~/.claude/projects.
         assert!(prep_with(None).path.contains("/.claude/projects/"));
         assert!(prep_with(Some("other")).path.contains("/.claude/projects/"));
-        // A profile whose projects is the usual link: the canonical path.
+        // A profile whose projects is the usual link: the same directory
+        // as the host's, under the profile's name.
         let linked = home.join(".claude-profiles/linked");
         std::fs::create_dir_all(&linked).unwrap();
         std::os::unix::fs::symlink(home.join(".claude/projects"), linked.join("projects")).unwrap();
-        assert!(prep_with(Some("linked"))
-            .path
-            .contains("/.claude/projects/"));
+        let same = |a: &str, b: &str| {
+            std::fs::canonicalize(std::path::Path::new(a).parent().unwrap()).unwrap()
+                == std::fs::canonicalize(std::path::Path::new(b).parent().unwrap()).unwrap()
+        };
+        assert!(same(&prep_with(Some("linked")).path, &prep_with(None).path));
+        // A link to somewhere else is where Claude under that login reads
+        // (review w04-5): the copy goes there, not to `~/.claude/projects`.
+        let away = home.join(".claude-profiles/away");
+        let elsewhere = tmp.path().join("data/away-projects");
+        std::fs::create_dir_all(&away).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, away.join("projects")).unwrap();
+        let p = prep_with(Some("away"));
+        assert!(p.path.contains("/.claude-profiles/away/projects/"), "{p:?}");
+        assert!(
+            std::fs::canonicalize(std::path::Path::new(&p.path).parent().unwrap())
+                .unwrap()
+                .starts_with(std::fs::canonicalize(&elsewhere).unwrap()),
+            "{p:?}"
+        );
+        // One id under two roots: the newest is the source (review w04-6).
+        let stale = home.join(".claude/projects/-some-dir");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join(format!("{SID}.jsonl")), "old\n").unwrap();
+        let newer = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join(format!("{SID}.jsonl")))
+            .unwrap()
+            .set_modified(newer)
+            .unwrap();
+        let out = bash(locate_script(None, SID), tmp.path());
+        let loc = parse_locate(&String::from_utf8_lossy(&out.stdout)).expect("found");
+        assert!(
+            loc.path.contains("/.claude-profiles/work/projects/"),
+            "{loc:?}"
+        );
     }
 
     #[test]

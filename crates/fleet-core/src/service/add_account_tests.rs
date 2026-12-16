@@ -178,9 +178,21 @@ async fn an_api_key_goes_to_the_host_on_stdin_and_becomes_an_account() {
     assert_eq!(out["daily_limit_usd"], 25.0);
     assert!(!out.to_string().contains(KEY));
 
-    let calls = ssh.calls();
+    // The key's write, and after it the host's MCP servers shared into
+    // the new profile's `.claude.json` (review w11-7).
+    let all = ssh.calls();
+    let calls: Vec<_> = all
+        .iter()
+        .filter(|c| c.script().is_some_and(|s| s.contains(".fleet-api-key")))
+        .collect();
     assert_eq!(calls.len(), 1);
-    let call = &calls[0];
+    assert!(
+        all.iter().any(|c| c.command().contains(".claude.json")
+            || c.script()
+                .is_some_and(|s| s.contains(".claude.json") && !s.contains(".fleet-api-key"))),
+        "the profile's MCP servers are shared after the key is written"
+    );
+    let call = calls[0];
     assert!(!call.command().contains(KEY), "never in argv");
     let script = call.script().unwrap();
     assert!(script.contains("umask 077") && script.contains("chmod 600"));
@@ -2077,6 +2089,18 @@ fn the_remove_scripts_touch_only_fleets_files() {
             .output()
             .unwrap()
     };
+    // Review w04-3: `work` keeps its own `projects` directory. What ran
+    // under it is kept under the host's, never over a file already there.
+    let theirs = profiles.join("work/projects/-src-app");
+    std::fs::create_dir_all(theirs.join("sid-1/subagents")).unwrap();
+    std::fs::create_dir_all(theirs.join("memory")).unwrap();
+    std::fs::write(theirs.join("sid-1.jsonl"), "under work\n").unwrap();
+    std::fs::write(theirs.join("sid-2.jsonl"), "work's copy\n").unwrap();
+    std::fs::write(theirs.join("sid-1/subagents/a.jsonl"), "sub\n").unwrap();
+    std::fs::write(theirs.join("memory/MEMORY.md"), "notes\n").unwrap();
+    let ours = own.join("projects/-src-app");
+    std::fs::create_dir_all(&ours).unwrap();
+    std::fs::write(ours.join("sid-2.jsonl"), "the host's copy\n").unwrap();
     let out = run_sh(&remove_login_script("work"));
     assert!(
         out.status.success(),
@@ -2084,6 +2108,15 @@ fn the_remove_scripts_touch_only_fleets_files() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(!profiles.join("work").exists());
+    let read = |f: &str| std::fs::read_to_string(ours.join(f)).unwrap();
+    assert_eq!(read("sid-1.jsonl"), "under work\n");
+    assert_eq!(read("sid-1/subagents/a.jsonl"), "sub\n");
+    assert_eq!(read("memory/MEMORY.md"), "notes\n");
+    assert_eq!(
+        read("sid-2.jsonl"),
+        "the host's copy\n",
+        "never overwritten"
+    );
     assert!(profiles.join("keep/.fleet-api-key").exists());
     assert!(own.join(".credentials.json").exists() && own.join("settings.json").exists());
 

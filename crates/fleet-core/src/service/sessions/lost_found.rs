@@ -288,6 +288,9 @@ fn transcript_input(
     }))
 }
 
+/// What [`carry_script`] says on stderr when `cwd` is not on the host.
+pub(crate) const NO_SUCH_DIR: &str = "no such directory on this host";
+
 /// Marker the placement script prints before its answer.
 const PLACED: &str = "cf-place:";
 
@@ -303,7 +306,10 @@ id={id}
 case "$root" in "~") root=$HOME ;; '~/'*) root="$HOME/${{root#\~/}}" ;; esac
 p=$(cd -- "$root" 2>/dev/null && pwd -P) || {{ echo "the project is not on this host: $root" >&2; exit 3; }}
 src=
-for f in "$HOME"/.claude/projects/*/"$id.jsonl"; do [ -f "$f" ] && {{ src=$f; break; }}; done
+for f in "$HOME"/.claude/projects/*/"$id.jsonl" "$HOME"/.claude-profiles/*/projects/*/"$id.jsonl"; do
+  [ -f "$f" ] || continue
+  if [ -z "$src" ] || [ "$f" -nt "$src" ]; then src=$f; fi
+done
 [ -n "$src" ] || {{ echo "no transcript $id on this host" >&2; exit 4; }}
 enc=$(printf '%s' "$p" | sed 's/[^A-Za-z0-9]/-/g')
 d="$HOME/.claude/projects/$enc"
@@ -317,30 +323,45 @@ echo '{PLACED}copied'
     )
 }
 
-/// The script that brings transcript `id` along to `cwd`, the directory its
-/// session is about to be relaunched in after its repository was moved on
-/// the host (`repair::RepairReport::moved_from`): `claude --resume` there
-/// reads only the directory Claude Code keys `cwd` by, and starts an empty
-/// conversation when the transcript is not in it. The newest copy filed
-/// anywhere else is copied in, unless the one already there is at least as
-/// new (a session relaunched there earlier writes that one). Prints
-/// `cf-place:copied`, `cf-place:kept`, or `cf-place:none` when the host has
-/// no transcript with that id (a session that never took a prompt); exits 3
-/// when `cwd` is not on the host.
-pub fn carry_script(cwd: &str, id: &str) -> String {
+/// The script that brings transcript `id` along to where `claude --resume`
+/// in `cwd` under the login `profile` (`None` = the host's own) looks for
+/// it. Two things move that place: the repository was moved on the host
+/// (`repair::RepairReport::moved_from`), so Claude Code keys `cwd` by
+/// another directory; or the session is relaunched under another login and
+/// one of the two keeps its own `projects` directory rather than the link
+/// to `~/.claude/projects` (a profile first signed in by hand; reviews
+/// w04-2, w11-1, w11-3). In both, `--resume` finds nothing there and the
+/// pane's fallback starts an empty conversation under the same id.
+///
+/// The newest copy filed anywhere else, under `~/.claude/projects` or any
+/// profile's `projects`, is copied in with its session directory
+/// (subagents, tool results), unless the one already there is at least as
+/// new (a session relaunched there earlier writes that one). Through the
+/// usual link the destination is the same file as the source and nothing is
+/// copied. Prints `cf-place:copied`, `cf-place:kept`, or `cf-place:none`
+/// when the host has no transcript with that id (a session that never took
+/// a prompt); exits 3 when `cwd` is not on the host. A profile name that
+/// fails [`crate::validate::claude_profile`] is ignored.
+pub fn carry_script(cwd: &str, id: &str, profile: Option<&str>) -> String {
+    let profile = profile.filter(|p| crate::validate::claude_profile(p).is_ok());
     format!(
         r#"set +e
 cwd={cwd}
 id={id}
+prof={prof}
 [ -n "$HOME" ] || {{ echo 'HOME is not set' >&2; exit 5; }}
-p=$(cd -- "$cwd" 2>/dev/null && pwd -P) || {{ echo "no such directory on this host: $cwd" >&2; exit 3; }}
+p=$(cd -- "$cwd" 2>/dev/null && pwd -P) || {{ echo "{NO_SUCH_DIR}: $cwd" >&2; exit 3; }}
 enc=$(printf '%s' "$p" | sed 's/[^A-Za-z0-9]/-/g')
-d="$HOME/.claude/projects/$enc"
+root="$HOME/.claude/projects"
+pr="$HOME/.claude-profiles/$prof/projects"
+if [ -n "$prof" ] && [ -d "$pr" ]; then root="$pr"; fi
+d="$root/$enc"
 dst="$d/$id.jsonl"
 src=
-for f in "$HOME"/.claude/projects/*/"$id.jsonl"; do
+for f in "$HOME"/.claude/projects/*/"$id.jsonl" "$HOME"/.claude-profiles/*/projects/*/"$id.jsonl"; do
   [ -f "$f" ] || continue
   [ "$f" = "$dst" ] && continue
+  [ "$f" -ef "$dst" ] && continue
   if [ -z "$src" ] || [ "$f" -nt "$src" ]; then src=$f; fi
 done
 if [ -z "$src" ]; then
@@ -350,26 +371,34 @@ fi
 if [ -e "$dst" ] && [ ! "$src" -nt "$dst" ]; then echo '{PLACED}kept'; exit 0; fi
 mkdir -p -- "$d" || exit 7
 cp -p -- "$src" "$dst" || exit 7
+sd="${{src%.jsonl}}"
+if [ -d "$sd" ]; then
+  mkdir -p -- "$d/$id" && cp -Rp -- "$sd/." "$d/$id/" || echo "the session directory of $id was not copied" >&2
+fi
 echo '{PLACED}copied'
 "#,
         cwd = quote(cwd),
         id = quote(id),
+        prof = quote(profile.unwrap_or("")),
     )
 }
 
-/// Run [`carry_script`] on `host`: `Ok` once `claude --resume` in `cwd` will
-/// find conversation `id` (or the host never had it). An id that is not a
-/// Claude conversation id carries nothing.
+/// Run [`carry_script`] on `host`: `Ok` once `claude --resume` in `cwd`
+/// under the login `profile` will find conversation `id` (or the host never
+/// had it). An id that is not a Claude conversation id carries nothing.
 pub(crate) async fn carry_transcript(
     ssh: &Arc<SshClient>,
     host: &str,
     cwd: &str,
     id: &str,
+    profile: Option<&str>,
 ) -> Result<(), IpcError> {
     if crate::validate::claude_session_id(id).is_err() {
         return Ok(());
     }
-    let out = reconcile::run_host_script(ssh, host, &carry_script(cwd, id), SCRIPT_TIMEOUT).await?;
+    let out =
+        reconcile::run_host_script(ssh, host, &carry_script(cwd, id, profile), SCRIPT_TIMEOUT)
+            .await?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let answer = stdout.lines().find_map(|l| l.trim().strip_prefix(PLACED));
     if !out.status.success() || answer.is_none() {
@@ -387,7 +416,7 @@ pub(crate) async fn carry_transcript(
         cwd,
         id,
         answer,
-        "[repair] transcript carried to a moved checkout"
+        "[repair] transcript carried to where the relaunch resumes it"
     );
     Ok(())
 }
@@ -798,7 +827,7 @@ mod tests {
         std::fs::create_dir_all(&cwd).unwrap();
         let run = || {
             let out = std::process::Command::new("bash")
-                .args(["-c", &carry_script(cwd.to_str().unwrap(), ID)])
+                .args(["-c", &carry_script(cwd.to_str().unwrap(), ID, None)])
                 .env("HOME", &home_dir)
                 .output()
                 .unwrap();
@@ -833,6 +862,81 @@ mod tests {
             .unwrap();
         assert_eq!(run(), "cf-place:copied");
         assert_eq!(std::fs::read_to_string(&dst).unwrap(), "one\ntwo\n");
+    }
+
+    /// Reviews w04-2, w11-1, w11-3: a relaunch under another login resumes
+    /// the same conversation also when one of the two logins keeps its own
+    /// `projects` directory. Both directions, the session directory goes
+    /// along, and through the usual link nothing is copied onto itself.
+    #[cfg(unix)]
+    #[test]
+    fn carry_script_follows_a_login_switch_across_a_profiles_own_projects_dir() {
+        let home = tempfile::TempDir::new().unwrap();
+        let home_dir = std::fs::canonicalize(home.path()).unwrap();
+        let cwd = home_dir.join("src/app");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let run = |profile: Option<&str>| {
+            let out = std::process::Command::new("bash")
+                .args(["-c", &carry_script(cwd.to_str().unwrap(), ID, profile)])
+                .env("HOME", &home_dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let enc: String = cwd
+            .to_str()
+            .unwrap()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let file = format!("{ID}.jsonl");
+        let host_dir = home_dir.join(".claude/projects").join(&enc);
+        let own_dir = home_dir
+            .join(".claude-profiles/tech_chuck/projects")
+            .join(&enc);
+        std::fs::create_dir_all(&host_dir).unwrap();
+        std::fs::create_dir_all(own_dir.parent().unwrap()).unwrap();
+        std::fs::write(host_dir.join(&file), "one\n").unwrap();
+        std::fs::create_dir_all(host_dir.join(ID).join("subagents")).unwrap();
+        std::fs::write(host_dir.join(ID).join("subagents/a.jsonl"), "sub\n").unwrap();
+
+        // The host's own login -> the profile with its own directory.
+        assert_eq!(run(Some("tech_chuck")), "cf-place:copied");
+        assert_eq!(
+            std::fs::read_to_string(own_dir.join(&file)).unwrap(),
+            "one\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(own_dir.join(ID).join("subagents/a.jsonl")).unwrap(),
+            "sub\n"
+        );
+        assert_eq!(run(Some("tech_chuck")), "cf-place:kept");
+
+        // It ran on under the profile, then goes back to the host's login.
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        std::fs::write(own_dir.join(&file), "one\ntwo\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(own_dir.join(&file))
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        assert_eq!(run(None), "cf-place:copied");
+        assert_eq!(
+            std::fs::read_to_string(host_dir.join(&file)).unwrap(),
+            "one\ntwo\n"
+        );
+
+        // A profile with the usual link reads the host's file: the newest
+        // copy is brought to it once, and then it is the same file.
+        let linked = home_dir.join(".claude-profiles/linked");
+        std::fs::create_dir_all(&linked).unwrap();
+        std::os::unix::fs::symlink(home_dir.join(".claude/projects"), linked.join("projects"))
+            .unwrap();
+        assert_eq!(run(Some("linked")), "cf-place:kept");
+        // A name that is no profile name is ignored, never interpolated.
+        assert_eq!(run(Some("../x")), "cf-place:kept");
     }
 
     #[tokio::test]

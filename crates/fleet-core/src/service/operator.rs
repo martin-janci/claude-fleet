@@ -963,7 +963,9 @@ impl OperatorHost for LiveHost {
         if how == Start::TakeOver {
             // A login is passed only when it is not the one the row is
             // stored under: a restart that names one is a switch, which a
-            // killed row refuses.
+            // killed row refuses. A login this start was TOLD to use
+            // (`self.profile`) is named when it differs, the host's own as
+            // `""`: `None` would keep the stored one ([`takeover_login`]).
             let stored = {
                 let s = lock(&self.store)?;
                 s.get_session(OPERATOR_TMUX_NAME, host)?
@@ -975,7 +977,7 @@ impl OperatorHost for LiveHost {
                     host_alias: host.to_string(),
                     name: OPERATOR_TMUX_NAME.to_string(),
                     force: false,
-                    profile: profile.filter(|p| Some(p) != stored.as_ref()),
+                    profile: takeover_login(self.profile.is_some(), profile, stored),
                     model: None,
                     effort: None,
                 },
@@ -1134,13 +1136,13 @@ pub(crate) fn operator_status_with(
             local_enabled,
         )
     };
-    // A host a person chose is where a birth lands while it is usable
-    // (`ensure_operator_with`), so it is the home reported too.
+    // A host a person chose is where a birth lands while it can take
+    // Control (`ensure_operator_with`), so it is the home reported too.
     let pinned = crate::service::operator_login::pinned(&s);
     let host = pinned
         .as_ref()
         .map(|p| p.host_alias.clone())
-        .filter(|h| usable(h))
+        .filter(|h| crate::service::operator_login::may_home(&hosts, h, local_enabled))
         .unwrap_or_else(|| read_operator_host(&s));
     let now = crate::store::now_unix();
     let account_of = |row: &SessionRow| crate::service::operator_account::account_of(&s, row, now);
@@ -1330,6 +1332,27 @@ pub async fn move_operator_to(
     Ok(row)
 }
 
+/// PURE: the `profile` a take-over of Control's stored row passes to
+/// `restart_session`, where `None` keeps the stored login and `""` is the
+/// host's own. `chosen` is the login the start wants (`None` = the host's
+/// own), `stored` the one the row has. A login the caller named
+/// (`explicit`: a person's choice, the automatic move) is passed whenever
+/// it differs, so "the host's own" over a stored profile is a switch and
+/// not a silent keep (reviews w01-4, w12-2). Fleet's own pick at a birth
+/// names only a profile: its `None` also means "no candidate here", which
+/// must not switch a killed row.
+pub(crate) fn takeover_login(
+    explicit: bool,
+    chosen: Option<String>,
+    stored: Option<String>,
+) -> Option<String> {
+    match (chosen, stored) {
+        (None, Some(_)) if explicit => Some(String::new()),
+        (Some(p), stored) if stored.as_ref() != Some(&p) => Some(p),
+        _ => None,
+    }
+}
+
 type BirthLocks = Mutex<std::collections::HashMap<usize, Arc<tokio::sync::Mutex<()>>>>;
 
 /// The one-birth-at-a-time lock for a store, created on first use.
@@ -1471,11 +1494,15 @@ pub(crate) async fn ensure_operator_with(
             // A host a person chose for Control (`operator_login`), while
             // it can take it; else the configured home.
             .or_else(|| {
+                // Held to the rule that admitted the pin (`may_home`): a
+                // host since filed under an org is not preferred, or
+                // Control's fleet-wide token would land on a machine an
+                // org's people own (review w15-2).
                 crate::service::operator_login::pinned(&s)
                     .map(|p| p.host_alias)
                     .filter(|p| {
                         Some(p.as_str()) != stranded.as_deref()
-                            && home_usable(hosts.iter().find(|h| h.alias == *p), p, local_enabled)
+                            && crate::service::operator_login::may_home(&hosts, p, local_enabled)
                     })
             })
             .unwrap_or_else(|| read_operator_host(&s));
@@ -2705,6 +2732,70 @@ mod tests {
             live[0].token_sha256,
             crate::mcp::auth::sha256_hex(&bearer),
             "the live token is the one in the file on that host"
+        );
+    }
+
+    /// Reviews w01-4, w12-2: `restart_session` reads no login as "keep the
+    /// stored one", so a take-over told to use the host's own login over a
+    /// stored profile has to name it.
+    #[test]
+    fn a_take_over_names_the_hosts_own_login_only_when_told_to() {
+        let p = |x: &str| Some(x.to_string());
+        assert_eq!(takeover_login(true, None, p("work")), p(""));
+        assert_eq!(
+            takeover_login(false, None, p("work")),
+            None,
+            "fleet's own pick at a birth keeps the stored login"
+        );
+        assert_eq!(takeover_login(true, p("work"), p("work")), None);
+        assert_eq!(takeover_login(false, p("home"), p("work")), p("home"));
+        assert_eq!(takeover_login(true, p("home"), None), p("home"));
+        assert_eq!(takeover_login(true, None, None), None);
+    }
+
+    /// Reviews w15-2, w19-5: a birth lands on the host a person chose while
+    /// it can take Control, and the status names it as the home. Once that
+    /// host is filed under an org the pin no longer places Control there.
+    #[tokio::test]
+    async fn a_birth_lands_on_the_pinned_host_until_an_org_owns_it() {
+        let pin = |store: &Arc<Mutex<Store>>| {
+            let s = store.lock().unwrap();
+            probed(&s, "htz", true);
+            s.set_setting(
+                crate::service::operator_login::SETTING_OPERATOR_LOGIN,
+                r#"{"host_alias":"htz","profile":null}"#,
+            )
+            .unwrap();
+        };
+        let (store, _ssh, _reg) = fixture();
+        pin(&store);
+        assert_eq!(operator_status_with(&store, true).unwrap().host, "htz");
+        let row = ensure_operator_on(&store, &FakeHost::new(&store))
+            .await
+            .expect("born");
+        assert_eq!(row.host_alias, "htz");
+
+        let (store, _ssh, _reg) = fixture();
+        pin(&store);
+        {
+            let s = store.lock().unwrap();
+            let org = s.add_org("Acme", None, false).unwrap().id;
+            s.set_host_org("htz", Some(org)).unwrap();
+        }
+        assert_eq!(
+            operator_status_with(&store, true).unwrap().host,
+            OPERATOR_HOST
+        );
+        let host = FakeHost::new(&store);
+        let row = ensure_operator_on(&store, &host).await.expect("born");
+        assert_eq!(row.host_alias, OPERATOR_HOST);
+        assert!(
+            host.files
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(p, _)| p.starts_with("local:")),
+            "no token is written to the org's host"
         );
     }
 

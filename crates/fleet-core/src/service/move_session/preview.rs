@@ -239,7 +239,11 @@ pub(super) async fn preview(
     let (memory_files, memory_bytes) = match sh_soft(
         ssh,
         &g.src,
-        &claude_state::memory_list_script(&g.state.worktree, Some(&g.state.worktree)),
+        &claude_state::memory_list_script(
+            &g.state.worktree,
+            Some(&g.state.worktree),
+            claude_state::profile_projects_root(&g.located.path).as_deref(),
+        ),
         "listing the memory",
     )
     .await

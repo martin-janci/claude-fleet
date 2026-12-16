@@ -2870,16 +2870,59 @@ pub async fn restart_session(
         // it, before the pane starts. A row with nothing to repair has no
         // directory fleet knows, and is relaunched where it ran.
         let runs_claude = agent == crate::store::AGENT_CLAUDE && kind != "shell";
-        // The repository was moved on the host and the pane followed it:
-        // the conversation goes along before `claude --resume` looks for it
-        // there. A failure refuses the relaunch; the pane keeps running.
+        // The repository was moved on the host and the pane followed it,
+        // or the session is relaunched under another login, which reads
+        // another `projects` directory when either login keeps its own
+        // (reviews w04-2, w11-1): the conversation goes along before
+        // `claude --resume` looks for it there, or the pane's fallback
+        // starts an empty one under the same id. A failure refuses the
+        // relaunch; the pane keeps running.
         if let (Some(rep), Some(id)) = (
-            repaired
-                .as_ref()
-                .filter(|r| runs_claude && r.moved_from.is_some()),
+            repaired.as_ref().filter(|r| {
+                runs_claude && (r.moved_from.is_some() || leaving != launch.profile)
+            }),
             claude_id.as_deref(),
         ) {
-            super::lost_found::carry_transcript(ssh, &args.host_alias, &rep.cwd, id).await?;
+            super::lost_found::carry_transcript(
+                ssh,
+                &args.host_alias,
+                &rep.cwd,
+                id,
+                launch.profile.as_deref(),
+            )
+            .await?;
+        }
+        // A row repair declines (Control's, on its system project) switches
+        // login too, and Control on a profile with its own `projects` is
+        // where this was first seen (2026-12-13): the same carry, into the
+        // directory the pane is about to be started in.
+        if let (true, Some(id)) = (
+            repaired.is_none()
+                && runs_claude
+                && leaving != launch.profile
+                && gone_cwd.is_own_dir()
+                && !crate::store::has_no_pane(&kind),
+            claude_id.as_deref(),
+        ) {
+            let cwd =
+                resolve_gone_pane_cwd(gone_cwd.clone(), &args.host_alias, ssh.as_ref()).await?;
+            let carried = super::lost_found::carry_transcript(
+                ssh,
+                &args.host_alias,
+                &cwd,
+                id,
+                launch.profile.as_deref(),
+            )
+            .await;
+            match carried {
+                // Nothing verified this directory (repair declined the
+                // row): when it is not on the host there is no conversation
+                // filed under it to lose, and the relaunch decides the rest.
+                Err(e) if e.message.contains(super::lost_found::NO_SUCH_DIR) => {
+                    tracing::warn!(host = %args.host_alias, cwd = %cwd, "[restart] no directory to carry the conversation to")
+                }
+                other => other?,
+            }
         }
         if let Some(rep) = repaired.as_ref().filter(|_| runs_claude) {
             crate::service::folder_trust::carry_for_launch(
@@ -3463,7 +3506,14 @@ pub async fn recreate_session(
                     && sess.kind != "shell",
                 sess.claude_session_id.as_deref(),
             ) {
-                super::lost_found::carry_transcript(ssh, &sess.host_alias, &rep.cwd, id).await?;
+                super::lost_found::carry_transcript(
+                    ssh,
+                    &sess.host_alias,
+                    &rep.cwd,
+                    id,
+                    login.as_deref(),
+                )
+                .await?;
             }
             rep.cwd
         }

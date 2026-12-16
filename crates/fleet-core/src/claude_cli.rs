@@ -151,9 +151,17 @@ const PURGE_NOT_FOUND: &str = "No Claude Code project state found";
 /// caller keeps the fleet row. `builtin cd` / `builtin pwd` keep a login
 /// profile's `cd` function (rvm) from polluting the resolved path.
 ///
+/// The purge runs once for the host's own config and once per login
+/// profile (`CLAUDE_CONFIG_DIR=~/.claude-profiles/<name>`): each login keeps
+/// its own `.claude.json` entry for the project (trust, allowed tools,
+/// history), and a profile with its own `projects` directory its own
+/// transcripts, none of which the host's config knows (review w11-6).
+///
 /// Stdout protocol, one tab-separated line each, prefixed with [`PURGE_MARK`]:
 /// `physical <p>` or `unresolved`, then `purged <form>` / `not_found <form>`
-/// per form attempted. Parsed by [`parse_purge_output`].
+/// per form attempted, and `purged <form> (login <name>)` for what a login
+/// profile held (a profile with nothing for the path prints no line).
+/// Parsed by [`parse_purge_output`].
 pub fn purge_script(project_path: &str) -> Result<String, IpcError> {
     validate::not_option_like("project_path", project_path)?;
     // Control characters (newline, tab) would break the line protocol and
@@ -170,20 +178,29 @@ pub fn purge_script(project_path: &str) -> Result<String, IpcError> {
 p=$(CDPATH= builtin cd -- {q} 2>/dev/null && builtin pwd -P)
 cf_purge() {{
 out=$(claude project purge --yes -- "$1" 2>&1); rc=$?
-if [ "$rc" -eq 0 ]; then printf '{m}\tpurged\t%s\n' "$1"; return 0; fi
+if [ "$rc" -eq 0 ]; then printf '{m}\tpurged\t%s%s\n' "$1" "$2"; return 0; fi
 if [ "$rc" -eq 1 ] && printf '%s\n' "$out" | grep -q '^{nf} for '; then
-printf '{m}\tnot_found\t%s\n' "$1"; return 0
+[ -n "$2" ] || printf '{m}\tnot_found\t%s\n' "$1"
+return 0
 fi
 printf '%s\n' "$out" >&2; exit "$rc"
 }}
+cf_forms() {{
 if [ -z "$p" ]; then
-printf '{m}\tunresolved\n'
-cf_purge "$l"
+cf_purge "$l" "$1"
 else
-printf '{m}\tphysical\t%s\n' "$p"
-cf_purge "$p"
-if [ "$p" != "$l" ]; then cf_purge "$l"; fi
+cf_purge "$p" "$1"
+if [ "$p" != "$l" ]; then cf_purge "$l" "$1"; fi
 fi
+}}
+if [ -z "$p" ]; then printf '{m}\tunresolved\n'; else printf '{m}\tphysical\t%s\n' "$p"; fi
+cf_forms ''
+for d in "$HOME"/.claude-profiles/*/; do
+[ -f "$d.claude.json" ] || continue
+n=${{d%/}}; n=${{n##*/}}
+CLAUDE_CONFIG_DIR="${{d%/}}"; export CLAUDE_CONFIG_DIR
+cf_forms " (login $n)"
+done
 "#,
         m = PURGE_MARK,
         nf = PURGE_NOT_FOUND,
@@ -583,6 +600,9 @@ echo "Purged $5"
                         "PATH",
                         format!("{}:/usr/bin:/bin", self.root.join("bin").display()),
                     )
+                    // Never the runner's own home: the script also purges
+                    // under every login profile it finds there.
+                    .env("HOME", &self.root)
                     .env("CF_STUB_LOG", &log)
                     .env("CF_STUB_NOTFOUND", notfound)
                     .env("CF_STUB_FAIL", fail)
@@ -623,6 +643,31 @@ echo "Purged $5"
 
         fn s(p: &Path) -> String {
             p.to_str().unwrap().to_string()
+        }
+
+        /// Review w11-6: each login profile's own config is purged too,
+        /// and a profile with no state for the path adds no line.
+        #[test]
+        fn every_login_profiles_config_is_purged_too() {
+            let sb = Sandbox::new();
+            let dir = sb.root.join("real").join("proj");
+            std::fs::create_dir_all(&dir).unwrap();
+            for (name, with_config) in [("work", true), ("empty", false)] {
+                let d = sb.root.join(".claude-profiles").join(name);
+                std::fs::create_dir_all(&d).unwrap();
+                if with_config {
+                    std::fs::write(d.join(".claude.json"), "{}").unwrap();
+                }
+            }
+            let (out, calls) = sb.run(&dir, "", "");
+            let r = report(&dir, &out);
+            assert_eq!(calls, vec![s(&dir), s(&dir)]);
+            assert_eq!(r.purged, vec![s(&dir), format!("{} (login work)", s(&dir))]);
+            // Nothing anywhere: one `not_found`, from the host's own config.
+            let (out, _) = sb.run(&dir, "proj", "");
+            let r = report(&dir, &out);
+            assert!(r.purged.is_empty());
+            assert_eq!(r.not_found, vec![s(&dir)]);
         }
 
         #[test]

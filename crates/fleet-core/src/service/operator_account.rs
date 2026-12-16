@@ -228,6 +228,7 @@ pub fn birth_profile(s: &Store, host: &str, now: i64) -> Option<String> {
             .as_ref()
             .and_then(|row| s.session_launch(row.id).ok())
             .and_then(|(m, _, _)| m),
+        any_repo: true,
         ..Default::default()
     };
     // Judged as the start will be: under Control's own project, whose org
@@ -242,7 +243,18 @@ pub fn birth_profile(s: &Store, host: &str, now: i64) -> Option<String> {
     .ok()?;
     // The login a person chose on this host, while it can take Control
     // (`operator_login`); else fleet's own choice.
-    let pin = crate::service::operator_login::pinned(s).filter(|p| p.host_alias == host);
+    // Held to the rule that admitted the pin: a host since filed under an
+    // org is no longer the person's choice for Control (review w15-2).
+    let pin = crate::service::operator_login::pinned(s).filter(|p| {
+        p.host_alias == host
+            && s.list_hosts().is_ok_and(|hosts| {
+                crate::service::operator_login::may_home(
+                    &hosts,
+                    host,
+                    crate::service::hub::local_host_enabled(),
+                )
+            })
+    });
     if let Some(pin) = pin {
         let ok = placement
             .candidates
@@ -386,11 +398,9 @@ struct Planned {
 }
 
 fn plan(s: &Store, now: i64) -> Option<Planned> {
-    // A login a person chose (`operator_login`) is kept, at its limit too.
     if !settings::get_bool(s, settings::CONTROL_SWITCH_AT_LIMIT)
         || !crate::service::decide::owns_the_fleet(s)
         || crate::service::loops::paused(s)
-        || crate::service::operator_login::pinned(s).is_some()
     {
         return None;
     }
@@ -403,12 +413,24 @@ fn plan(s: &Store, now: i64) -> Option<Planned> {
     if !matches!(account.state, AccountState::Limit | AccountState::SignedOut) {
         return None;
     }
+    // A login a person chose (`operator_login`) is kept, at its limit too,
+    // but only while Control runs on it: a Control fleet placed elsewhere
+    // (the pinned host was down at its birth, the pinned login was spent,
+    // the pin names a host or login since removed) is fleet's to switch
+    // (reviews w01-2, w12-3).
+    let launch_profile = s.session_launch(row.id).ok().and_then(|(_, _, p)| p);
+    if crate::service::operator_login::pinned(s)
+        .is_some_and(|p| p.host_alias == row.host_alias && p.profile == launch_profile)
+    {
+        return None;
+    }
     let want = Want {
         not_account: (account.state == AccountState::Limit)
             .then(|| account.account_uuid.clone())
             .flatten(),
         // The model's own window counts for the target too (review w15-1).
         model: s.session_launch(row.id).ok().and_then(|(m, _, _)| m),
+        any_repo: true,
         ..Default::default()
     };
     let local = crate::service::hub::local_host_enabled();
@@ -503,6 +525,11 @@ pub async fn run_with(
     {
         return Ok(false);
     }
+    // One at a time with a person's choice (`operator_login::set_with`):
+    // planned and carried out under the lock, so a pin stored while this
+    // pass waited is read here, and a pass already restarting Control is
+    // finished before the choice is applied (review w01-5).
+    let _serial = crate::service::operator_login::serial().lock().await;
     let Some(p) = plan(&*lock(store)?, now) else {
         return Ok(false);
     };
