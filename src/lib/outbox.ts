@@ -438,7 +438,10 @@ export function createOutbox(deps: OutboxDeps) {
       // A send whose answer was lost, which the conversation now carries:
       // it went in, so it is no failure and holds nothing behind it
       // (review w92-1).
-      if (m.kind === 'prompt' && m.state === 'failed' && m.mayHaveRun) return !(carriedCount(conv, outboxBody(m)) > m.seen);
+      if (m.kind === 'prompt' && m.state === 'failed' && m.mayHaveRun) {
+        const body = outboxBody(m);
+        return !(carriedCount(conv, body) > m.seen && carriedSince(conv, body, m.at) > 0);
+      }
       if (m.kind !== 'prompt' || !['sent', 'queued', 'received'].includes(m.state)) return true;
       if (carriedCount(conv, outboxBody(m)) > m.seen) return false;
       if (!at.quiet || m.turnSeqAtSend === null) return true;
@@ -446,6 +449,22 @@ export function createOutbox(deps: OutboxDeps) {
       return at.turnSeq < m.turnSeqAtSend + turns;
     });
     if (keep.length !== msgs.length) setList(sid, keep);
+  }
+
+  /** Turns carrying `text` that began after `at` (less a minute for the
+   *  host's clock). `seen` was counted over the window shown at send time;
+   *  Load older widens every later read, and a send before the first read
+   *  counted nothing, so an OLDER turn with the same words would otherwise
+   *  clear a failed "may have gone through" bubble and its Retry (review
+   *  w32-5). A turn with no time (an older hub) counts, as before. */
+  function carriedSince(conv: Conversation, text: string, at: string): number {
+    const since = Date.parse(at) - 60_000;
+    if (Number.isNaN(since)) return carriedCount(conv, text);
+    const want = normalizePrompt(text);
+    return conv.turns.filter(
+      (t) =>
+        t.prompt !== null && (t.at === null || !(Date.parse(t.at) < since)) && normalizePrompt(t.prompt) === want,
+    ).length;
   }
 
   function retry(sid: number, id: string) {

@@ -79,6 +79,23 @@ describe('New session on an extra fleet', () => {
     expect((screen.getByTestId('create-btn') as HTMLButtonElement).disabled).toBe(false);
   });
 
+  // Review w40-1: a fleet the person PICKED that goes offline while the
+  // dialog is open does not slide the start onto this window's fleet.
+  it('a picked fleet that goes offline blocks Create and says so', async () => {
+    seedCompany();
+    render(NewSessionDialog, { props: { project, onCreate: () => {}, onCancel: () => {} } });
+    await tick();
+    await fireEvent.click(screen.getByTestId('new-session-fleet-papayapos'));
+    await tick();
+    _setFleetsForTest([fleet(PRIMARY), fleet('papayapos', { connection: { state: 'offline', attempt: 1, retry_in_secs: 5, reason: 'x' } as never })]);
+    await tick();
+    expect(screen.getByTestId('new-session-picked-fleet-down').textContent).toContain('offline');
+    expect((screen.getByTestId('create-btn') as HTMLButtonElement).disabled).toBe(true);
+    await fireEvent.click(screen.getByTestId('new-session-start-here'));
+    await tick();
+    expect(screen.queryByTestId('new-session-picked-fleet-down')).toBeNull();
+  });
+
   it('shows no fleet row while there is no extra fleet', async () => {
     _setFleetsForTest([fleet(PRIMARY)]);
     render(NewSessionDialog, { props: { project, onCreate: () => {}, onCancel: () => {} } });

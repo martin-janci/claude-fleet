@@ -593,8 +593,10 @@ export async function loadFleetRows(fleet: string): Promise<void> {
     invokeCmd<ProjectTreeRow[]>('list_projects', { fleet }),
     invokeCmd<OrgDetail[]>('list_orgs', { fleet }),
   ]);
-  // The list of fleets may have named it a duplicate while these were out.
-  if (isDuplicate(fleet)) return;
+  // The list of fleets may have named it a duplicate while these were out,
+  // or it was forgotten (`forgetFleet` drops its race): an answer for a slot
+  // that a new fleet of the same label may now hold is dropped (review w40-2).
+  if (isDuplicate(fleet) || races.get(fleet) !== race) return;
   void loadFleetAccess(fleet);
   patchRows(fleet, (rows) => {
     if (s.ok && Array.isArray(s.value)) {
@@ -630,8 +632,10 @@ export async function loadFleetRows(fleet: string): Promise<void> {
 /** Read who this device is on an extra fleet and what is shared with that
  *  person there (review w11-1). Best effort: a failure keeps the last answer. */
 export async function loadFleetAccess(fleet: string): Promise<void> {
+  const race = racesFor(fleet);
   const r = await invokeCmd<MyGrantsAnswer>('my_grants', { fleet });
-  if (!r.ok || !r.value || isDuplicate(fleet)) return;
+  // Dropped when the slot was forgotten meanwhile (review w40-2).
+  if (!r.ok || !r.value || isDuplicate(fleet) || races.get(fleet) !== race) return;
   const me = typeof r.value.person_id === 'number' ? r.value.person_id : null;
   const grants = new Map<number, string>();
   for (const g of r.value.grants ?? []) if (typeof g?.session_id === 'number') grants.set(g.session_id, g.level);

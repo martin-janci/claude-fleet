@@ -131,6 +131,24 @@ describe('TaskList', () => {
     await waitFor(() => expect(screen.getByTestId('task-list-more')).toBeTruthy(), { timeout: 2000 });
   });
 
+  it('a task created beyond a full page is still said (review w37-1)', async () => {
+    const { toasts, clearToasts } = await import('./toasts');
+    clearToasts();
+    const base = (invoke as ReturnType<typeof vi.fn>).getMockImplementation() as (cmd: string) => Promise<unknown>;
+    (invoke as ReturnType<typeof vi.fn>).mockImplementation(async (cmd: string) =>
+      cmd === 'work_tree' ? { ...page, next_cursor: 'c1' } : base(cmd),
+    );
+    render(TaskList);
+    await flush();
+    const input = screen.getByTestId('task-add-input') as HTMLInputElement;
+    await fireEvent.input(input, { target: { value: 'New' } });
+    await fireEvent.keyDown(input, { key: 'Enter' });
+    await flush();
+    await flush();
+    expect(get(toasts).map((t) => t.message)).toEqual(['Task created; not in the tasks shown here.']);
+    clearToasts();
+  });
+
   it('a failed refresh keeps the list, with a Retry line', async () => {
     render(TaskList);
     await flush();

@@ -492,14 +492,20 @@
   // A ticket whose tracker takes moves from fleet (`status_movable`) is
   // moved at its tracker the same way; the hub reads it back.
   let statusError = $state<string | null>(null);
-  let statusBusy = $state(false);
+  // Busy and answered per task: a tracker move takes seconds, and an answer
+  // that comes after j/k moved on belongs to the task it was for, not to
+  // the one now shown (review w37-6; `postComment` does the same).
+  let statusBusyFor = $state<string | null>(null);
+  const statusBusy = $derived(statusBusyFor !== null && statusBusyFor === taskId);
   async function pickStatus(next: WorkItemStatus, pick?: HTMLSelectElement) {
     const t = task;
     if (!t || t.item_id == null || statusBusy || next === t.status_category) return;
-    statusBusy = true;
+    const sentFor = taskId;
+    statusBusyFor = sentFor;
     statusError = null;
     const r = await setWorkStatus(t.item_id, next);
-    statusBusy = false;
+    if (statusBusyFor === sentFor) statusBusyFor = null;
+    if (taskId !== sentFor) return;
     if (!r.ok) {
       statusError = readErrorText(r.error);
       // The select is bound one way and the status did not change, so Svelte
@@ -514,10 +520,12 @@
   async function keepOpen() {
     const t = task;
     if (!t || t.item_id == null || statusBusy) return;
-    statusBusy = true;
+    const sentFor = taskId;
+    statusBusyFor = sentFor;
     statusError = null;
     const r = await keepWorkOpen(t.item_id);
-    statusBusy = false;
+    if (statusBusyFor === sentFor) statusBusyFor = null;
+    if (taskId !== sentFor) return;
     if (!r.ok) statusError = readErrorText(r.error);
     else void load(taskId);
   }
@@ -538,17 +546,20 @@
     t.item_id == null && !isArchived(t) && (t.counts?.active ?? 0) > 0
       ? 'A session is still running on it; end it to archive the task'
       : null;
-  let archiveBusy = $state(false);
+  let archiveBusyFor = $state<string | null>(null);
+  const archiveBusy = $derived(archiveBusyFor !== null && archiveBusyFor === taskId);
   async function toggleArchived() {
     const t = task;
     if (!t || !canArchive(t) || archiveLiveBlock(t) !== null || archiveBusy) return;
-    archiveBusy = true;
+    const sentFor = taskId;
+    archiveBusyFor = sentFor;
     statusError = null;
     const r =
       t.item_id != null
         ? await setWorkArchived({ itemId: t.item_id }, t.archived_at == null)
         : await setWorkArchived({ taskId: t.task_id }, !t.archived);
-    archiveBusy = false;
+    if (archiveBusyFor === sentFor) archiveBusyFor = null;
+    if (taskId !== sentFor) return;
     if (!r.ok) statusError = readErrorText(r.error);
     else void load(taskId);
   }

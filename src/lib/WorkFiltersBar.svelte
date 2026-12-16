@@ -119,7 +119,10 @@
     search = parsed.rest;
     if (Object.keys(parsed.patch).length > 0) {
       cancelSearch();
-      set({ ...parsed.patch, query: parsed.query });
+      // A status word adds to the stages already picked, as a chip does
+      // (review w37-2).
+      const stages = parsed.patch.stages ? [...new Set([...(f.stages ?? []), ...parsed.patch.stages])] : undefined;
+      set({ ...parsed.patch, ...(stages ? { stages } : {}), query: parsed.query });
       return;
     }
     searchPending = true;

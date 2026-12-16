@@ -93,6 +93,7 @@
     fleetNewSession,
     openFleetSession,
     multiFleet,
+    connectionWord,
   } from './fleets';
   import { fleetProfiles, loadProfile, profileLines } from './fleet_profiles';
 
@@ -220,7 +221,7 @@
   let hostBeforeProposal: string | null = null;
   onMount(() => {
     if (hostByRule || autostart) return;
-    void proposeHostPlacement(project.project.id).then((r) => {
+    void proposeHostPlacement(projectId).then((r) => {
       if (destroyed || hostPicked || !r.ok || !r.value) return;
       const p = hostProposal(r.value);
       const alias = preselect('host', p, HOST_PLACEMENT_FLOOR);
@@ -254,7 +255,7 @@
    *  they were shown (best effort; local-only, off by default). */
   function answerHostProposal(host: string) {
     writePref('last-host', host);
-    if (hostProposalShown) void recordHostPlacement(project.project.id, host);
+    if (hostProposalShown) void recordHostPlacement(projectId, host);
     // Starting a session here is starting fresh: the N2 proposal's answer.
     answerResumeProposal(START_FRESH);
   }
@@ -461,6 +462,13 @@
   const profileInvalid = $derived(
     chosenProfile.trim() !== '' && !/^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(chosenProfile.trim()),
   );
+  /** The profile is sent only for a Claude start the field is shown for:
+   *  a Codex or ticket start cannot be held up by it (review w36-3). */
+  const profileProblem = $derived(
+    runsClaude && !ticket && profileInvalid
+      ? 'A login profile is a name of letters, digits, - and _ (up to 32), such as work'
+      : null,
+  );
 
   // Inverse of slugify-ish: take a worktree/branch name and produce a
   // sentence-cased label so the friendly-name field is pre-filled with
@@ -480,7 +488,7 @@
     const set = new Set<string>();
     for (const w of hostWorktrees.rows) set.add(w.name.toLowerCase());
     for (const s of $sessions) {
-      if (s.project_id !== project.project.id) continue;
+      if (s.project_id !== projectId) continue;
       const suffix = tmuxNameSuffix(s.tmux_name, owner, repo);
       if (suffix) set.add(suffix.toLowerCase());
       if (s.friendly_name) set.add(finalizeBranchSlug(s.friendly_name));
@@ -490,7 +498,7 @@
   const takenFriendly = $derived(
     new Set(
       $sessions
-        .filter((s) => s.project_id === project.project.id && s.friendly_name)
+        .filter((s) => s.project_id === projectId && s.friendly_name)
         .map((s) => s.friendly_name!.trim().toLowerCase()),
     ),
   );
@@ -979,11 +987,13 @@
   /** A ticket start in flight shows the start Pulse too (review w12-4).
    *  `start_work` reports no steps, so it shows the first one running. */
   async function withStartPulse<T>(host: string, run: () => Promise<T>): Promise<T> {
-    creatingStart.set({ host_alias: host, name: friendlyName.trim(), kind: 'work', token: newStartToken(), steps: NO_START_STEPS });
+    const token = newStartToken();
+    creatingStart.set({ host_alias: host, name: friendlyName.trim(), kind: 'work', token, steps: NO_START_STEPS });
     try {
       return await run();
     } finally {
-      creatingStart.set(null);
+      // Only its own Pulse (review w36-5).
+      creatingStart.update((c) => (c?.token === token ? null : c));
     }
   }
 
@@ -1017,6 +1027,18 @@
   const fleetChoice = $derived(
     ticket || asBackground ? null : (fleetOptions.find((c) => c.fleet.id === chosenFleet) ?? null),
   );
+  /** The fleet the person picked, when it is no longer a choice (it went
+   *  offline while the dialog was open): Create must not slide onto this
+   *  window's fleet unsaid (review w40-1). */
+  const pickedFleetDown = $derived.by((): string | null => {
+    if (chosenFleet === PRIMARY || fleetChoice || ticket || asBackground) return null;
+    const f = $fleets.find((x) => x.id === chosenFleet);
+    return f ? `${f.label} is ${connectionWord(f).word}` : `${chosenFleet} is gone`;
+  });
+  function startHereInstead() {
+    chosenFleet = PRIMARY;
+    startHereAnyway = true;
+  }
   const chosenFleetRows = $derived(fleetChoice ? $fleetRows.get(fleetChoice.fleet.id) : undefined);
   const fleetHosts = $derived(chosenFleetRows ? fleetHostChoices(chosenFleetRows) : []);
   let fleetHost = $state('');
@@ -1281,7 +1303,7 @@
     draftError = null;
     const r = await draftBrief({
       ...ticketRef(t),
-      project_id: project.project.id,
+      project_id: projectId,
       host_alias: chosenHost,
       worktree: inNewMode ? newWorktreeName.trim() : (chosenWorktree?.name ?? undefined),
     });
@@ -1396,6 +1418,16 @@
   });
   const multiBlocked = $derived(hubActionBlocked('start_work_multi', $hubStatus, $hubConnection));
 
+  /** The worktree a ticket start names. "Start another" with the name the
+   *  dialog made up (the ticket's own slug, the live session's checkout)
+   *  names none, so the hub gives the second Claude a `<slug>-N` checkout of
+   *  its own; a name the person typed or a checkout they picked is sent
+   *  (review w36-1). */
+  function ticketWorktree(parallel: boolean): string | undefined {
+    if (inNewMode) return parallel && !slugDirty ? undefined : newWorktreeName.trim();
+    return chosenWorktree?.name ?? undefined;
+  }
+
   async function submitMulti(t: TicketRow, host: string, extra: number[], parallel: boolean) {
     if (multiBlocked) return;
     busy = true;
@@ -1405,7 +1437,7 @@
       project_ids: [projectId, ...extra],
       host_alias: host,
       name: friendlyName.trim() || undefined,
-      worktree: inNewMode ? newWorktreeName.trim() : (chosenWorktree?.name ?? undefined),
+      worktree: ticketWorktree(parallel),
       with_brief: briefOn,
       // The brief and name as edited, the same as a single start: the
       // backend applies them to every sibling.
@@ -1474,10 +1506,10 @@
     error = null;
     const args = {
       ...ticketRef(t),
-      project_id: project.project.id,
+      project_id: projectId,
       host_alias: submittedHost,
       name: friendlyName.trim() || undefined,
-      worktree: inNewMode ? newWorktreeName.trim() : (chosenWorktree?.name ?? undefined),
+      worktree: ticketWorktree(parallel),
       with_brief: briefOn,
       ...startBriefArgs({ briefOn, planFirstOn, edited: briefEdited, text: briefText, today: planDate() }),
       // The person ticked "Start across organisations" (review w12-7).
@@ -1554,6 +1586,7 @@
   const newWorktreeProblem = $derived(newWorktreeNameProblem ?? newWorktreeBaseProblem);
   const cannotSubmit = $derived.by((): string | null => {
     if (fleetChoice) return fleetHost ? null : `Pick a host on ${fleetChoice.fleet.label}`;
+    if (pickedFleetDown) return `${pickedFleetDown}: pick where to start it`;
     if (usualFleetDown && !ticket && !asBackground && !fleetPicked && !startHereAnyway) {
       return `Usually started on ${usualFleetDown.label}, which is offline. Pick where to start it`;
     }
@@ -1563,9 +1596,7 @@
     if (inNewMode && !newWorktreeName.trim()) return 'Worktree name required';
     // What the hub would refuse after Create, said before it (review w45-5).
     if (inNewMode && newWorktreeProblem) return newWorktreeProblem;
-    if (chosenKind === 'work' && profileInvalid) {
-      return 'A login profile is a name of letters, digits, - and _ (up to 32), such as work';
-    }
+    if (profileProblem) return profileProblem;
     if (ticket && chosenKind === 'work') {
       if (startBlocked !== null) return startBlocked;
       if (crossOrg && !forceCrossOrg) return 'Tick "Start across organisations" to start this ticket here';
@@ -1626,7 +1657,7 @@
       const h = await checkAccountHeadroom(
         submittedHost,
         chosenProfile.trim() || null,
-        project.project.id,
+        projectId,
         chosenModel || null,
       );
       busy = false;
@@ -1651,7 +1682,7 @@
     const r = await newSessionAbortable(
       {
         host_alias: submittedHost,
-        project_id: project.project.id,
+        project_id: projectId,
         worktree_id: submittedWorktreeId,
         // An empty tmux name is legal: the backend mints one with the same
         // generator (see `fill_session_name`).
@@ -1690,7 +1721,10 @@
     answerHostProposal(submittedHost);
     // Only a pick of this fleet is remembered: a default (its usual fleet
     // offline) must not move the repository here for good (review w90-3).
-    if (fleetOptions.length > 0 && fleetPicked) rememberFleetFor(owner, repo, PRIMARY);
+    // Nor a fallback from a picked fleet that went offline (review w40-1).
+    if (fleetOptions.length > 0 && fleetPicked && chosenFleet === PRIMARY && !startHereAnyway) {
+      rememberFleetFor(owner, repo, PRIMARY);
+    }
     planStarted(r.value, false);
     finished(r.value, submittedHost);
   }
@@ -1789,7 +1823,14 @@
       {/each}
     </div>
   {/if}
-  {#if usualFleetDown && !ticket && !asBackground && chosenFleet === PRIMARY}
+  {#if pickedFleetDown}
+    <p class="runs-as" role="status" data-testid="new-session-picked-fleet-down">
+      {pickedFleetDown}.
+      <button type="button" class="link" data-testid="new-session-start-here" onclick={startHereInstead}
+        >Start it here instead</button
+      >
+    </p>
+  {:else if usualFleetDown && !ticket && !asBackground && chosenFleet === PRIMARY}
     <p class="runs-as" role="status" data-testid="new-session-usual-fleet-down">
       Usually started on {usualFleetDown.label}, which is offline.
       {#if !fleetPicked && !startHereAnyway}
@@ -2111,8 +2152,10 @@
               list="launch-profile-options"
               maxlength="32"
               aria-invalid={profileInvalid}
+              aria-describedby={profileProblem ? 'launch-profile-problem' : undefined}
               title="A name such as work: the session runs under ~/.claude-profiles/<name> on the host, with its own /login. A new profile asks you to log in, in the session."
             />
+            {#if profileProblem}<p class="err" role="alert" id="launch-profile-problem" data-testid="launch-profile-error">{profileProblem}</p>{/if}
             <datalist id="launch-profile-options">
               {#each hostProfiles as p (p.name)}
                 <option value={p.name}>{p.email ?? (p.account_uuid ? p.name : 'not logged in')}</option>
@@ -2162,7 +2205,7 @@
         <label for="bg-prompt">First prompt</label>
         <textarea id="bg-prompt" data-testid="bg-prompt" rows="3" bind:value={bgPrompt} placeholder="What should Claude work on?"></textarea>
         <p class="work-note" data-testid="bg-note">
-          Runs supervised on {chosenHost} in {repo}'s checkout, with no pane; it shows in the list when it starts.
+          Runs supervised on {chosenHost} in {repo}'s checkout, on {chosenHost}'s own login, with no pane; it shows in the list when it starts.
         </p>
       {/if}
     {/if}
@@ -2208,7 +2251,7 @@
       {now}
       {locale}
       {timeZone}
-      selectedAccount={chosenLoginAccount}
+      selectedAccount={runsClaude && !asBackground && !ticket && !fleetChoice ? chosenLoginAccount : null}
       proposedHost={hostProposed?.value ?? null}
       onpick={(alias) => {
         pickHost(alias);

@@ -1032,7 +1032,9 @@ export async function newSessionAbortable(
   try {
     r = await invokeCmdAbortable<SessionRow>('new_session', { args: { ...args, start_token: token } }, signal);
   } finally {
-    creatingStart.set(null);
+    // Only its own Pulse: a start that ends behind a closed dialog must not
+    // clear the next dialog's (review w36-5).
+    creatingStart.update((c) => (c?.token === token ? null : c));
   }
   if (r.ok) {
     acceptCommandRow(r.value);

@@ -139,6 +139,17 @@ describe('w12-2: the form rule', () => {
     expect(calls('new_session')).toHaveLength(0);
     expect(screen.getByTestId('new-session-error').textContent).toContain('login profile');
   });
+
+  it('an invalid profile says why under the field (review w36-3)', async () => {
+    answer({ new_session: row(), check_account_headroom: { pause_at_pct: 90, chosen: null, over: false, suggestion: null, logins: [] } });
+    render(NewSessionDialog, { props: { project, onCreate: () => {}, onCancel: () => {} } });
+    await vi.waitFor(() => expect(screen.getByTestId('launch-profile')).toBeTruthy());
+    const profile = screen.getByTestId('launch-profile');
+    await fireEvent.input(profile, { target: { value: 'work.2' } });
+    const err = screen.getByTestId('launch-profile-error');
+    expect(err.textContent).toContain('login profile');
+    expect(profile.getAttribute('aria-describedby')).toBe(err.id);
+  });
 });
 
 describe('w12-3 / w12-4: a ticket start in flight', () => {
@@ -251,6 +262,9 @@ describe('w12-8: a ticket with a live session', () => {
     await fireEvent.click(another);
     await vi.waitFor(() => expect(onCreate).toHaveBeenCalled());
     expect(argsOf('start_work').parallel).toBe(true);
+    // The made-up name is the live session's checkout: none is sent, so the
+    // hub gives the second Claude its own (review w36-1).
+    expect(argsOf('start_work').worktree).toBeUndefined();
   });
 
   it('a refused duplicate says it opened the live session', async () => {

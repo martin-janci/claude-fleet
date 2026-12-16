@@ -89,6 +89,22 @@ describe('the start is followed on events, not on time', () => {
     expect(get(startingSessions).has(9)).toBe(false);
   });
 
+  it("a start that ends behind a closed dialog leaves the next start's Pulse alone (review w36-5)", async () => {
+    const resolves: ((v: SessionRow) => void)[] = [];
+    invoke.mockImplementation((cmd: string) =>
+      cmd === 'new_session' ? new Promise<SessionRow>((r) => resolves.push(r)) : Promise.resolve(null),
+    );
+    const first = newSessionAbortable({ host_alias: 'mercury', project_id: 1, worktree_id: null, name: 'one' });
+    const second = newSessionAbortable({ host_alias: 'venus', project_id: 2, worktree_id: null, name: 'two' });
+    expect(get(creatingStart)?.name).toBe('two');
+    resolves[0](row());
+    await first;
+    expect(get(creatingStart)?.name).toBe('two');
+    resolves[1](row({ id: 10 }));
+    await second;
+    expect(get(creatingStart)).toBeNull();
+  });
+
   it('the create carries a start token and its pulse advances on start:progress frames, never on a timer', async () => {
     vi.useFakeTimers();
     let resolve!: (v: SessionRow) => void;

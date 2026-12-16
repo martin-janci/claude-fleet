@@ -72,13 +72,16 @@
   const moreCommits = $derived(Math.max(0, (ev?.commits_total ?? 0) - commits.length));
   const moreFiles = $derived(Math.max(0, (ev?.files_total ?? 0) - files.length));
 
-  // Tasks made from this panel, by follow-up index, until the parent's
-  // reload answers them in `result.followups` itself.
-  let created = $state<Record<number, number>>({});
+  // Tasks made from this panel, by result and follow-up index, until the
+  // parent's reload answers them in `result.followups` itself. Keyed by the
+  // result too: a re-read can swap in a newer run's report, whose row 0 is
+  // another follow-up (review w37-5).
+  const rowKey = (i: number) => `${result.task_id}:${i}`;
+  let created = $state<Record<string, number>>({});
   let busy = $state<number | null>(null);
-  let rowError = $state<Record<number, string>>({});
+  let rowError = $state<Record<string, string>>({});
   const followups = $derived(
-    result.followups.map((f, i) => ({ text: f.text, item_id: f.item_id ?? created[i] ?? null })),
+    result.followups.map((f, i) => ({ text: f.text, item_id: f.item_id ?? created[rowKey(i)] ?? null })),
   );
 
   let ownTitle = $state('');
@@ -92,13 +95,14 @@
   async function createAt(index: number) {
     if (busy !== null) return;
     busy = index;
+    const key = rowKey(index);
     const r = await createFollowupTask(result.task_id, { index });
     busy = null;
     if (r.ok) {
-      created = { ...created, [index]: r.value.id };
-      rowError = { ...rowError, [index]: '' };
+      created = { ...created, [key]: r.value.id };
+      rowError = { ...rowError, [key]: '' };
       onChanged?.();
-    } else rowError = { ...rowError, [index]: errorText(r.error) };
+    } else rowError = { ...rowError, [key]: errorText(r.error) };
   }
 
   async function createOwn() {
@@ -284,7 +288,7 @@
               >
             {/if}
           </li>
-          {#if rowError[i]}<li class="err" data-testid="task-result-followup-error">{rowError[i]}</li>{/if}
+          {#if rowError[rowKey(i)]}<li class="err" data-testid="task-result-followup-error">{rowError[rowKey(i)]}</li>{/if}
         {/each}
         {#each ownCreated as c (c.id)}
           <li class="row">

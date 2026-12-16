@@ -164,10 +164,13 @@
     const taskId = `item:${r.value.id}`;
     // A task the filters hide must not vanish without a word, or the
     // person adds it again (review w26-8).
-    if ((await load()) && !more && !read.some((t) => t.task_id === taskId)) {
+    // Also when the hub held more than the page: a new task has no org
+    // and no activity, so it sorts after the page and is just as unseen
+    // (review w37-1).
+    if ((await load()) && !read.some((t) => t.task_id === taskId)) {
       push({
         kind: 'info',
-        message: 'Task created; hidden by the current filters.',
+        message: more ? 'Task created; not in the tasks shown here.' : 'Task created; hidden by the current filters.',
         action: { label: 'Open', run: () => openTask(taskId) },
       });
     }
@@ -278,7 +281,7 @@
       <p class="muted" data-testid="task-sections-empty">Nothing in {emptySections.join(' or ')}.</p>
     {/if}
     {#if more}
-      <p class="muted" data-testid="task-list-more">Showing the 200 most recent tasks. Narrow the Work view's filters to see the rest.</p>
+      <p class="muted" data-testid="task-list-more">Showing 200 tasks only; more are not shown. Narrow the Work view's filters to see the rest.</p>
     {/if}
     {#if unplaced}<p class="muted" data-testid="task-list-unplaced">{unplaced}</p>{/if}
   {/if}

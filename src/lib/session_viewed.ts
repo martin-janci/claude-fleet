@@ -13,6 +13,7 @@ import { derived, type Readable } from 'svelte/store';
 import { destination, type Destination } from './destination';
 import { isUnread } from './attention';
 import { touchSessionViewed, type SessionRow } from './sessions';
+import { selectedFleetSession } from './fleets';
 
 type Touch = (sessionId: number) => unknown;
 
@@ -25,8 +26,13 @@ export function wantsViewedStamp(s: SessionRow | null): s is SessionRow {
 /** The destinations that show the selected session. */
 const SHOWS_SESSION: ReadonlySet<Destination> = new Set<Destination>(['session', 'files', 'details']);
 
-/** Whether the selected session is what the main window shows. */
-export const sessionOnScreen: Readable<boolean> = derived(destination, (d) => SHOWS_SESSION.has(d));
+/** Whether the selected session is what the main window shows: not while
+ *  another fleet's session covers it (review w40-3; App's `paneOnScreen`
+ *  reads it the same way). */
+export const sessionOnScreen: Readable<boolean> = derived(
+  [destination, selectedFleetSession],
+  ([d, f]) => SHOWS_SESSION.has(d) && f === null,
+);
 
 /** What the selected session's `last_viewed_at` was when this visit began,
  *  before the visit's own stamp moved it (review w14-1). */
@@ -45,6 +51,10 @@ export function trackViewedSession(
   doc: Pick<Document, 'visibilityState' | 'addEventListener' | 'removeEventListener'> | null =
     typeof document === 'undefined' ? null : document,
   onScreen: Readable<boolean> = sessionOnScreen,
+  /** Record the visit `seenBeforeVisit` answers for. Off for another
+   *  fleet's session: its ids are another hub's, and this window's visit
+   *  is the primary's (review w40-3). */
+  recordVisit = true,
 ): () => void {
   let current: SessionRow | null = null;
   let shown = true;
@@ -66,8 +76,10 @@ export function trackViewedSession(
   });
   const unsubscribe = selected.subscribe((s) => {
     // Before `check`: its stamp comes back as a row event for the same id.
-    if (!s) visit = null;
-    else if (visit?.id !== s.id) visit = { id: s.id, seenAt: s.last_viewed_at ?? null };
+    if (recordVisit) {
+      if (!s) visit = null;
+      else if (visit?.id !== s.id) visit = { id: s.id, seenAt: s.last_viewed_at ?? null };
+    }
     current = s;
     check();
   });
