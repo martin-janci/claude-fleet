@@ -289,7 +289,7 @@ pub async fn provision_one(
     host: &str,
     base: &HubBase,
     token: &str,
-) -> Result<(), IpcError> {
+) -> Result<Option<String>, IpcError> {
     provision_one_with(ssh, host, base, token, false).await
 }
 
@@ -301,13 +301,15 @@ pub async fn provision_one_with(
     base: &HubBase,
     token: &str,
     force_git_tree: bool,
-) -> Result<(), IpcError> {
+) -> Result<Option<String>, IpcError> {
     provision_one_tracked(ssh, host, base, token, force_git_tree, &mut false).await
 }
 
 /// [`provision_one_with`], setting `token_landed` once a file carrying
 /// `token` was written on the host (the MCP entry, step 2): from then on
 /// the host presents it, whatever a later step does (review w13-2).
+/// `Ok(Some(warning))`: the login profiles named in it could not be
+/// written (step 6 is best effort per profile, review w33-4).
 async fn provision_one_tracked(
     ssh: &dyn SshExec,
     host: &str,
@@ -315,7 +317,7 @@ async fn provision_one_tracked(
     token: &str,
     force_git_tree: bool,
     token_landed: &mut bool,
-) -> Result<(), IpcError> {
+) -> Result<Option<String>, IpcError> {
     // 0. + 1. Skills (live-discovered, no restart). Both ship from the repo
     //    so every fleet host gets the same shared copy.
     provision_skills(ssh, host, force_git_tree).await?;
@@ -342,9 +344,10 @@ async fn provision_one_tracked(
     //    bearer.
     provision_voice(ssh, host, base, token).await?;
     // 6. The same MCP entry in every login profile. Last, so a profile that
-    //    cannot be written never keeps the host's own files from landing.
-    provision_profiles(ssh, host, base, token).await?;
-    Ok(())
+    //    cannot be written never keeps the host's own files from landing,
+    //    and each profile on its own: one busy or unreadable file is a
+    //    warning naming it, never the whole host unprovisioned (w33-4).
+    provision_profiles(ssh, host, base, token, true).await
 }
 
 /// How many times [`rewrite_mcp_entry`] reads and merges again when the
@@ -457,26 +460,41 @@ async fn profile_names(ssh: &dyn SshExec, host: &str) -> Result<Vec<String>, Ipc
 /// guard, so a provision could put back a copy older than the session's
 /// own last write).
 ///
-/// The host's own user-scope MCP servers go in too ([`share_mcp_servers`]):
-/// a mission run under a second login otherwise starts without the Jira or
-/// company servers the host's login has.
+/// The host's own user-scope MCP servers go in too ([`share_mcp_servers`]),
+/// with `share_host`: a mission run under a second login otherwise starts
+/// without the Jira or company servers the host's login has.
+///
+/// Every profile is tried; one that cannot be written (busy under a live
+/// session, a file that does not parse, refused) is named in the warning
+/// this returns, and the others still get their entry (review w33-4). `Err`
+/// only when the profiles cannot be listed or the host's file read.
 async fn provision_profiles(
     ssh: &dyn SshExec,
     host: &str,
     base: &HubBase,
     token: &str,
-) -> Result<(), IpcError> {
+    share_host: bool,
+) -> Result<Option<String>, IpcError> {
     let names = profile_names(ssh, host).await?;
     if names.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
-    let host_json = read_host_file(ssh, host, CLAUDE_JSON).await?;
+    let host_json = if share_host {
+        Some(read_host_file(ssh, host, CLAUDE_JSON).await?)
+    } else {
+        None
+    };
+    let mut failed = Vec::new();
     for name in names {
         let mut last = None;
         for _ in 0..MCP_ENTRY_TRIES {
-            match provision_profile_once(ssh, host, base, token, &name, &host_json).await {
+            match provision_profile_once(ssh, host, base, token, &name, host_json.as_deref()).await
+            {
                 Err(e) if e.code == codes::E_CONFLICT => last = Some(e),
-                Err(e) => return Err(e),
+                Err(e) => {
+                    last = Some(e);
+                    break;
+                }
                 Ok(()) => {
                     last = None;
                     break;
@@ -484,10 +502,63 @@ async fn provision_profiles(
             }
         }
         if let Some(e) = last {
-            return Err(e);
+            let message = if e.message.starts_with("profile ") {
+                e.message
+            } else {
+                format!("profile {name}: {}", e.message)
+            };
+            failed.push(message);
         }
     }
-    Ok(())
+    Ok((!failed.is_empty()).then(|| {
+        format!(
+            "fleet's MCP entry was not written for {}",
+            failed.join("; ")
+        )
+    }))
+}
+
+/// Fleet's own MCP entry, with the host's stored token, in one login
+/// profile's `.claude.json`: what a login added through + Add account gets
+/// besides the host's servers ([`share_mcp_servers_into`] never copies
+/// fleet's), or its sessions have no fleet tools (review w33-1). A host
+/// with no stored token was never provisioned and is left alone. Whether
+/// it wrote.
+pub async fn share_fleet_entry_into(
+    store: &Mutex<Store>,
+    ssh: &dyn SshExec,
+    host: &str,
+    profile: &str,
+) -> Result<bool, IpcError> {
+    let (url, token) = {
+        let s = lock(store)?;
+        let Some(token) = s.get_host_token(host)?.map(|t| t.token) else {
+            return Ok(false);
+        };
+        let base = HubBase::read(&s)?.with_start_context(&s).for_host(&s, host);
+        (base.mcp_url(), token)
+    };
+    rewrite_login_config(ssh, host, Some(profile), &|existing| {
+        let merged = merge_mcp_entry(existing, &url, &token)?;
+        let same = serde_json::from_str::<serde_json::Value>(existing).ok()
+            == serde_json::from_str::<serde_json::Value>(&merged).ok();
+        Ok((!same).then_some(merged))
+    })
+    .await
+}
+
+/// Fleet's own entry with `token` in every login profile's `.claude.json`
+/// on `host`, nothing else: what the unattended passes (the stale refresh,
+/// autofix's MCP entry fix) run after the host's own, so a profile never
+/// keeps an old URL or a revoked token (reviews w33-2, w33-3). Best
+/// effort per profile; the warning names the ones not written.
+pub(crate) async fn refresh_profile_entries(
+    ssh: &dyn SshExec,
+    host: &str,
+    base: &HubBase,
+    token: &str,
+) -> Result<Option<String>, IpcError> {
+    provision_profiles(ssh, host, base, token, false).await
 }
 
 /// One read → merge → back up → guarded write of [`provision_profiles`]
@@ -499,14 +570,17 @@ async fn provision_profile_once(
     base: &HubBase,
     token: &str,
     name: &str,
-    host_json: &str,
+    host_json: Option<&str>,
 ) -> Result<(), IpcError> {
     let dir = format!("{PROFILES_DIR}/{name}");
     let path = format!("{dir}/.claude.json");
     let backup = format!("{path}.fleet-bak");
     let existing = read_host_file(ssh, host, &path).await?;
     let merged = merge_mcp_entry(&existing, &base.mcp_url(), token)
-        .and_then(|m| share_mcp_servers(&m, host_json).map(|(out, _)| out))
+        .and_then(|m| match host_json {
+            Some(h) => share_mcp_servers(&m, h).map(|(out, _)| out),
+            None => Ok(m),
+        })
         .map_err(|e| IpcError::new(&e.code, format!("profile {name}: {}", e.message)))?;
     if serde_json::from_str::<serde_json::Value>(&existing).ok()
         == serde_json::from_str::<serde_json::Value>(&merged).ok()
@@ -847,11 +921,28 @@ pub async fn provision_content_only(
     )
     .await?;
     provision_voice(ssh, host, base, &token).await?;
-    let warning = if install_ag(store) {
+    let ag_warning = if install_ag(store) {
         provision_ag(ssh, host).await
     } else {
         None
     };
+    // Fleet's entry in each login profile, with the stored token: after a
+    // rotation that failed part way the profiles still hold the revoked
+    // one, and a changed URL or header reaches them only here (reviews
+    // w33-3, w33-2). Only the entry: the host's `~/.claude.json` is not
+    // read. A host never fully provisioned has none to refresh.
+    let profiles_warning = if was_provisioned {
+        refresh_profile_entries(ssh, host, base, &token)
+            .await
+            .unwrap_or_else(|e| Some(format!("login profiles: {}", e.message)))
+    } else {
+        None
+    };
+    let warning = [ag_warning, profiles_warning]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    let warning = (!warning.is_empty()).then(|| warning.join("; "));
     // A host that never had a full run (one added from the app, whose token
     // `install_agent` or `agent-token` minted) has no MCP entry: this pass
     // cannot write one, so it must not read "provisioned, not stale" for
@@ -862,7 +953,8 @@ pub async fn provision_content_only(
              so its MCP entry is missing; provision {host} (not content only)"
         )));
     }
-    // the ag step is retryable, so a warning from it is owed another pass
+    // the ag and profile steps are retryable, so a warning from either is
+    // owed another pass
     mark_provisioned(store, host, warning.as_deref(), warning.is_some());
     Ok(warning)
 }
@@ -1189,6 +1281,15 @@ pub fn commit_host_token(
         return Ok(());
     }
     let s = lock(store)?;
+    // A host removed while its provisioning ran gets no token back: an
+    // orphan row would be handed to whatever host takes the alias next
+    // (review w33-5).
+    if s.get_host_row(host)?.is_none() {
+        return Err(IpcError::new(
+            codes::E_NOTFOUND,
+            format!("{host} was removed while it was being provisioned"),
+        ));
+    }
     s.upsert_host_token(host, token)
 }
 
@@ -1367,9 +1468,13 @@ pub async fn provision_host_with_token(
         base.with_start_context(&s).for_host(&s, host)
     };
     let mut landed = false;
-    if let Err(e) =
-        provision_one_tracked(ssh, host, base, &token, force_git_tree(store), &mut landed).await
-    {
+    let ran =
+        provision_one_tracked(ssh, host, base, &token, force_git_tree(store), &mut landed).await;
+    let profiles_warning = match &ran {
+        Ok(w) => w.clone(),
+        Err(_) => None,
+    };
+    if let Err(e) = ran {
         // A new token the host already holds in a file is committed anyway:
         // keeping the old one would leave every MCP call and hook from the
         // host refused until somebody provisions again, while the error
@@ -1385,7 +1490,8 @@ pub async fn provision_host_with_token(
             // The files the run did not reach (hook headers, the login
             // profiles' MCP entries) still carry the revoked token, so the
             // host's hooks are refused. The row says so and owes a retry:
-            // the stale pass rewrites them with the committed token, and
+            // the stale pass rewrites them with the committed token (the
+            // profiles' entries through `refresh_profile_entries`), and
             // Host detail shows why (reviews w01-2 / w03-4). Best effort:
             // the error below is returned either way.
             if let Err(err) = lock(store)?.record_host_provision_outcome(host, Some(&message), true)
@@ -1414,7 +1520,10 @@ pub async fn provision_host_with_token(
     // distribution, and said at once rather than found out from a Stop
     // that never arrives.
     let wsl = crate::wsl::is_wsl_host(host);
-    if host != "local" && !base.public && !routes_to_agent(store, host)? && !wsl {
+    // Not for a host removed meanwhile: its tunnel would redial the gone
+    // alias until the app restarts (review w33-5).
+    let still_there = lock(store)?.get_host_row(host)?.is_some();
+    if host != "local" && still_there && !base.public && !routes_to_agent(store, host)? && !wsl {
         tunnels.ensure(host, base.port, base.port);
     }
     let wsl_warning = if wsl && !base.public {
@@ -1432,11 +1541,13 @@ pub async fn provision_host_with_token(
     // which recurs on every provisioning until the operator changes their WSL
     // config — clearing the fingerprint for it would leave that host forever
     // `provision_stale` and re-provisioned on every tick.
-    let owed_retry = ag_warning.is_some();
-    let warning = match (wsl_warning, ag_warning) {
-        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
-        (a, b) => a.or(b),
-    };
+    // A login profile that could not be written is owed another pass too.
+    let owed_retry = ag_warning.is_some() || profiles_warning.is_some();
+    let warning = [wsl_warning, ag_warning, profiles_warning]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    let warning = (!warning.is_empty()).then(|| warning.join("; "));
     // Both warnings are KEPT; only the ag one is owed a retry.
     mark_provisioned(store, host, warning.as_deref(), owed_retry);
     Ok(warning)
@@ -3294,6 +3405,14 @@ mod tests {
     #[test]
     fn resolve_host_token_reuses_unless_rotate_and_commit_persists_only_mints() {
         let store = Mutex::new(Store::open_in_memory().unwrap());
+        // Review w33-5: no token for a host that is not (any longer) there.
+        let e = commit_host_token(&store, "mefistos", "t", true).unwrap_err();
+        assert_eq!(e.code, codes::E_NOTFOUND);
+        store
+            .lock()
+            .unwrap()
+            .insert_host("mefistos", Some("mefistos"))
+            .unwrap();
         // No row yet → minted.
         let (t1, minted) = resolve_host_token(&store, "mefistos", false).unwrap();
         assert!(minted);
@@ -4561,6 +4680,82 @@ mod tests {
         assert!(again.calls().iter().all(|c| !c
             .command()
             .contains(".claude-profiles/work/.claude.json.fleet")));
+    }
+
+    /// Review w33-4: one profile that cannot be written is a warning that
+    /// names it; the profiles after it still get their entry.
+    #[tokio::test]
+    async fn a_profile_that_cannot_be_written_does_not_fail_the_host() {
+        let a = format!("{PROFILES_DIR}/a/.claude.json");
+        let b = format!("{PROFILES_DIR}/b/.claude.json");
+        let fake = fresh_host();
+        fake.on(
+            Match::script(&profile_names_script()),
+            Reply::ok("@@P\ta\n@@P\tb\n"),
+        )
+        .on(
+            Match::script(&remote_read_script(&a)),
+            Reply::ok("{not json"),
+        )
+        .on(Match::script(&remote_read_script(&b)), Reply::ok("{}"));
+        let warning = provision_one(&fake, "h1", &base(), TOKEN)
+            .await
+            .unwrap()
+            .expect("a warning");
+        assert!(warning.contains("profile a"), "{warning}");
+        assert!(!warning.contains("profile b"), "{warning}");
+        let cmd = format!(
+            "cat > {}",
+            quote(&format!("{HOME}/.claude-profiles/b/.claude.json.fleet-tmp"))
+        );
+        assert!(
+            fake.calls().iter().any(|c| c.command() == cmd),
+            "b was written"
+        );
+    }
+
+    /// Review w33-1: a login added through + Add account gets fleet's own
+    /// entry with the host's token; a host with no token is left alone.
+    #[tokio::test]
+    async fn a_new_login_gets_fleets_entry_with_the_hosts_token() {
+        let store = Mutex::new(Store::open_in_memory().unwrap());
+        let path = format!("{PROFILES_DIR}/work/.claude.json");
+        let fake = fresh_host();
+        fake.on(
+            Match::script(&remote_read_script(&path)),
+            Reply::ok(r#"{"hasCompletedOnboarding":true}"#),
+        );
+        {
+            let s = store.lock().unwrap();
+            s.set_setting(crate::mcp::SETTING_TOKEN, "tok").unwrap();
+            s.insert_host("h1", Some("h1")).unwrap();
+        }
+        assert!(!share_fleet_entry_into(&store, &fake, "h1", "work")
+            .await
+            .unwrap());
+        assert!(fake.calls().is_empty(), "no token: nothing read");
+        store
+            .lock()
+            .unwrap()
+            .upsert_host_token("h1", TOKEN)
+            .unwrap();
+        assert!(share_fleet_entry_into(&store, &fake, "h1", "work")
+            .await
+            .unwrap());
+        let cmd = format!(
+            "cat > {}",
+            quote(&format!(
+                "{HOME}/.claude-profiles/work/.claude.json.fleet-tmp"
+            ))
+        );
+        let written = fake
+            .calls()
+            .iter()
+            .find(|c| c.command() == cmd)
+            .and_then(Call::stdin_str)
+            .expect("the profile was written");
+        assert!(written.contains("claude-fleet") && written.contains(TOKEN));
+        assert!(written.contains("hasCompletedOnboarding"));
     }
 
     /// A login profile gets the host's own MCP servers (the host's entry

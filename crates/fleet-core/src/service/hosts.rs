@@ -567,6 +567,21 @@ pub async fn remove_host_with(
     tmux: &dyn crate::tmux::TmuxExec,
 ) -> Result<RemovedHost, IpcError> {
     let row = list_one(store, &args.alias)?;
+    // An install job mid-way would mint and store a token for the gone
+    // alias and start an agent with it (review w33-5): wait for it.
+    let installing = lock(store)?
+        .agent_installs(Some(&args.alias), 1)?
+        .first()
+        .is_some_and(|j| j.state == "running");
+    if installing {
+        return Err(IpcError::new(
+            codes::E_CONFLICT,
+            format!(
+                "an agent install on {} is running; remove the host once it has finished",
+                args.alias
+            ),
+        ));
+    }
     // `local` is never removed (`Store::delete_host`), so its files stay.
     let credentials = if args.delete_credentials && args.alias != "local" {
         Some(
@@ -2855,11 +2870,7 @@ mod tests {
             Match::script_contains(".claude-profiles/"),
             Reply::ok("__fleet_ok__\n"),
         );
-        ssh.on_host(
-            "mac",
-            Match::script_contains(".claude-profiles/\"'ci'"),
-            Reply::Unreachable,
-        );
+        ssh.on_host("mac", Match::script_contains("p='ci'"), Reply::Unreachable);
         let tmux = crate::tmux::RemoteTmux {
             client: Arc::clone(&ssh),
             host: "mac".into(),
@@ -2887,7 +2898,7 @@ mod tests {
         assert!(
             scripts
                 .iter()
-                .any(|s| s.contains(".claude-profiles/\"'work'") && s.contains("[ -L")),
+                .any(|s| s.contains("p='work'") && s.contains("[ -L")),
             "{scripts:?}"
         );
         assert!(store.lock().unwrap().get_host_row("mac").unwrap().is_none());

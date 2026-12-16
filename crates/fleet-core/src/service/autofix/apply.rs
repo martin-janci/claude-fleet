@@ -311,6 +311,23 @@ impl FixExec for SshFixExec<'_> {
         };
         crate::service::provision::rewrite_mcp_entry(self.ssh.as_ref(), host, &base, &token)
             .await?;
+        // Each login profile's `.claude.json` carries its own copy of the
+        // entry: the same fix there, or sessions under a second login keep
+        // the old URL or header (review w33-2). Best effort.
+        match crate::service::provision::refresh_profile_entries(
+            self.ssh.as_ref(),
+            host,
+            &base,
+            &token,
+        )
+        .await
+        {
+            Ok(None) => {}
+            Ok(Some(w)) => tracing::warn!(host, "[autofix] {w}"),
+            Err(e) => {
+                tracing::warn!(host, error = %e.message, "[autofix] login profiles not refreshed")
+            }
+        }
         // A re-probe that cannot judge keeps the earlier reading (the row
         // stays `verifying`, never `cleared` unseen) and is due again on the
         // next pass.

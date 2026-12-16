@@ -300,22 +300,9 @@ pub async fn run(
             let status = login_status(args, store, tmux, now).await?;
             if status.logged_in && !args.again {
                 // Review 2026-11-03 F3: a new login's first session must not
-                // miss the host's MCP servers (fleet's own among them). Best
-                // effort, and a no-op once the profile has them all.
-                if let Err(e) = crate::service::provision::share_mcp_servers_into(
-                    ssh,
-                    &args.host_alias,
-                    &args.profile,
-                )
-                .await
-                {
-                    tracing::warn!(
-                        "[add-account] sharing MCP servers into {} on {} failed: {}",
-                        args.profile,
-                        args.host_alias,
-                        e.message
-                    );
-                }
+                // miss the host's MCP servers, fleet's own among them
+                // ([`share_into_profile`]).
+                share_into_profile(store, ssh, &args.host_alias, &args.profile).await;
             }
             to_value(status)
         }
@@ -336,40 +323,14 @@ pub async fn run(
             // As the two arms beside it (review w11-7): the profile's fresh
             // `.claude.json` holds no MCP server, so its first session
             // would start without fleet's own.
-            if let Err(e) = crate::service::provision::share_mcp_servers_into(
-                ssh,
-                &args.host_alias,
-                &args.profile,
-            )
-            .await
-            {
-                tracing::warn!(
-                    "[add-account] sharing MCP servers into {} on {} failed: {}",
-                    args.profile,
-                    args.host_alias,
-                    e.message
-                );
-            }
+            share_into_profile(store, ssh, &args.host_alias, &args.profile).await;
             to_value(added)
         }
         "setup_token" => {
             let added = add_setup_token(args, store, ssh, http, now).await?;
             // Like a fresh `/login` (review 2026-11-03 F3): the first
             // session under the token must not miss the host's MCP servers.
-            if let Err(e) = crate::service::provision::share_mcp_servers_into(
-                ssh,
-                &args.host_alias,
-                &args.profile,
-            )
-            .await
-            {
-                tracing::warn!(
-                    "[add-account] sharing MCP servers into {} on {} failed: {}",
-                    args.profile,
-                    args.host_alias,
-                    e.message
-                );
-            }
+            share_into_profile(store, ssh, &args.host_alias, &args.profile).await;
             to_value(added)
         }
         "daily_limit" => {
@@ -688,6 +649,32 @@ pub struct LoginRemoved {
     /// and now name the host's own login (review w06-4), by name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sessions_reset: Vec<String>,
+    /// Live sessions under the profile that started while it was being
+    /// removed (an automatic switch, another client's start): they lost
+    /// their login mid-turn and need a Switch account (review w26-4).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub started_meanwhile: Vec<String>,
+}
+
+/// A new login's `.claude.json` gets the host's MCP servers and fleet's own
+/// entry with the host's token (review w33-1: the share never copies
+/// fleet's, so without the second step its sessions had no fleet tools).
+/// Best effort, and a no-op once the profile has them all.
+async fn share_into_profile(store: &Mutex<Store>, ssh: &dyn SshExec, host: &str, profile: &str) {
+    if let Err(e) = crate::service::provision::share_mcp_servers_into(ssh, host, profile).await {
+        tracing::warn!(
+            "[add-account] sharing MCP servers into {profile} on {host} failed: {}",
+            e.message
+        );
+    }
+    if let Err(e) =
+        crate::service::provision::share_fleet_entry_into(store, ssh, host, profile).await
+    {
+        tracing::warn!(
+            "[add-account] fleet's MCP entry was not written into {profile} on {host}: {}",
+            e.message
+        );
+    }
 }
 
 /// The files fleet itself writes into a profile directory: the secrets and
@@ -824,6 +811,17 @@ async fn remove_login(
     )
     .await?;
     let s = lock(store)?;
+    // Nothing held off a start under the login between the check above and
+    // the removal: say so rather than claim a clean one (review w26-4).
+    let started_meanwhile = live_sessions_under(&s, &args.host_alias, &args.profile)?;
+    if !started_meanwhile.is_empty() {
+        tracing::warn!(
+            host = %args.host_alias,
+            profile = %args.profile,
+            sessions = ?started_meanwhile,
+            "[add-account] sessions started under a login while it was removed"
+        );
+    }
     if let Some(host) = s.get_host_row(&args.host_alias)? {
         let profiles = host.claude_profiles.clone().unwrap_or_default();
         if profiles.iter().any(|p| p.name == args.profile) {
@@ -878,6 +876,7 @@ async fn remove_login(
         profile: args.profile.clone(),
         accounts_removed,
         sessions_reset,
+        started_meanwhile,
     })
 }
 

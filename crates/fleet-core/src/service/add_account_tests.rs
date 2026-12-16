@@ -1815,11 +1815,7 @@ async fn removing_a_login_deletes_its_files_and_sweeps_accounts_no_login_uses() 
         assert!(script.contains(f), "{script}");
     }
     assert!(script.contains("rm -rf"), "{script}");
-    assert!(
-        script.contains("claude-profiles/\"'\\''ci'\\''")
-            || script.contains("claude-profiles/\"'ci'"),
-        "the name is quoted: {script}"
-    );
+    assert!(script.contains("p='ci'"), "the name is quoted: {script}");
     assert!(
         !script.contains("/.claude\""),
         "never the host's own: {script}"
