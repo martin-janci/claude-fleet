@@ -787,6 +787,36 @@ async fn an_interrupted_validation_is_finished_after_a_restart() {
     assert_eq!(u.state.phase, UpdatePhase::Idle);
 }
 
+/// Review w34-3: an updater killed after a prepare failed (its phase saved
+/// `failed`, nothing swapped) does not "roll back" a hub nothing touched.
+#[tokio::test(start_paused = true)]
+async fn a_failed_prepare_interrupted_does_not_stop_the_running_hub() {
+    let mut r = rig(Behaviour::Good, 141);
+    r.world.lock().unwrap().pull_wrong_digest = true;
+    r.decide(automatic("0.5.4", Some(141)));
+    let (o, _) = r.u.tick().await;
+    assert!(matches!(o, Outcome::Failed(_)), "{o:?}");
+    let state_dir = r.u.cfg.state_dir.clone();
+    let mut s = r.u.state.clone();
+    s.phase = UpdatePhase::Failed;
+    assert!(s.previous.is_none());
+    s.save(&state_dir).unwrap();
+    let cfg = r.u.cfg.clone();
+    let mut u = Updater::new(
+        ContainerRuntime::new(FakeDocker(r.world.clone()), NAME),
+        Box::new(FakeChannel(r.hub.clone())),
+        cfg,
+        State::load(&state_dir).unwrap(),
+    );
+    let (o, _) = u.tick().await;
+    assert!(
+        !matches!(o, Outcome::RollbackFailed(_) | Outcome::Blocked),
+        "{o:?}"
+    );
+    assert_eq!(r.running_image(), "sha256:old");
+    assert_ne!(u.state.phase, UpdatePhase::RollbackFailed);
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_unreachable_hub_changes_nothing() {
     let mut r = rig(Behaviour::Good, 141);

@@ -977,6 +977,18 @@ impl<R: Runtime> Updater<R> {
                 }
                 Some(self.validate(cand).await)
             }
+            // Nothing was swapped yet (a prepare that failed, an updater
+            // killed while it reported that): the running hub was never
+            // touched, so there is nothing to roll back, and a roll-back
+            // with no previous build stopped a healthy hub and blocked
+            // (review w34-3). The failure was already queued.
+            Failed | RollingBack if self.state.previous.is_none() => {
+                log!("an interrupted failed attempt is abandoned; the hub was not touched");
+                // `rolling_back → idle` is no legal step; nothing rolled back.
+                self.state.phase = Idle;
+                self.save();
+                None
+            }
             Failed | RollingBack => {
                 if self.state.phase == Failed {
                     self.set_phase(RollingBack);

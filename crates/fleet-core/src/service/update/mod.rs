@@ -1493,6 +1493,40 @@ pub struct UpdateNow {
     pub note: String,
 }
 
+/// Refuse an `update_now` pin that installs nothing new: a pin below what a
+/// target runs is a rollback, which every updater carries out (review
+/// w34-1: "Update the agent" rolled an agent ahead of the channel back),
+/// and a pin at what every target already runs is never reported as a
+/// success, so it never lifted and held the target there (w34-2). For one
+/// target its observed version decides; component-wide (`target` empty),
+/// any target running past `v` refuses, and every one at `v` already does.
+fn refuse_no_newer(s: &Store, component: &str, target: &str, v: &Version) -> Result<(), IpcError> {
+    let observed: Vec<(String, Version)> = s
+        .update_observed_all()?
+        .into_iter()
+        .filter(|o| o.component == component && (target.is_empty() || o.target == target))
+        .filter_map(|o| Version::parse(&o.version).ok().map(|ov| (o.target, ov)))
+        .collect();
+    if let Some((t, ov)) = observed.iter().find(|(_, ov)| ov > v) {
+        return Err(IpcError::new(
+            codes::E_INVALID,
+            format!("{t} already runs {ov}, past {v}: update_now does not go back; pin {v} to roll back"),
+        ));
+    }
+    if !observed.is_empty() && observed.iter().all(|(_, ov)| ov == v) {
+        let who = if target.is_empty() {
+            format!("every {component}")
+        } else {
+            target.to_string()
+        };
+        return Err(IpcError::new(
+            codes::E_INVALID_STATE,
+            format!("{who} already runs {v}: nothing newer to install"),
+        ));
+    }
+    Ok(())
+}
+
 /// `update_admin { action: update_now, component, target?, version? }`: install
 /// now, whatever the mode. A mandatory pin to `version` (default: the
 /// channel's recommended release) for the component or one target — a person
@@ -1531,6 +1565,7 @@ pub fn update_now(
                 ),
             ));
         }
+        refuse_no_newer(&s, c.as_str(), target, &v)?;
         v
     };
     let pin = pin_checked(
