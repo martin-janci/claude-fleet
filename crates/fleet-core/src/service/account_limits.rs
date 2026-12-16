@@ -189,6 +189,26 @@ pub fn used_pct_family(
     }
 }
 
+/// [`used_pct_on`] for ranking and showing a login: a reading whose windows
+/// have all ended, one of them at a known reset, is `0.0`, not "no
+/// reading". That is the usual spare login: nothing ran on it since, so no
+/// newer reading came, and its windows reset (review w31-2). A reading that
+/// lapsed only by its age (no reset time) stays `None`.
+pub fn login_used_on(
+    usage: &AccountUsage,
+    fetched_at: Option<i64>,
+    now: i64,
+    launch_model: Option<&str>,
+) -> Option<f64> {
+    used_pct_on(usage, fetched_at, now, launch_model).or_else(|| {
+        [&usage.five_hour, &usage.seven_day]
+            .into_iter()
+            .flatten()
+            .any(|w| w.resets_at.is_some_and(|at| at <= now))
+            .then_some(0.0)
+    })
+}
+
 /// [`used_pct`] of one reading, fetched at `fetched_at`.
 pub fn used_pct_of(usage: &AccountUsage, fetched_at: Option<i64>, now: i64) -> Option<f64> {
     let live = |w: &Option<Window>, len: i64| {
@@ -221,7 +241,7 @@ pub fn host_logins_on(
 ) -> Vec<HostLogin> {
     logins_with(host, |uuid| {
         let snap = usage.iter().find(|s| s.account_uuid == uuid)?;
-        let used = used_pct_on(snap.usage.as_ref()?, snap.fetched_at, now, launch_model)?;
+        let used = login_used_on(snap.usage.as_ref()?, snap.fetched_at, now, launch_model)?;
         Some((used, snap.fetched_at))
     })
 }
@@ -599,7 +619,7 @@ pub fn login_accounts_on(
     let pause_at = pause_at_pct(s);
     let logins = logins_with(&host, |uuid| {
         snaps.iter().find(|r| r.account_uuid == uuid).and_then(|r| {
-            used_pct_on(&r.usage, Some(r.fetched_at), now, launch_model)
+            login_used_on(&r.usage, Some(r.fetched_at), now, launch_model)
                 .map(|u| (u, Some(r.fetched_at)))
         })
     });
@@ -722,7 +742,7 @@ fn best_login(
     let flagged = Flagged::in_store(s);
     let all = logins_with(&host, |uuid| {
         snaps.iter().find(|r| r.account_uuid == uuid).and_then(|r| {
-            used_pct_on(&r.usage, Some(r.fetched_at), now, launch_model)
+            login_used_on(&r.usage, Some(r.fetched_at), now, launch_model)
                 .map(|u| (u, Some(r.fetched_at)))
         })
     });
@@ -1940,5 +1960,45 @@ mod tests {
             assert!(body.contains(&format!("  {field}:")), "{field} in {body}");
         }
         assert!(!body.contains("  login"), "{body}");
+    }
+
+    /// Review w31-2: a reading whose windows have reset since is 0% used,
+    /// not "no reading"; one that only aged out stays unknown.
+    #[test]
+    fn a_reading_whose_windows_reset_is_zero_not_unknown() {
+        let now = 100_000;
+        let reset = AccountUsage {
+            five_hour: Some(Window {
+                utilization: 0.0,
+                resets_at: None,
+            }),
+            seven_day: Some(Window {
+                utilization: 30.0,
+                resets_at: Some(now - 3 * 3_600),
+            }),
+            ..Default::default()
+        };
+        let read = Some(now - 10 * 3_600);
+        assert_eq!(used_pct_of(&reset, read, now), None);
+        assert_eq!(login_used_on(&reset, read, now, None), Some(0.0));
+        let aged = AccountUsage {
+            seven_day: Some(Window {
+                utilization: 30.0,
+                resets_at: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            login_used_on(&aged, Some(now - 8 * 86_400), now, None),
+            None
+        );
+        let live = AccountUsage {
+            seven_day: Some(Window {
+                utilization: 30.0,
+                resets_at: Some(now + 60),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(login_used_on(&live, read, now, None), Some(30.0));
     }
 }

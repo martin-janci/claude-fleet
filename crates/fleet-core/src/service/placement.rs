@@ -467,7 +467,7 @@ pub fn facts_on(
                 .iter()
                 .find(|r| r.account_uuid == l.account_uuid)
                 .and_then(|r| {
-                    account_limits::used_pct_on(&r.usage, Some(r.fetched_at), now, launch_model)
+                    account_limits::login_used_on(&r.usage, Some(r.fetched_at), now, launch_model)
                 });
             // A failed read counts as spent, as everywhere else (review
             // w08-8): the hard cap fails closed.
