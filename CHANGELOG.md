@@ -92,6 +92,9 @@ Entries before 0.2.4 were plain version bumps and were not recorded individually
 - **projects:** merge_project carries picks, workspaces and agent inputs; dry_run (w05-8)
 - **accounts:** rank conflicted logins last, count per-model weekly windows
 - **accounts:** remove a login profile, and fleet's tokens on Remove host
+- **control:** Restart Control by hand from its header (#1155)
+- **autofix:** sign-in switch, unreachable hosts with cause and VPN hint, link diagnosis (#1156)
+- **control:** choose Control's login by hand (#1159)
 
 ### Changed
 - **deps:** take zip 9 through tauri-plugin-updater 2.14.1 (#1136)
@@ -435,6 +438,9 @@ Entries before 0.2.4 were plain version bumps and were not recorded individually
 - **updater:** stop on SIGTERM, prune only pre-update backups, back off an unreachable hub (#1154)
 - **ssh:** a host ssh never reached is E_SSH, not E_TMUX (#1152)
 - **operator:** a moved Control restarts in its own folder, not the pane's old one (#1153)
+- **terminal:** offer Restart when the host's tmux has no session (#1158)
+- **transcript:** find transcripts under a login profile's own projects dir (#1160)
+- **move_session:** carry transcripts of sessions on a login profile's own projects dir (#1161)
 
 ### Documentation
 - Plan first on the phone, in several repositories, and when a look fails
@@ -446,7 +452,6 @@ Entries before 0.2.4 were plain version bumps and were not recorded individually
 - **missions:** design for the next mission improvements (M1–M7)
 - **agents:** a rollout guide for the restated agents
 - **missions:** design for lanes — one lead session per lane, subagents inside, roadmap L0–L6
-
 - **release:** RELEASING.md matches the scripts (w20-9)
 - routines, operator gates, accounts and review notes match the code
 - **accounts:** conflicted logins rank last, per-model weekly windows
