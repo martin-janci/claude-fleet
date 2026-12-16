@@ -391,8 +391,15 @@ impl PtyParts {
         // Terminate the child hard BEFORE tearing down the pty fds — see
         // [`kill_hard`] for why a polite signal is not enough.
         if let Some(mut child) = self.child {
-            kill_hard(&mut *child);
-            reap(child);
+            // A child the drain already reaped (it asks `try_wait` for the
+            // exit status once the reader saw EOF) has given its pid back:
+            // the banner then waits for a click with no time limit, and a
+            // SIGKILL sent to that number later could land on an unrelated
+            // process the OS handed it to (review w06-1).
+            if !already_reaped(&mut *child) {
+                kill_hard(&mut *child);
+                reap(child);
+            }
         }
         // Now the child is gone, drop our fds and let the reader thread observe
         // EOF. Dropping the sender ends the writer thread, which drops the
@@ -443,6 +450,9 @@ fn log_conpty_once() {
 /// bug. SIGKILL gives the child no chance to relay anything; the ssh
 /// channel and remote tty then tear down on their own and tmux detaches
 /// our client cleanly.
+///
+/// Only ever for a child [`already_reaped`] says is not reaped: the pid is
+/// signalled by number.
 #[cfg(unix)]
 fn kill_hard(child: &mut dyn portable_pty::Child) {
     match child.process_id() {
@@ -450,8 +460,9 @@ fn kill_hard(child: &mut dyn portable_pty::Child) {
         // we would otherwise do on the caller's thread.
         //
         // SAFETY: `kill` takes no pointers and cannot trap. The pid is
-        // our own child, not yet reaped, so the OS cannot have recycled
-        // it. `pid > 1` keeps a bogus 0 (our whole process group) or 1
+        // our own child, not yet reaped (`teardown` asked `already_reaped`
+        // just before, and nothing else waits on it in between), so the OS
+        // cannot have recycled it. `pid > 1` keeps a bogus 0 (our whole process group) or 1
         // (init) out of the call, as `add_project.rs` does.
         Some(pid) if pid > 1 => unsafe {
             libc::kill(pid as libc::pid_t, libc::SIGKILL);
@@ -462,6 +473,12 @@ fn kill_hard(child: &mut dyn portable_pty::Child) {
             let _ = child.kill();
         }
     }
+}
+
+/// Whether the child was already waited for: its pid is free for the OS to
+/// reuse. `try_wait` on a reaped child answers its cached status.
+fn already_reaped(child: &mut dyn portable_pty::Child) -> bool {
+    matches!(child.try_wait(), Ok(Some(_)))
 }
 
 /// On Windows portable-pty's `Child::kill()` is `TerminateProcess`: already a
@@ -673,6 +690,14 @@ pub(crate) fn attach_argv_with(
         return fleet_core::wsl::attach_argv(distro, &remote_attach_script(session_name));
     }
     if host_alias == "local" {
+        // Through the same script as a remote attach, so a session tmux no
+        // longer has (a reboot, a killed server) exits `SESSION_GONE_EXIT`
+        // and the pane offers Restart, not three re-attaches and a
+        // "Connection lost" that can never reconnect (review w06-2). The
+        // script's LANG / TERM words are the ones `attach_env` sets anyway.
+        if cfg!(unix) {
+            return vec!["sh".into(), "-c".into(), remote_attach_script(session_name)];
+        }
         return vec![
             "tmux".into(),
             "attach".into(),
@@ -1443,10 +1468,41 @@ mod tests {
     fn local_attach_targets_the_session_exactly() {
         // `=` disables tmux's prefix / fnmatch lookup: attaching to a dead
         // `dev-foo` must fail, not land in `dev-foo--feat-x`.
-        assert_eq!(
-            attach_argv("ssh", "local", "dev-foo", &mux()),
-            vec!["tmux", "attach", "-t", "=dev-foo"]
-        );
+        let argv = attach_argv("ssh", "local", "dev-foo", &mux());
+        if cfg!(unix) {
+            // Review w06-2: the same script as a remote attach, so a
+            // session that is gone says so instead of failing the attach.
+            assert_eq!(argv[..2], ["sh", "-c"]);
+            assert_eq!(argv[2], remote_attach_script("dev-foo"));
+            assert!(argv[2].ends_with("tmux attach -t '=dev-foo'"), "{argv:?}");
+            assert!(argv[2].contains("has-session"), "{argv:?}");
+        } else {
+            assert_eq!(argv, vec!["tmux", "attach", "-t", "=dev-foo"]);
+        }
+    }
+
+    /// Review w06-1: the drain reaps the attach's child once it saw EOF;
+    /// the teardown that comes whenever the person clicks must not signal
+    /// that pid, which the OS may have handed to another process.
+    #[cfg(unix)]
+    #[test]
+    fn a_child_that_was_reaped_is_not_signalled_again() {
+        let mut done = std::process::Command::new("true").spawn().expect("true");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !already_reaped(&mut done) {
+            assert!(Instant::now() < deadline, "`true` never exited");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Asked again, it still says so (the cached status).
+        assert!(already_reaped(&mut done));
+
+        let mut live = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("sleep");
+        assert!(!already_reaped(&mut live));
+        kill_hard(&mut live);
+        let _ = std::process::Child::wait(&mut live);
     }
 
     #[test]
@@ -1600,33 +1656,26 @@ mod tests {
         }
     }
 
-    /// Run the attach script under bash with a fake `tmux` first on PATH
+    /// Run the attach script under bash with a fake `tmux` (a shell function)
     /// whose `has-session` exits `has_session_rc` and whose `attach` prints
     /// `ATTACHED`. Returns (exit status, stdout). `None` without bash.
     #[cfg(unix)]
     fn run_attach_script_with_fake_tmux(has_session_rc: i32) -> Option<(i32, String)> {
-        use std::os::unix::fs::PermissionsExt;
         if !bash_available() {
             return None;
         }
-        let dir = tempfile::tempdir().unwrap();
-        let fake = dir.path().join("tmux");
-        std::fs::write(
-            &fake,
-            format!(
-                "#!/bin/sh\ncase \"$1\" in has-session) exit {has_session_rc};; attach) echo ATTACHED; exit 0;; esac\nexit 9\n"
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = format!(
-            "{}:{}",
-            dir.path().display(),
-            std::env::var("PATH").unwrap_or_default()
+        // The fake `tmux` is a shell function in the same `bash -c`, not a
+        // file written and then executed: that is the `ETXTBSY` race
+        // `fleet_core::tmux::fake_exec` exists to close (another test forks
+        // while the write fd is open, and the exec fails "Text file busy",
+        // review w19-3).
+        let script = format!(
+            "tmux() {{ case \"$1\" in has-session) return {has_session_rc};; \
+             attach) echo ATTACHED; return 0;; esac; return 9; }}\n{}",
+            remote_attach_script("dev-foo")
         );
         let out = std::process::Command::new("bash")
-            .args(["-c", &remote_attach_script("dev-foo")])
-            .env("PATH", path)
+            .args(["-c", &script])
             .output()
             .expect("spawn bash");
         Some((

@@ -267,6 +267,11 @@ pub async fn press_enter_on(
     let timeout = std::time::Duration::from_secs(10);
     let attached =
         crate::ssh::run_shell(ssh, host_alias, &attached_probe_script(tmux_name), timeout).await?;
+    // A host that was never reached is not "someone is attached" (review
+    // w18-2): that answer is a success, so nothing reported the transport.
+    if let Some(e) = unreached(host_alias, &attached) {
+        return Err(e);
+    }
     if !attached.status.success() || pane_is_attached(&String::from_utf8_lossy(&attached.stdout)) {
         return Ok(PressEnterOutcome::SkippedAttached);
     }
@@ -459,6 +464,9 @@ async fn answer_trust(
         let attached =
             crate::ssh::run_shell(ssh, host_alias, &attached_probe_script(tmux_name), timeout)
                 .await?;
+        if let Some(e) = unreached(host_alias, &attached) {
+            return Err(e);
+        }
         if !attached.status.success()
             || pane_is_attached(&String::from_utf8_lossy(&attached.stdout))
         {
@@ -1131,6 +1139,19 @@ mod tests {
         let err = accept_trust_on(&fake, "h1", "work-1").await.unwrap_err();
         assert_eq!(err.code, codes::E_SSH, "{err:?}");
         assert!(err.message.contains("No route to host"), "{}", err.message);
+    }
+
+    /// Review w18-2: the host is down before the attached probe. That is
+    /// `E_SSH`, not "someone is attached" (a skip, recorded as a success).
+    #[tokio::test(start_paused = true)]
+    async fn a_host_that_is_down_is_e_ssh_not_someone_attached() {
+        use crate::ssh_fake::{FakeSsh, Match, Reply};
+        let fake = FakeSsh::new();
+        fake.on(Match::Any, Reply::Unreachable);
+        let err = press_enter_on(&fake, "h1", "work-1").await.unwrap_err();
+        assert_eq!(err.code, codes::E_SSH, "{err:?}");
+        let err = accept_trust_on(&fake, "h1", "work-1").await.unwrap_err();
+        assert_eq!(err.code, codes::E_SSH, "{err:?}");
     }
 
     /// The keys sent to the pane, in order.

@@ -72,7 +72,8 @@ pub async fn run_in_repo(
     host: &str,
     script: &str,
 ) -> Result<std::process::Output, IpcError> {
-    crate::ssh::run_shell(
+    // An unreached host is `E_SSH`, not `E_REPO` with ssh's line (w18-4).
+    crate::ssh::run_shell_reached(
         ssh.as_ref(),
         host,
         script,

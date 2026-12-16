@@ -41,8 +41,11 @@ pub async fn session_folder(
     host_alias: &str,
     tmux_name: &str,
 ) -> Result<String, IpcError> {
+    // An unreached host is `E_SSH`; a lookup the host answered and failed
+    // is not (reviews w18-4, w18-7).
     let out =
-        crate::ssh::run_shell(ssh, host_alias, &folder_script(tmux_name), LOOKUP_TIMEOUT).await?;
+        crate::ssh::run_shell_reached(ssh, host_alias, &folder_script(tmux_name), LOOKUP_TIMEOUT)
+            .await?;
     if out.status.code() == Some(NO_FOLDER_EXIT) {
         return Err(IpcError::new(
             codes::E_NOTFOUND,
@@ -52,7 +55,7 @@ pub async fn session_folder(
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(IpcError::new(
-            codes::E_SSH,
+            codes::E_SHELL,
             format!(
                 "could not find {tmux_name}'s folder on {host_alias}: {}",
                 err.trim()
