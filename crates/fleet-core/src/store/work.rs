@@ -2069,6 +2069,26 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// The confirmed `work` links with a PR that ended at or after `since`,
+    /// newest first, `limit` of them after skipping `offset`: Today's
+    /// Shipped (review w37-4), filtered in SQL so the cut is not spent on
+    /// worker, reviewer or PR-less links.
+    pub fn recent_shipped_work_links(
+        &self,
+        since: i64,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<WorkLinkRow>, IpcError> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {LINK_COLUMNS} FROM work_links \
+             WHERE ended_at IS NOT NULL AND ended_at >= ?1 AND state = 'confirmed' \
+               AND role = 'work' AND snap_pr_url IS NOT NULL \
+             ORDER BY ended_at DESC, id DESC LIMIT ?2 OFFSET ?3"
+        ))?;
+        let rows = stmt.query_map(rusqlite::params![since, limit, offset], map_link)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// session id → its primary work, for every live session that has one.
     ///
     /// `kind` is unconditional (native item status task 4, fix round 1):
@@ -2444,6 +2464,35 @@ mod tests {
             .unwrap()
             .is_empty());
         assert_eq!(s.recent_ended_work_links(0, 1).unwrap().len(), 1);
+    }
+
+    /// Review w37-4: Shipped reads only work links with a PR, so the cut
+    /// is not spent on the others; pages carry on with `offset`.
+    #[test]
+    fn shipped_links_are_filtered_before_the_cut() {
+        let s = Store::open_in_memory().unwrap();
+        let ids: Vec<i64> = (0..4).map(|i| seed(&s, &format!("s{i}"))).collect();
+        for (i, sid) in ids.iter().enumerate() {
+            s.link_session_work(*sid, WorkTarget::Key(&format!("ABC-{i}")), "manual")
+                .unwrap();
+        }
+        for sid in &ids {
+            s.delete_session(*sid).unwrap();
+        }
+        s.conn
+            .execute(
+                "UPDATE work_links SET snap_pr_url = 'https://github.com/o/r/pull/1' \
+                 WHERE ref_key IN ('ABC-0', 'ABC-2')",
+                [],
+            )
+            .unwrap();
+        let first = s.recent_shipped_work_links(0, 1, 0).unwrap();
+        assert_eq!(first.len(), 1);
+        assert!(first[0].snap_pr_url.is_some());
+        let second = s.recent_shipped_work_links(0, 1, 1).unwrap();
+        assert_eq!(second.len(), 1);
+        assert_ne!(second[0].id, first[0].id);
+        assert!(s.recent_shipped_work_links(0, 1, 2).unwrap().is_empty());
     }
 
     #[test]

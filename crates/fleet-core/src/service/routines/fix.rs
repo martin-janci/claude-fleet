@@ -18,6 +18,9 @@ pub const E_RUN_BUDGET: &str = "E_RUN_BUDGET";
 pub const E_RUN_TIME_CAP: &str = "E_RUN_TIME_CAP";
 /// No turn finished in `tick::RUN_STALE_SECS`.
 pub const E_RUN_STALE: &str = "E_RUN_STALE";
+/// Still at its turn after `tick::RUN_STALE_HARD_SECS` (review w27-5): a
+/// cap like the time cap, which a retry cannot fix, so it is not retried.
+pub const E_RUN_STALE_HARD: &str = "E_RUN_STALE_HARD";
 /// No turn finished in `tick::RUN_STALE_SECS` because its session waits
 /// at a question for a person (review w85-1); its turn is left open.
 pub const E_RUN_WAITING: &str = "E_RUN_WAITING";
@@ -31,6 +34,9 @@ pub const E_TURN_RATE_LIMIT: &str = "E_TURN_RATE_LIMIT";
 pub const E_SESSION_LOST: &str = "E_SESSION_LOST";
 /// The run's session was removed before its turn finished.
 pub const E_SESSION_REMOVED: &str = "E_SESSION_REMOVED";
+/// The run's session was killed (a person's Kill, review w27-1): a stop,
+/// not a fault, and never retried.
+pub const E_RUN_KILLED: &str = "E_RUN_KILLED";
 /// The run started no session.
 pub const E_NO_SESSION: &str = "E_NO_SESSION";
 /// The session started but its prompt was not queued.
@@ -104,12 +110,15 @@ pub fn fix(r: &RoutineRow, run: &RoutineRunRow) -> Option<RunFix> {
         | codes::E_REPAIR_REQUIRED => (format!("Repair the project on {host}"), "host"),
         E_RUN_BUDGET => ("Raise its run budget".to_string(), "edit"),
         E_RUN_TIME_CAP => ("Raise its time cap".to_string(), "edit"),
+        E_RUN_STALE_HARD => ("Open its session".to_string(), "session"),
         E_RUN_STALE | E_TURN_FAILED | E_PROMPT_NOT_DELIVERED => {
             ("Open its session".to_string(), "session")
         }
         E_RUN_WAITING => ("Answer its question".to_string(), "session"),
         E_SESSION_LOST => ("Restore its session".to_string(), "session"),
-        E_SESSION_REMOVED | E_PROMPT_NOT_QUEUED => ("Run it again".to_string(), "retry"),
+        E_SESSION_REMOVED | E_PROMPT_NOT_QUEUED | E_RUN_KILLED => {
+            ("Run it again".to_string(), "retry")
+        }
         _ => ("Check the routine".to_string(), "edit"),
     };
     Some(RunFix {

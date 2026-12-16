@@ -476,7 +476,12 @@ impl Store {
             [mission_id],
             |r| r.get(0),
         )?;
-        if open >= CARDS_OPEN_CAP {
+        // The loop's own asks and brakes are never refused at the cap
+        // (review w28-3): bounded by items, reasons and attempts, and a
+        // refused one stalled the tick or left a braked mission paused
+        // with no card.
+        let loop_ask = c.source == "loop" && c.kind == "ask";
+        if open >= CARDS_OPEN_CAP && !loop_ask {
             return Err(IpcError::new(
                 codes::E_LIMIT,
                 format!("the mission holds {CARDS_OPEN_CAP} open cards; decide some first"),

@@ -3489,8 +3489,8 @@ fn finished_local_work_is_suggested_for_closing() {
         needs_you: true,
         ..plain.clone()
     };
-    assert!(sort_key(t, &org_names, None) < sort_key(&plain, &org_names, None));
-    assert!(sort_key(&needs, &org_names, None) < sort_key(t, &org_names, None));
+    assert!(sort_key(t, &org_names, None, false) < sort_key(&plain, &org_names, None, false));
+    assert!(sort_key(&needs, &org_names, None, false) < sort_key(t, &org_names, None, false));
     // Off the wire unless set, so an older client's fixtures still hold.
     let wire = serde_json::to_value(&plain).unwrap();
     assert!(wire.get("close_suggested").is_none(), "{wire}");
@@ -3510,7 +3510,7 @@ fn sort_by_priority_puts_urgent_first_and_none_last() {
         last_activity_at: Some(at),
         ..t.clone()
     };
-    let key = |task: &WorkTask| sort_key(task, &org_names, Some("priority"));
+    let key = |task: &WorkTask| sort_key(task, &org_names, Some("priority"), false);
     let urgent = with(Some("urgent"), 10);
     let high_new = with(Some("high"), 30);
     let high_old = with(Some("high"), 20);
@@ -3607,4 +3607,47 @@ fn archived_only_lists_archived_tasks_alone() {
         assert_eq!(p.archived_hidden, 0);
         assert_eq!(p.groups.iter().map(|g| g.count).sum::<u32>(), 1);
     }
+}
+
+/// Review w37-1: `flat` cuts the page by its sort alone, not first by
+/// organisation, and `done_since` leaves old done tasks out of the page.
+#[test]
+fn a_flat_page_ignores_the_org_order_and_done_since_drops_old_done_tasks() {
+    let w = world();
+    {
+        let s = w.st.lock().unwrap();
+        s.create_local_work_item(Some("LOC-1"), "a local task")
+            .unwrap();
+    }
+    let by_title = |flat| WorkTreeFilters {
+        sort: Some("title".into()),
+        flat,
+        ..Default::default()
+    };
+    let first = |f| page(&w, &OrgScope::All, f).tasks[0].title.clone();
+    assert_ne!(first(by_title(None)), "a local task", "Acme's first");
+    assert_eq!(first(by_title(Some(true))), "a local task");
+
+    done_item(&w, "9", "TK-9");
+    let with = |done_since| WorkTreeFilters {
+        done_since,
+        ..Default::default()
+    };
+    assert!(keys(&page(&w, &OrgScope::All, with(None))).contains(&"TK-9".to_string()));
+    let p = page(
+        &w,
+        &OrgScope::All,
+        with(Some(crate::store::now_unix() + 3_600)),
+    );
+    assert!(!keys(&p).contains(&"TK-9".to_string()), "{:?}", keys(&p));
+    assert!(keys(&p).contains(&"TK-1".to_string()), "open tasks stay");
+    let p = page(
+        &w,
+        &OrgScope::All,
+        with(Some(crate::store::now_unix() - 7 * 86_400)),
+    );
+    assert!(
+        keys(&p).contains(&"TK-9".to_string()),
+        "a recent done task stays"
+    );
 }

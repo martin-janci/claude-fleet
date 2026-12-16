@@ -318,6 +318,27 @@ fn the_task_budget_stops_new_runs_with_one_ask() {
     assert_eq!(kinds(&s), vec!["ask:0"]);
 }
 
+/// Review w28-4: with the budget spent, a failed item with retries left
+/// gets the budget ask too, not silence.
+#[test]
+fn the_task_budget_asks_for_a_failed_item_with_retries_left() {
+    let m = mission(MissionPolicy {
+        max_tasks: 1,
+        max_retries: 2,
+        ..Default::default()
+    });
+    let items = [item(10, "todo"), item(11, "todo"), item(12, "todo")];
+    let used = HashMap::from([(11, vec![task(1, "implement", "failed", Some("boom"))])]);
+    let s = plan(
+        &m,
+        vec![node(10, "waiting"), node(11, "failed"), node(12, "done")],
+        &items,
+        used,
+        0,
+    );
+    assert_eq!(kinds(&s), vec!["ask:0"]);
+}
+
 #[test]
 fn a_marker_without_a_report_is_a_failed_attempt() {
     let t = bare(1, "implement");

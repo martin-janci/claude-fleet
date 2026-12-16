@@ -109,9 +109,13 @@ fn map_comment(r: &rusqlite::Row<'_>) -> rusqlite::Result<CommentRow> {
         created_at: r.get(5)?,
         mine: false,
         tracker_post: match state {
+            // The drain's in-flight marker is no error (review w29-6): it
+            // read "retrying: sending".
             Some(state) => Some(TrackerPost {
                 state,
-                error: r.get(7)?,
+                error: r
+                    .get::<_, Option<String>>(7)?
+                    .filter(|e| e != super::tracker_writes::WRITE_SENDING),
                 url: r.get(8)?,
             }),
             None => None,

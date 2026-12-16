@@ -262,7 +262,9 @@ pub fn promotion_view(
             // try says why it is still trying (w07-3).
             error: (w.state == "failed" || w.attempts > 0)
                 .then_some(w.last_error)
-                .flatten(),
+                .flatten()
+                // The drain's in-flight marker is no reason (review w29-6).
+                .filter(|e| e != crate::store::WRITE_SENDING),
             state: w.state,
         }))
 }
@@ -270,6 +272,32 @@ pub fn promotion_view(
 /// Both orgs known and different.
 fn crosses(a: Option<i64>, b: Option<i64>) -> bool {
     matches!((a, b), (Some(a), Some(b)) if a != b)
+}
+
+/// PURE: the task's own fields the create does not send (its due date,
+/// priority, labels, estimate, assignees), as lines for the description, or
+/// `None` when it has none. The task becomes the ticket and the read-back
+/// writes the tracker's (empty) fields over them (review w29-1): written
+/// into the ticket, they are not lost without a word.
+pub(crate) fn fleet_fields(item: &WorkItemRow) -> Option<String> {
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(d) = item.due_at.as_deref().filter(|d| !d.is_empty()) {
+        lines.push(format!("Due: {d}"));
+    }
+    if let Some(p) = item.priority.as_deref().filter(|p| !p.is_empty()) {
+        lines.push(format!("Priority: {p}"));
+    }
+    if !item.labels.is_empty() {
+        lines.push(format!("Labels: {}", item.labels.join(", ")));
+    }
+    if let Some(e) = item.estimate {
+        let unit = item.estimate_unit.as_deref().unwrap_or("points");
+        lines.push(format!("Estimate: {} {unit}", e.0));
+    }
+    if !item.assignees.is_empty() {
+        lines.push(format!("Assignees: {}", item.assignees.join(", ")));
+    }
+    (!lines.is_empty()).then(|| format!("From fleet:\n{}", lines.join("\n")))
 }
 
 /// `work_link { action: promote, item_id, tracker_id?, container? }`: queue
@@ -455,11 +483,15 @@ pub fn promote(
     }
     let signature = fleet_signature(&s, person)?;
     let notes = item.notes.as_deref().map(str::trim).unwrap_or_default();
-    let body = if notes.is_empty() {
-        signature
-    } else {
-        format!("{notes}\n\n{signature}")
-    };
+    let mut parts: Vec<String> = Vec::new();
+    if !notes.is_empty() {
+        parts.push(notes.to_string());
+    }
+    if let Some(kept) = fleet_fields(&item) {
+        parts.push(kept);
+    }
+    parts.push(signature);
+    let body = parts.join("\n\n");
     let url = crate::store::item_write_url(id);
     let queued = s.enqueue_promotion(&NewTrackerWrite {
         tracker_id: t.id,

@@ -513,22 +513,56 @@ pub fn summarize_checks(checks: &[serde_json::Value]) -> CheckSummary {
 /// (the rollup does not say which event). Both are kept, so a red `push`
 /// run is not hidden by the green `pull_request` one that started a second
 /// later (review w08-7).
+///
+/// A re-run keeps its workflow run's id in `detailsUrl`
+/// (`…/actions/runs/<id>/job/<job>`), so an entry of the same run id is
+/// that run's later attempt whatever the timing (review w22-1). Without
+/// one, the timing rule picks among the kept runs: a failed one first (a
+/// re-run is almost always of a failed run), else the one that ended last
+/// (w30-2). A run still going is never superseded by a start comparison,
+/// and gh's zero time (`0001-01-01T00:00:00Z`, an unset Go time) reads as
+/// no time (w30-1).
 pub fn latest_checks(checks: &[serde_json::Value]) -> Vec<&serde_json::Value> {
     let text = |c: &serde_json::Value, k: &str| -> String {
         c.get(k)
             .and_then(|x| x.as_str())
+            .filter(|x| !x.starts_with("0001-"))
             .unwrap_or_default()
             .to_string()
+    };
+    let run_id = |c: &serde_json::Value| -> Option<String> {
+        let url = c.get("detailsUrl")?.as_str()?;
+        let rest = &url[url.find("/actions/runs/")? + "/actions/runs/".len()..];
+        let id: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+        Some(id).filter(|id| !id.is_empty())
+    };
+    let going = |c: &serde_json::Value| {
+        c.get("status")
+            .and_then(|x| x.as_str())
+            .is_some_and(|s| !s.eq_ignore_ascii_case("COMPLETED"))
     };
     let mut out: Vec<&serde_json::Value> = Vec::with_capacity(checks.len());
     let mut at: std::collections::HashMap<(String, String), Vec<usize>> =
         std::collections::HashMap::new();
+    // Whether `new` started later than `old` (an attempt of one run).
+    let newer = |new: &serde_json::Value, old: &serde_json::Value| {
+        (text(new, "startedAt"), text(new, "completedAt"))
+            > (text(old, "startedAt"), text(old, "completedAt"))
+    };
     // Whether `new` is a later attempt of `old`: it started once `old` had
     // ended. Without `old`'s end the newer start wins, as before.
     let reruns = |new: &serde_json::Value, old: &serde_json::Value| {
+        if let (Some(a), Some(b)) = (run_id(new), run_id(old)) {
+            if a == b {
+                return newer(new, old);
+            }
+        }
+        if going(old) {
+            return false;
+        }
         let (started, ended) = (text(new, "startedAt"), text(old, "completedAt"));
         if ended.is_empty() || started.is_empty() {
-            (started, text(new, "completedAt")) > (text(old, "startedAt"), ended)
+            newer(new, old)
         } else {
             started >= ended
         }
@@ -543,9 +577,27 @@ pub fn latest_checks(checks: &[serde_json::Value]) -> Vec<&serde_json::Value> {
         }
         let key = (name, text(c, "workflowName"));
         let kept = at.entry(key).or_default();
-        if let Some(&i) = kept.iter().find(|&&i| reruns(c, out[i])) {
+        let id = run_id(c);
+        let same_run = kept
+            .iter()
+            .copied()
+            .find(|&i| id.is_some() && run_id(out[i]) == id);
+        let replace = match same_run {
+            Some(i) => newer(c, out[i]).then_some(i),
+            None => kept
+                .iter()
+                .copied()
+                .filter(|&i| reruns(c, out[i]))
+                .max_by_key(|&i| {
+                    (
+                        classify_check(out[i]) != CheckState::Passing,
+                        text(out[i], "completedAt"),
+                    )
+                }),
+        };
+        if let Some(i) = replace {
             out[i] = c;
-        } else if !kept.iter().any(|&i| reruns(out[i], c) || out[i] == c) {
+        } else if same_run.is_none() && !kept.iter().any(|&i| reruns(out[i], c) || out[i] == c) {
             // Neither an attempt of a kept run nor superseded by one: the
             // first of its key, or a run that overlapped the kept ones.
             kept.push(out.len());
@@ -882,6 +934,53 @@ mod tests {
             "SUCCESS",
         ));
         assert_eq!(reduce_ci_status(&rerun).as_deref(), Some("passing"));
+
+        // Review w22-1 / w30-2: the re-run replaces the run it re-ran, the
+        // failed one, whichever of the two overlapping runs is listed first.
+        let green = timed("2026-12-08T10:00:00Z", "2026-12-08T10:05:00Z", "SUCCESS");
+        let red = timed("2026-12-08T10:00:01Z", "2026-12-08T10:05:02Z", "FAILURE");
+        let again = timed("2026-12-08T10:30:00Z", "2026-12-08T10:35:00Z", "SUCCESS");
+        for order in [
+            [green.clone(), red.clone(), again.clone()],
+            [red.clone(), green.clone(), again.clone()],
+        ] {
+            assert_eq!(reduce_ci_status(&order).as_deref(), Some("passing"));
+            assert_eq!(latest_checks(&order).len(), 2);
+        }
+        // With run ids in `detailsUrl`, the attempt of the same run wins.
+        let with_run = |mut v: serde_json::Value, run: u64| {
+            v["detailsUrl"] = serde_json::json!(format!(
+                "https://github.com/o/r/actions/runs/{run}/job/{}",
+                run * 10
+            ));
+            v
+        };
+        let ids = [
+            with_run(red.clone(), 2),
+            with_run(green.clone(), 1),
+            with_run(again.clone(), 2),
+        ];
+        assert_eq!(reduce_ci_status(&ids).as_deref(), Some("passing"));
+        assert_eq!(latest_checks(&ids).len(), 2);
+
+        // Review w30-1: gh sends an unset time as Go's zero time. A run still
+        // going is not hidden by the other event's run that finished green.
+        let zero = "0001-01-01T00:00:00Z";
+        let running = serde_json::json!({ "name": "test", "workflowName": "CI",
+            "status": "IN_PROGRESS", "conclusion": "", "startedAt": "2026-12-08T10:00:00Z",
+            "completedAt": zero });
+        let done = timed("2026-12-08T10:00:01Z", "2026-12-08T10:04:00Z", "SUCCESS");
+        for order in [
+            [running.clone(), done.clone()],
+            [done.clone(), running.clone()],
+        ] {
+            assert_eq!(reduce_ci_status(&order).as_deref(), Some("pending"));
+        }
+        // A queued re-run (zero start) of a failed run is not hidden by it.
+        let queued = serde_json::json!({ "name": "test", "workflowName": "CI",
+            "status": "QUEUED", "conclusion": "", "startedAt": zero, "completedAt": zero });
+        let failed = timed("2026-12-08T10:00:00Z", "2026-12-08T10:05:00Z", "FAILURE");
+        assert_eq!(latest_checks(&[failed, queued]).len(), 2);
     }
 
     #[test]

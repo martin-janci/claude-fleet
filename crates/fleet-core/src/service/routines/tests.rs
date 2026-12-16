@@ -793,7 +793,7 @@ async fn a_stale_run_stays_open_while_its_session_works() {
     tick_once(&f.deps, at).await;
     let failed = state(run);
     assert_eq!(failed.state, "failed", "past the ceiling: {failed:?}");
-    assert_eq!(failed.error_code.as_deref(), Some(fix::E_RUN_STALE));
+    assert_eq!(failed.error_code.as_deref(), Some(fix::E_RUN_STALE_HARD));
     assert_eq!(
         failed.reason.as_deref(),
         Some("it was still at its turn after 24 hours; its turn was stopped")
@@ -889,7 +889,40 @@ async fn a_finished_runs_idle_session_is_closed_unless_kept() {
     // Not yet idle long enough.
     tick_once(&f.deps, OCT8 + 300 + RUN_SESSION_IDLE_SECS - 60).await;
     assert!(f.fake.closed.lock().unwrap().is_empty());
+    // Review w27-4: a session at a question waits for its person.
+    let set_status = |st: &str| {
+        lock(&f.store)
+            .unwrap()
+            .conn_ref()
+            .execute(
+                "UPDATE sessions SET claude_status = ?1 WHERE id = ?2",
+                rusqlite::params![st, sids[4].0],
+            )
+            .unwrap();
+    };
+    set_status("blocked");
     tick_once(&f.deps, later).await;
+    assert!(f.fake.closed.lock().unwrap().is_empty(), "blocked is kept");
+    set_status("idle");
+    // Review w35-1: a queued prompt keeps run 4's session too.
+    let queued = lock(&f.store)
+        .unwrap()
+        .insert_deferred_prompt(sids[4].0, "continue with the rest", later)
+        .unwrap();
+    tick_once(&f.deps, later).await;
+    assert!(
+        f.fake.closed.lock().unwrap().is_empty(),
+        "its queued prompt would go with it"
+    );
+    lock(&f.store)
+        .unwrap()
+        .conn_ref()
+        .execute(
+            "UPDATE deferred_prompts SET cancelled_at = ?1 WHERE id = ?2",
+            rusqlite::params![later, queued],
+        )
+        .unwrap();
+    tick_once(&f.deps, later + 20).await;
     let closed: Vec<String> = f
         .fake
         .closed
@@ -1324,6 +1357,47 @@ async fn an_event_routine_fires_on_its_owners_sessions_only() {
     assert_eq!(runs_of(&f, r.id).len(), 1);
 }
 
+/// Review w27-2: what happened while Pause all held does not fire an event
+/// routine on resume; a later event does.
+#[tokio::test]
+async fn an_event_routine_skips_what_happened_while_paused() {
+    let f = fx();
+    let r = new_routine(&f, event_input(&f, "stuck"));
+    let mine = {
+        let s = lock(&f.store).unwrap();
+        let mine = s
+            .upsert_session("mine", "mac", None, None, 1, 1, "running", None)
+            .unwrap();
+        s.claim_if_unclaimed(mine, Some(f.ana)).unwrap();
+        s.set_setting(crate::service::settings::AUTOMATION_PAUSED, "true")
+            .unwrap();
+        mine
+    };
+    event(&f, mine, "stuck");
+    tick_once(&f.deps, OCT8).await;
+    lock(&f.store)
+        .unwrap()
+        .set_setting(crate::service::settings::AUTOMATION_PAUSED, "false")
+        .unwrap();
+    tick_once(&f.deps, OCT8 + 20).await;
+    assert!(
+        runs_of(&f, r.id).is_empty(),
+        "the paused backlog is skipped"
+    );
+    // A stuck within the hour is the same episode: another session's.
+    let other = {
+        let s = lock(&f.store).unwrap();
+        let other = s
+            .upsert_session("other", "mac", None, None, 1, 1, "running", None)
+            .unwrap();
+        s.claim_if_unclaimed(other, Some(f.ana)).unwrap();
+        other
+    };
+    event(&f, other, "stuck");
+    tick_once(&f.deps, OCT8 + 40).await;
+    assert_eq!(runs_of(&f, r.id).len(), 1, "{:?}", verdicts(&f, r.id));
+}
+
 /// Review r16: a pass that finds nothing of its kind still moves the cursor
 /// past the events it skipped, so a rare kind does not rescan the whole
 /// event history on every pass, and a later event of the kind still fires.
@@ -1652,6 +1726,13 @@ fn a_due_fire_survives_a_save_or_turn_on_that_keeps_the_schedule() {
     edited.cron = Some("0 10 * * 1-5".into());
     let moved = save(&f.store, &ana, Some(r.id), &edited).unwrap();
     assert!(moved.next_run_at.unwrap() > 1000);
+    // Review w27-3: a hold days past the schedule's next fire (a limit
+    // hold, a back-off) does not outlive an edit that may answer it.
+    let fresh = moved.next_run_at.unwrap();
+    due_at(&f, r.id, fresh + 30 * 86_400);
+    edited.prompt = "Review my open PRs, newest first.".into();
+    let edit = save(&f.store, &ana, Some(r.id), &edited).unwrap();
+    assert_eq!(edit.next_run_at, Some(fresh), "the hold is dropped");
 }
 
 // Step 8.10: what a run came to.
@@ -2554,6 +2635,50 @@ async fn a_failed_run_is_retried_once_and_never_again() {
     assert_eq!(runs_of(&f, late.id).len(), 1);
 }
 
+/// Review w27-1: killing a run's session is how a person stops a run. The
+/// run closes as killed, not as a lost session, and `retry_once` does not
+/// start it again.
+#[tokio::test]
+async fn a_run_whose_session_was_killed_is_closed_as_killed_and_not_retried() {
+    let f = fx();
+    let r = retrying_routine(&f);
+    let ana = person(&f.store, None, f.ana);
+    let run = run_now(&f.deps, &ana, r.id, OCT8).await.unwrap();
+    let sid = run.session_id.expect("the run started a session");
+    {
+        let s = lock(&f.store).unwrap();
+        super::tick::on_session_killed(&s, sid, OCT8 + 5);
+        s.mark_session_killed(sid, OCT8 + 5).unwrap();
+    }
+    tick_once(&f.deps, OCT8 + 20).await;
+    tick_once(&f.deps, OCT8 + 40).await;
+    let runs = runs_of(&f, r.id);
+    assert_eq!(runs.len(), 1, "no retry of a killed run: {runs:?}");
+    assert_eq!(runs[0].state, "failed");
+    assert_eq!(runs[0].error_code.as_deref(), Some(fix::E_RUN_KILLED));
+    let fx = fix::fix(&r, &runs[0]).unwrap();
+    assert_eq!(fx.action, "retry");
+}
+
+/// Review w27-6: deleting a routine while its run goes leaves the run open
+/// on its session, not failed as "its session was removed".
+#[tokio::test]
+async fn a_deleted_routines_open_run_keeps_its_session() {
+    let f = fx();
+    let r = new_routine(&f, input(&f));
+    let ana = person(&f.store, None, f.ana);
+    let run = run_now(&f.deps, &ana, r.id, OCT8).await.unwrap();
+    assert!(lock(&f.store).unwrap().delete_routine(r.id).unwrap());
+    tick_once(&f.deps, OCT8 + 20).await;
+    let after = lock(&f.store)
+        .unwrap()
+        .get_routine_run(run.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.state, "running", "{after:?}");
+    assert_ne!(after.error_code.as_deref(), Some(fix::E_SESSION_REMOVED));
+}
+
 /// w06-1: the retry window counts from when the run failed, not from its
 /// start, so a run that fails 70 minutes in is still retried. w06-2: a
 /// failure a second run cannot fix (its time cap, its login) is not.
@@ -2583,6 +2708,8 @@ async fn a_run_that_fails_late_is_retried_and_a_capped_one_is_not() {
         fix::E_RUN_TIME_CAP,
         fix::E_TURN_AUTH,
         codes::E_ACCOUNT_FORBIDDEN,
+        fix::E_RUN_STALE_HARD,
+        fix::E_RUN_KILLED,
     ] {
         let r = retrying_routine(&f);
         let run = run_now(&f.deps, &ana, r.id, OCT8 + 5000).await.unwrap();

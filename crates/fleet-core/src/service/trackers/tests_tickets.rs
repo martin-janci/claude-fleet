@@ -671,6 +671,21 @@ fn a_tracker_move_brings_an_archived_ticket_back() {
     s.upsert_tracker_item(tracker, &write("Fix the login", "In Review"))
         .unwrap();
     assert_eq!(archived(), None, "a status move is");
+    // Review w29-3: a sprint that closes is no move; one it is put into is.
+    let sprint = |iteration: Option<&str>, active: bool| TrackerItemWrite {
+        iteration: iteration.map(Into::into),
+        iteration_active: active,
+        ..write("Fix the login", "In Review")
+    };
+    s.upsert_tracker_item(tracker, &sprint(Some("PLAT Sprint 3"), true))
+        .unwrap();
+    assert!(s.set_item_archived(item.id, true).unwrap());
+    s.upsert_tracker_item(tracker, &sprint(None, false))
+        .unwrap();
+    assert!(archived().is_some(), "its sprint closed");
+    s.upsert_tracker_item(tracker, &sprint(Some("PLAT Sprint 4"), true))
+        .unwrap();
+    assert_eq!(archived(), None, "put into a new sprint");
 }
 
 /// The scoping matrix: master and paired clients see everything; host A

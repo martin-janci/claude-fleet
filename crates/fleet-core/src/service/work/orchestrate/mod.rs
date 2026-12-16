@@ -222,6 +222,15 @@ fn steps_for(s: &Store, m: &MissionRow, a: &Autonomy) -> Result<Vec<Step>, IpcEr
 /// an `ask` there, never a retry, so asking "would the tick retry it"
 /// refused every retry the planner is called for (review w08-1).
 fn loop_may_run(s: &Store, m: &MissionRow, item: i64) -> Result<(), IpcError> {
+    // The attempt budget first, in `apply_step`'s words: the plan below
+    // drops every run once it is spent, and the refusal then named causes
+    // that were not true (review w28-4).
+    if s.mission_task_counts(m.id)?.total >= m.policy.max_tasks as i64 {
+        return Err(IpcError::new(
+            codes::E_LIMIT,
+            format!("the mission used its {} attempts", m.policy.max_tasks),
+        ));
+    }
     let a = autonomy(s, m, now_unix())?;
     let planned = plan_mission(s, m, &a, false, Some(item))?
         .0
@@ -638,7 +647,7 @@ pub async fn apply_step(
                     kind: "ask".into(),
                     item_id: step.item_id,
                     role: None,
-                    reason: format!("The loop cannot start {}: {why}", step.kind),
+                    reason: format!("{CANNOT_START}{}: {why}", step.kind),
                     context: None,
                     auto: false,
                 },
@@ -857,10 +866,21 @@ async fn apply_step_inner(
     }
 }
 
-/// The card an `ask` step raises: one per item and reason, however often
-/// the loop sees it.
+/// The card an `ask` step raises: one per item, reason and attempt, however
+/// often the loop sees it. Keyed by the item's newest attempt (review
+/// w28-1): the same words after a person's answer and a new attempt that
+/// failed the same way still need a person, as a brake does (w05-1). A card
+/// still open for the same item and words already asks it.
 fn ask_card(s: &Store, m: i64, step: &Step) -> Result<Option<CardRow>, IpcError> {
-    ask_card_as(s, m, step, &ask_decision(step))
+    let base = ask_decision(step);
+    let Some(item) = step.item_id else {
+        return ask_card_as(s, m, step, &base);
+    };
+    if s.open_card_with_decision_prefix(m, &base)? {
+        return Ok(None);
+    }
+    let attempt = s.tasks_for_item(item)?.first().map_or(0, |t| t.id);
+    ask_card_as(s, m, step, &format!("{base}:{attempt}"))
 }
 
 /// The decision id an ask carries: the same words on the same item make the
@@ -870,6 +890,57 @@ fn ask_decision(step: &Step) -> String {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     step.reason.hash(&mut h);
     format!("loop:ask:{}:{:x}", step.item_id.unwrap_or(0), h.finish())
+}
+
+/// The words that start an ask the loop raises when it cannot apply a
+/// step (`apply_step`'s refusal): not one of the plan's, so never stale.
+const CANNOT_START: &str = "The loop cannot start ";
+
+/// Close as `stale` each open item ask of the loop the current plan no
+/// longer holds (review w28-2): a retry the loop applied for the planner,
+/// or a person's Retry or Hold, answered it, and left open it kept the
+/// mission "waiting on a question" for good. Brake cards (item 0) and the
+/// loop's refusals are left alone. Best-effort.
+fn close_stale_asks(s: &Store, m: i64, steps: &[Step]) {
+    let asked: Vec<String> = steps
+        .iter()
+        .filter(|st| st.kind == "ask" && st.item_id.is_some())
+        .map(ask_decision)
+        .collect();
+    let cards = match s.mission_cards(m, 200) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::debug!(mission = m, error = %e.message, "[orchestrate] cards not read");
+            return;
+        }
+    };
+    for c in cards.iter().filter(|c| {
+        c.state == "open"
+            && c.source == "loop"
+            && c.kind == "ask"
+            && c.work_item_id.is_some()
+            && c.decision_id.starts_with("loop:ask:")
+    }) {
+        let question = c
+            .payload
+            .as_ref()
+            .and_then(|p| p.get("question"))
+            .and_then(|q| q.as_str())
+            .unwrap_or_default();
+        if question.starts_with(CANNOT_START) {
+            continue;
+        }
+        let held = asked
+            .iter()
+            .any(|b| c.decision_id == *b || c.decision_id.starts_with(&format!("{b}:")));
+        if !held {
+            if let Err(e) =
+                s.decide_card(c.id, "stale", "loop", Some("its question no longer holds"))
+            {
+                tracing::debug!(card = c.id, error = %e.message, "[orchestrate] stale card not closed");
+            }
+        }
+    }
 }
 
 fn ask_card_as(
@@ -2730,8 +2801,13 @@ pub async fn tick_mission(deps: &Deps, id: i64, now: i64) -> Result<(), IpcError
         }
         let (mut steps, mut causes) = steps_and_waits(&s, &m, &a)?;
         for st in steps.iter().filter(|st| st.kind == "ask") {
-            ask_card(&s, id, st)?;
+            // Best-effort, as `grant` does (review w28-3): a card that
+            // cannot be written must not stop the runs and closes below.
+            if let Err(e) = ask_card(&s, id, st) {
+                tracing::warn!(mission = id, error = %e.message, "[orchestrate] ask card not raised");
+            }
         }
+        close_stale_asks(&s, id, &steps);
         if a.effective >= AUTO_LEVEL {
             let before = waits::impl_items(&steps);
             hold_runs_over_limit(&s, &m, a.grant.as_ref(), &mut steps, now)?;

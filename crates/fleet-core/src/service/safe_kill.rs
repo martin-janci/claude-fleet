@@ -117,6 +117,12 @@ pub struct SafeKillInspection {
     /// commits. When true, the UI can skip the Claude prompt entirely and
     /// just remove + kill.
     pub safe_to_remove: bool,
+    /// The session's PR is merged and the worktree's HEAD is the PR's head
+    /// commit (review w30-7): its work is on the base branch even when
+    /// the remote branch was deleted and pruned (no upstream). Then
+    /// `unpushed_commits` is 0 and a clean tree is `safe_to_remove`.
+    #[serde(default)]
+    pub merged: bool,
     /// If we couldn't inspect (path missing, git error), this is the message
     /// to surface. Frontend should fall back to the Claude prompt flow when
     /// set.
@@ -167,8 +173,10 @@ pub fn build_safe_kill_prompt_for(nonce: &str, merged_pr: Option<&str>) -> Strin
         Some(url) => format!(
             " This branch's pull request {url} is already merged: work that is in it is \
              preserved. Do not push this branch again and do not open another pull request for \
-             it; leave untracked build or local files (such as `.env.local`) alone. Only work \
-             that is NOT in the merged pull request still has to be preserved, on a new branch."
+             it. fleet removes only a clean worktree: delete untracked files that are not work \
+             (build output, local copies such as `.env.local`); if any must be kept, reply \
+             FAILED and name them. Only work that is NOT in the merged pull request still has to \
+             be preserved, on a new branch."
         ),
         None => String::new(),
     };
@@ -342,13 +350,7 @@ pub async fn safe_kill_session(
         s.set_safe_kill_requested(row.id, &nonce, now_secs())?;
         // Best-effort timeline entry.
         let _ = s.insert_session_event(row.id, "safe_kill_requested", Some(&nonce));
-        // Its PR, when fleet has seen it merged (review w20-1).
-        let merged_pr = row.pr_url.clone().filter(|url| {
-            s.pull_request_by_url(url)
-                .ok()
-                .flatten()
-                .is_some_and(|pr| pr.state == "MERGED")
-        });
+        let merged_pr = merged_pr_of(&s, &row);
         (row, nonce, merged_pr)
     };
     let session_id = row.id;
@@ -391,6 +393,17 @@ pub async fn safe_kill_session(
     })
 }
 
+/// The session's PR, when fleet has seen it merged (review w20-1): the
+/// safe-kill prompt then asks for no second push or PR.
+fn merged_pr_of(s: &Store, row: &SessionRow) -> Option<String> {
+    row.pr_url.clone().filter(|url| {
+        s.pull_request_by_url(url)
+            .ok()
+            .flatten()
+            .is_some_and(|pr| pr.state == "MERGED")
+    })
+}
+
 /// The inspection script for the worktree at `wt`. A `git status` that
 /// fails (a corrupt index, a git too old for an option) exits non-zero
 /// rather than printing an empty dirty list: empty read as "clean", and a
@@ -406,6 +419,7 @@ fn inspect_script(wt: &str) -> String {
     //   2. current branch name
     //   3. upstream (origin/<branch>) or empty
     //   4. ahead count (HEAD ahead of upstream) or "-1" when unknown
+    //   5. HEAD's commit (review w30-7)
     // Separator `\x1e` (RS) is illegal in branch names and unlikely in paths.
     format!(
         r#"set +e
@@ -426,7 +440,8 @@ if [ -n "$upstream" ]; then
 else
   ahead=-1
 fi
-printf '\n%s\n%s\x1e%s\x1e%s\x1e%s' {marker} "$porcelain" "$branch" "$upstream" "$ahead"
+head=$(git -C "$wt" rev-parse HEAD 2>/dev/null)
+printf '\n%s\n%s\x1e%s\x1e%s\x1e%s\x1e%s' {marker} "$porcelain" "$branch" "$upstream" "$ahead" "$head"
 "#,
         marker = quote(OUT_MARKER),
     )
@@ -451,20 +466,31 @@ fn after_marker(stdout: &[u8]) -> std::borrow::Cow<'_, str> {
     String::from_utf8_lossy(crate::service::move_session::carry::payload(stdout).unwrap_or(stdout))
 }
 
-/// The four sections of [`inspect_script`]'s output: porcelain, branch,
-/// upstream, ahead count.
-fn parse_inspect(stdout: &[u8]) -> (Vec<DirtyFile>, Option<String>, Option<String>, i32) {
+/// The sections of [`inspect_script`]'s output: porcelain, branch,
+/// upstream, ahead count, HEAD's commit (absent from an older script).
+#[allow(clippy::type_complexity)]
+fn parse_inspect(
+    stdout: &[u8],
+) -> (
+    Vec<DirtyFile>,
+    Option<String>,
+    Option<String>,
+    i32,
+    Option<String>,
+) {
     let body = after_marker(stdout);
     let mut parts = body.split('\x1e');
     let porcelain = parts.next().unwrap_or("");
     let branch_raw = parts.next().unwrap_or("").trim();
     let upstream_raw = parts.next().unwrap_or("").trim();
     let ahead_raw = parts.next().unwrap_or("-1").trim();
+    let head_raw = parts.next().unwrap_or("").trim();
     (
         parse_porcelain(porcelain),
         (!branch_raw.is_empty()).then(|| branch_raw.to_string()),
         (!upstream_raw.is_empty()).then(|| upstream_raw.to_string()),
         ahead_raw.parse::<i32>().unwrap_or(-1),
+        (!head_raw.is_empty()).then(|| head_raw.to_string()),
     )
 }
 
@@ -479,7 +505,7 @@ pub async fn inspect_safe_kill(
     crate::validate::host_alias(&args.host_alias)?;
     crate::validate::tmux_name_addressable(&args.tmux_name)?;
 
-    let (worktree_path, _project_base) = {
+    let (worktree_path, _project_base, merged_head) = {
         let s = lock(store)?;
         let row = s
             .get_session(&args.tmux_name, &args.host_alias)?
@@ -500,7 +526,13 @@ pub async fn inspect_safe_kill(
             Some(pid) => s.project_base_path(pid)?,
             None => None,
         };
-        (wt, base)
+        // The PR's head commit, once it is merged (review w30-7).
+        let merged_head = row
+            .pr_evidence
+            .as_ref()
+            .filter(|e| e.state.as_deref() == Some("MERGED"))
+            .and_then(|e| e.head_oid.clone());
+        (wt, base, merged_head)
     };
 
     let Some(wt) = worktree_path else {
@@ -514,6 +546,7 @@ pub async fn inspect_safe_kill(
             dirty_files: Vec::new(),
             unpushed_commits: -1,
             safe_to_remove: false,
+            merged: false,
             error: None,
         });
     };
@@ -530,6 +563,7 @@ pub async fn inspect_safe_kill(
             dirty_files: Vec::new(),
             unpushed_commits: -1,
             safe_to_remove: false,
+            merged: false,
             error: Some(format!(
                 "git inspect failed: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
@@ -537,9 +571,14 @@ pub async fn inspect_safe_kill(
         });
     }
 
-    let (dirty_files, branch, upstream, unpushed_commits) = parse_inspect(&out.stdout);
+    let (dirty_files, branch, upstream, mut unpushed_commits, head) = parse_inspect(&out.stdout);
+    let merged = merged_at_head(merged_head.as_deref(), head.as_deref());
+    if merged {
+        unpushed_commits = 0;
+    }
 
-    let safe_to_remove = dirty_files.is_empty() && upstream.is_some() && unpushed_commits == 0;
+    let safe_to_remove =
+        dirty_files.is_empty() && (upstream.is_some() || merged) && unpushed_commits == 0;
 
     Ok(SafeKillInspection {
         has_worktree: true,
@@ -549,8 +588,18 @@ pub async fn inspect_safe_kill(
         dirty_files,
         unpushed_commits,
         safe_to_remove,
+        merged,
         error: None,
     })
+}
+
+/// PURE: whether the worktree's `head` is the merged PR's head commit
+/// (`merged_head`, lower case); a short or missing sha is no match.
+fn merged_at_head(merged_head: Option<&str>, head: Option<&str>) -> bool {
+    match (merged_head, head) {
+        (Some(m), Some(h)) => m.len() >= 7 && m.eq_ignore_ascii_case(h),
+        _ => false,
+    }
 }
 
 /// Parse `git status --porcelain=v1` output. Each line is `XY␣path` where XY
@@ -1315,7 +1364,7 @@ mod tests {
         };
         let out = with_banner(inspect_script(&wt.to_string_lossy()));
         assert!(out.status.success(), "{out:?}");
-        let (dirty, _branch, upstream, ahead) = parse_inspect(&out.stdout);
+        let (dirty, _branch, upstream, ahead, _head) = parse_inspect(&out.stdout);
         assert!(dirty.is_empty(), "{dirty:?}");
         assert_eq!((upstream, ahead), (None, -1));
 
@@ -1357,12 +1406,70 @@ mod tests {
         assert!(p.contains(url), "{p}");
         assert!(p.contains("already merged"), "{p}");
         assert!(p.contains("do not open another pull request"), "{p}");
+        // Review w30-3: fleet removes only a clean tree, so the prompt does
+        // not tell Claude to leave untracked files where they are.
+        assert!(p.contains("fleet removes only a clean worktree"), "{p}");
+        assert!(!p.contains("alone"), "{p}");
         assert!(p.contains("SAFE_REMOVE_READY_deadbeef"));
         assert_eq!(
             build_safe_kill_prompt_for("deadbeef", None),
             build_safe_kill_prompt("deadbeef")
         );
         assert!(!build_safe_kill_prompt("deadbeef").contains("already merged"));
+    }
+
+    /// Review w30-7: a merged PR whose head is the worktree's HEAD counts
+    /// as pushed, whatever its pruned upstream says.
+    #[test]
+    fn a_merged_prs_head_counts_as_pushed() {
+        let sha = "621183b14fe358fc587e2d7b8401f3830244506f";
+        assert!(merged_at_head(Some(sha), Some(&sha.to_uppercase())));
+        assert!(!merged_at_head(Some(sha), Some("0000000")));
+        assert!(!merged_at_head(None, Some(sha)));
+        assert!(!merged_at_head(Some(sha), None));
+        assert!(!merged_at_head(Some(""), Some("")));
+        let body = format!("\n{OUT_MARKER}\n\x1emain\x1e\x1e-1\x1e{sha}\n");
+        let (dirty, _, upstream, ahead, head) = parse_inspect(body.as_bytes());
+        assert!(dirty.is_empty());
+        assert_eq!((upstream, ahead), (None, -1));
+        assert_eq!(head.as_deref(), Some(sha));
+    }
+
+    /// Review w23-6: the lookup that picks the merged wording reads the
+    /// session's PR row: MERGED picks it, OPEN or no row does not.
+    #[test]
+    fn the_merged_wording_is_picked_by_the_sessions_pr_row() {
+        let s = Store::open_in_memory().unwrap();
+        s.upsert_host("mac").unwrap();
+        let id = s
+            .upsert_session("w", "mac", None, None, 0, 0, "running", None)
+            .unwrap();
+        let url = "https://github.com/acme/app/pull/7";
+        s.conn_ref()
+            .execute(
+                "UPDATE sessions SET pr_url = ?2 WHERE id = ?1",
+                rusqlite::params![id, url],
+            )
+            .unwrap();
+        let row = || s.get_session_by_id(id).unwrap().unwrap();
+        assert_eq!(merged_pr_of(&s, &row()), None, "no PR row");
+        s.conn_ref()
+            .execute(
+                "INSERT INTO pull_requests (url, state, first_seen_at, updated_at) \
+                 VALUES (?1, 'OPEN', 0, 0)",
+                [url],
+            )
+            .unwrap();
+        assert_eq!(merged_pr_of(&s, &row()), None, "open");
+        s.conn_ref()
+            .execute(
+                "UPDATE pull_requests SET state = 'MERGED' WHERE url = ?1",
+                [url],
+            )
+            .unwrap();
+        assert_eq!(merged_pr_of(&s, &row()).as_deref(), Some(url));
+        let p = build_safe_kill_prompt_for("n", merged_pr_of(&s, &row()).as_deref());
+        assert!(p.contains("already merged"), "{p}");
     }
 
     #[test]

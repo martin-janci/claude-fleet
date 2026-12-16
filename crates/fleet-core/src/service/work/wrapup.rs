@@ -149,7 +149,7 @@ pub async fn request(
         task.id,
         &task.nonce,
     );
-    if let Err(e) = crate::service::sessions::send_system_prompt(
+    if let Err(e) = crate::service::sessions::send_system_prompt_in_lane(
         &row.host_alias,
         &row.tmux_name,
         &prompt,

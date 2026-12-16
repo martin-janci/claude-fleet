@@ -38,6 +38,7 @@ impl GcExec for FakeExec {
             },
             unpushed_commits: 0,
             safe_to_remove: !dirty,
+            merged: false,
             error: None,
         })
     }

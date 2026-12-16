@@ -1079,10 +1079,16 @@ pub fn save(
                 && before.cron == f.cron
                 && before.utc_offset_min == f.utc_offset_min
                 && before.time_zone == f.time_zone;
-            let next = if same_schedule && before.next_run_at.is_some() {
-                before.next_run_at
-            } else {
-                next_fire(&f, now)
+            // Only a due fire, or one not later than the schedule's own next,
+            // is kept: a limit hold or a back-off (`next_run_at` pushed days
+            // out) does not outlive the edit that may answer it, a new
+            // login or host (review w27-3).
+            let fresh = next_fire(&f, now);
+            let next = match before.next_run_at {
+                Some(at) if same_schedule && (at <= now || fresh.is_none_or(|n| at <= n)) => {
+                    Some(at)
+                }
+                _ => fresh,
             };
             // A routine that stays off keeps why it stopped, unless the
             // change answers it: a project or host picked again for one
@@ -1334,8 +1340,12 @@ pub(crate) fn run_session(
         return Ok(None);
     };
     let own = crate::store::SessionOrigin::routine(run.routine_id);
+    // A deleted routine's runs read `routine_id` 0 (NULL, migration 166):
+    // its session still says the old id, and is still the run's while no
+    // later run took it (review w27-6, as `routine_sessions_to_close`).
+    let deleted = run.routine_id == 0;
     let Some(row) = s.get_session_by_id(sid)?.filter(|row| {
-        row.origin.as_deref() == Some(own.origin) && row.origin_ref == own.origin_ref
+        row.origin.as_deref() == Some(own.origin) && (deleted || row.origin_ref == own.origin_ref)
     }) else {
         return Ok(None);
     };

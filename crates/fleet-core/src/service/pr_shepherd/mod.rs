@@ -544,7 +544,7 @@ impl ShepherdExec for RealShepherdExec {
         {
             return Ok(NudgeOutcome::Attached);
         }
-        crate::service::sessions::send_system_prompt(
+        crate::service::sessions::send_system_prompt_in_lane(
             host_alias,
             tmux_name,
             prompt,

@@ -155,6 +155,18 @@ pub struct WorkTreeFilters {
     /// older hub ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sort: Option<String>,
+    /// One order over every task (review w37-1): the page is cut by
+    /// [`Self::sort`] alone, not first by organisation and group, so a
+    /// List or Board that reads one page gets the most recent tasks of
+    /// every organisation. An older hub ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flat: Option<bool>,
+    /// Leave out done tasks last touched (activity or the tracker's
+    /// change, as the Board's Done window reads it) before this unix time
+    /// (review w37-1): old Done rows the client hides take no place in the
+    /// page. An older hub ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done_since: Option<i64>,
 }
 
 /// [`WorkTreeFilters::sort`]'s values.
@@ -3067,6 +3079,15 @@ fn matches_filters(t: &WorkTask, f: &WorkTreeFilters, with_group: bool) -> bool 
     if !ok {
         return false;
     }
+    if let Some(since) = f.done_since {
+        let touched = t
+            .last_activity_at
+            .unwrap_or(0)
+            .max(t.updated_at.unwrap_or(0));
+        if status == Some("done") && touched < since {
+            return false;
+        }
+    }
     if f.mine == Some(true) && !t.mine {
         return false;
     }
@@ -3304,8 +3325,14 @@ fn regroup(g: &Graph, s: &TaskSummary<'_>, by: &str) -> Option<GroupRef> {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 struct SortKey(u8, String, u8, String, u8, i64, String);
 
-fn sort_key(t: &WorkTask, org_names: &HashMap<i64, String>, sort: Option<&str>) -> SortKey {
+fn sort_key(
+    t: &WorkTask,
+    org_names: &HashMap<i64, String>,
+    sort: Option<&str>,
+    flat: bool,
+) -> SortKey {
     let (org_rank, org_name) = match t.org_id.and_then(|o| org_names.get(&o)) {
+        _ if flat => (0, String::new()),
         Some(n) => (0, n.to_lowercase()),
         None => (1, String::new()),
     };
@@ -3352,11 +3379,19 @@ fn sort_key(t: &WorkTask, org_names: &HashMap<i64, String>, sort: Option<&str>) 
             t.task_id.clone(),
         ),
     };
+    let (group_none, group_label) = if flat {
+        (0, String::new())
+    } else {
+        (
+            u8::from(t.group.source == "none"),
+            t.group.label.to_lowercase(),
+        )
+    };
     SortKey(
         org_rank,
         org_name,
-        u8::from(t.group.source == "none"),
-        t.group.label.to_lowercase(),
+        group_none,
+        group_label,
         rank,
         number,
         tail,
@@ -3553,7 +3588,12 @@ pub(crate) fn tree_of(g: &Graph, scope: &OrgScope, args: &TreeArgs) -> Result<Tr
             }
             continue;
         }
-        let key = sort_key(t, &org_names, args.filters.sort.as_deref());
+        let key = sort_key(
+            t,
+            &org_names,
+            args.filters.sort.as_deref(),
+            args.filters.flat == Some(true),
+        );
         let e = groups
             .entry((t.org_id, t.group.id.clone()))
             .or_insert_with(|| (t.group.clone(), 0, key.clone(), BTreeMap::new()));
@@ -3680,7 +3720,15 @@ fn section_pages(
             buckets
                 .entry((t.org_id, t.group.id.as_str()))
                 .or_default()
-                .push((sort_key(t, org_names, args.filters.sort.as_deref()), i));
+                .push((
+                    sort_key(
+                        t,
+                        org_names,
+                        args.filters.sort.as_deref(),
+                        args.filters.flat == Some(true),
+                    ),
+                    i,
+                ));
         }
     }
     for bucket in buckets.values_mut() {

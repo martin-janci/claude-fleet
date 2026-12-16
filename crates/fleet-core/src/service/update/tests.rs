@@ -2258,6 +2258,14 @@ async fn update_now_pins_as_required_and_names_the_agents_to_wake() {
     )
     .unwrap();
     assert_eq!(d.status, Status::UpToDate);
+    // Reviews w34-1 / w34-2: with every desktop on 0.3.4 there is nothing
+    // newer to install, and an older version is no "update now".
+    unpin(&store, "desktop", "").unwrap();
+    let e = update_now(&store, "desktop", "", None, &k, NOW).unwrap_err();
+    assert_eq!(e.code, codes::E_INVALID_STATE, "{}", e.message);
+    let e = update_now(&store, "desktop", "", Some("0.3.3"), &k, NOW).unwrap_err();
+    assert_eq!(e.code, codes::E_INVALID, "{}", e.message);
+    assert!(e.message.contains("roll back"), "{}", e.message);
 
     // Agents: every agent host, or the one named; never an SSH host.
     let r = update_now(&store, "agent", "", Some("0.3.4"), &k, NOW).unwrap();
