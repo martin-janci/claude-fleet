@@ -1,16 +1,21 @@
 {
   "schema": 1,
   "track": "dev",
-  "sequence": 341,
-  "generated_at": "2026-12-16T02:14:32Z",
-  "expires_at": "2026-12-30T02:14:32Z",
-  "current": "0.6.5-dev.731.desktop.gace9ad4",
-  "recommended": "0.6.5-dev.731.desktop.gace9ad4",
+  "sequence": 342,
+  "generated_at": "2026-12-16T12:53:32Z",
+  "expires_at": "2026-12-30T12:53:32Z",
+  "current": "0.6.5-dev.741.desktop.g692d2c0",
+  "recommended": "0.6.5-dev.741.desktop.g692d2c0",
   "minimum_supported": {},
   "mandatory": [],
   "rollback": null,
   "withdrawn": [],
   "releases": [
+    {
+      "version": "0.6.5-dev.741.desktop.g692d2c0",
+      "manifest": "https://github.com/martin-janci/claude-fleet/releases/download/v0.6.5-dev.741.desktop.g692d2c0/release-manifest.json",
+      "manifest_sha256": "2d6ddaafbe548fd6ad03794d626e6c6de7870627bf1c7ba8be66cf94b0b44709"
+    },
     {
       "version": "0.6.5-dev.731.desktop.gace9ad4",
       "manifest": "https://github.com/martin-janci/claude-fleet/releases/download/v0.6.5-dev.731.desktop.gace9ad4/release-manifest.json",
@@ -176,18 +181,6 @@
           "component": "android",
           "manifest": "https://raw.githubusercontent.com/martin-janci/claude-fleet/update-channels/amendments/0.6.5-dev.513.desktop.g32af9b8/android.json",
           "manifest_sha256": "9ef1f143aafd6a793410795d7fe017d0820037b71fd6708d51bcd7b187153a64"
-        }
-      ]
-    },
-    {
-      "version": "0.6.5-dev.437.desktop.g452fdf4",
-      "manifest": "https://github.com/martin-janci/claude-fleet/releases/download/v0.6.5-dev.437.desktop.g452fdf4/release-manifest.json",
-      "manifest_sha256": "0317c3ea0a71ad1442f25b75937206eac93210d7c480feea35c8e3016f1391b2",
-      "amendments": [
-        {
-          "component": "android",
-          "manifest": "https://raw.githubusercontent.com/martin-janci/claude-fleet/update-channels/amendments/0.6.5-dev.437.desktop.g452fdf4/android.json",
-          "manifest_sha256": "879f85e43d99515aa212640995bb3cee88788a75c50d26c3530b973d640ac9ec"
         }
       ]
     }

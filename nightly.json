@@ -1,16 +1,21 @@
 {
   "schema": 1,
   "track": "nightly",
-  "sequence": 181,
-  "generated_at": "2026-12-16T02:14:32Z",
-  "expires_at": "2026-12-30T02:14:32Z",
-  "current": "0.6.5-dev.731.desktop.gace9ad4",
-  "recommended": "0.6.5-dev.731.desktop.gace9ad4",
+  "sequence": 182,
+  "generated_at": "2026-12-16T12:53:32Z",
+  "expires_at": "2026-12-30T12:53:32Z",
+  "current": "0.6.5-dev.741.desktop.g692d2c0",
+  "recommended": "0.6.5-dev.741.desktop.g692d2c0",
   "minimum_supported": {},
   "mandatory": [],
   "rollback": null,
   "withdrawn": [],
   "releases": [
+    {
+      "version": "0.6.5-dev.741.desktop.g692d2c0",
+      "manifest": "https://github.com/martin-janci/claude-fleet/releases/download/v0.6.5-dev.741.desktop.g692d2c0/release-manifest.json",
+      "manifest_sha256": "2d6ddaafbe548fd6ad03794d626e6c6de7870627bf1c7ba8be66cf94b0b44709"
+    },
     {
       "version": "0.6.5-dev.731.desktop.gace9ad4",
       "manifest": "https://github.com/martin-janci/claude-fleet/releases/download/v0.6.5-dev.731.desktop.gace9ad4/release-manifest.json",
@@ -176,18 +181,6 @@
           "component": "android",
           "manifest": "https://raw.githubusercontent.com/martin-janci/claude-fleet/update-channels/amendments/0.6.5-dev.428.desktop.g168abd3/android.json",
           "manifest_sha256": "bbd24aa8af713eca0d4b3ee63eb55ca9f74898da0cf8be8c0c928bda9d519492"
-        }
-      ]
-    },
-    {
-      "version": "0.6.5-dev.412.desktop.geb6889e",
-      "manifest": "https://github.com/martin-janci/claude-fleet/releases/download/v0.6.5-dev.412.desktop.geb6889e/release-manifest.json",
-      "manifest_sha256": "92c7953d2aaee59b0523e56d294c267f99cc9584327edb6111a7918e23723135",
-      "amendments": [
-        {
-          "component": "android",
-          "manifest": "https://raw.githubusercontent.com/martin-janci/claude-fleet/update-channels/amendments/0.6.5-dev.412.desktop.geb6889e/android.json",
-          "manifest_sha256": "87cf30e5c634e1f1e777a62f1e319d5da32136eadc6e075defc7ff2bef4e9d36"
         }
       ]
     }
