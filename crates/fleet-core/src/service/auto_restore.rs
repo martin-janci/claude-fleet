@@ -758,7 +758,14 @@ fn eligible(row: &SessionRow, controller: Option<&(String, String)>) -> bool {
             .lost_reason
             .as_deref()
             .is_some_and(|r| RESUMABLE_LOST_REASONS.contains(&r))
-        && row.claude_session_id.is_some()
+        && tick_covers(row, controller)
+}
+
+/// The part of [`eligible`] that does not depend on the loss itself:
+/// whether the tick would restore this row once it is lost. State-free on
+/// purpose: the feed reads a `lost` event when the row may be back already.
+pub(crate) fn tick_covers(row: &SessionRow, controller: Option<&(String, String)>) -> bool {
+    row.claude_session_id.is_some()
         && !crate::store::has_no_pane(&row.kind)
         && row.kind != "shell"
         && row.agent != crate::store::AGENT_SHELL
@@ -766,6 +773,28 @@ fn eligible(row: &SessionRow, controller: Option<&(String, String)>) -> bool {
         // ending it; a `failed` one is no reason to leave it lost (w27-5).
         && row.safe_kill_state.as_deref() != Some("requested")
         && !controller.is_some_and(|(h, n)| *h == row.host_alias && *n == row.tmux_name)
+}
+
+fn not_superseded(
+    s: &Store,
+    operator: Option<&crate::service::operator::OperatorRef>,
+    r: &SessionRow,
+) -> bool {
+    let is_operator =
+        operator.is_some_and(|o| o.host_alias == r.host_alias && o.tmux_name == r.tmux_name);
+    is_operator
+        || s.count_session_events_since(r.id, &[EVENT_OPERATOR_MOVED], 0)
+            .unwrap_or(0)
+            == 0
+}
+
+/// Whether the tick brings `row` back by itself once it is lost (the
+/// controller, a row with no conversation, a superseded Control are not):
+/// what the feed tells Control a loss is (r15-3).
+pub(crate) fn tick_restores(s: &Store, row: &SessionRow) -> bool {
+    let controller = s.get_controller().ok().flatten();
+    let operator = crate::service::operator::operator_ref(s);
+    tick_covers(row, controller.as_ref()) && not_superseded(s, operator.as_ref(), row)
 }
 
 /// Asks the decision layer about one planned restore. Injected for tests.
@@ -901,15 +930,7 @@ fn candidates(s: &Store, cfg: &AutoRestoreConfig, now: i64) -> Option<Vec<Candid
             // runs. Resumed when the host came back, it was a second
             // `fleet-operator` whose every MCP call failed. A person's
             // Restore still brings it back; the tick does not.
-            .filter(|r| {
-                let is_operator = operator
-                    .as_ref()
-                    .is_some_and(|o| o.host_alias == r.host_alias && o.tmux_name == r.tmux_name);
-                is_operator
-                    || s.count_session_events_since(r.id, &[EVENT_OPERATOR_MOVED], 0)
-                        .unwrap_or(0)
-                        == 0
-            })
+            .filter(|r| not_superseded(s, operator.as_ref(), r))
             .map(|r| {
                 let lost_at = r.lost_at.unwrap_or(now);
                 let host = hosts.iter().find(|h| h.alias == r.host_alias);

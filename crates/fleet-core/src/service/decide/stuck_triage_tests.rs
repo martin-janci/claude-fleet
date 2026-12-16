@@ -213,3 +213,73 @@ async fn a_fix_from_the_answer_is_followed_up() {
         .unwrap();
     assert_eq!(run.followup.as_deref(), Some("confirmed"));
 }
+
+/// r16-1 / r18-2: a restart is graded by the session's next turn, and
+/// only one that ran.
+#[tokio::test]
+async fn only_a_restart_that_ran_is_graded_by_the_next_turn() {
+    use crate::service::autofix::{
+        sync::sync, sync::Scope, Finding, FindingBody, Fix, FixPlan, Safety, Severity,
+    };
+    let w = world();
+    w.on("assist", true);
+    let fake = Fake::answering(vec![says("recreate", 0.9)]);
+    w.ask(&fake, 1).await;
+    let t = w.answer(1).unwrap();
+    let s = w.store.lock().unwrap();
+    let id = sync(
+        &s,
+        &[Finding {
+            kind: "stuck.ai".into(),
+            subject: format!("session:{}", w.session),
+            host_alias: Some("hosta".into()),
+            severity: Severity::Degraded,
+            body: FindingBody {
+                title: "t".into(),
+                explanation: "e".into(),
+                evidence: vec![],
+                fix: Some(Fix {
+                    summary: "s".into(),
+                    changes: vec![],
+                    safety: Safety::NeedsApproval,
+                    reversible: false,
+                    auto: false,
+                    plan: FixPlan::AiRecreate {
+                        session_id: w.session,
+                        turn_seq: 1,
+                        run_id: t.run_id,
+                    },
+                }),
+                action: None,
+            },
+        }],
+        Scope::All,
+        10,
+    )
+    .unwrap()
+    .opened[0];
+    let followup = |s: &Store| {
+        s.list_decision_runs(&DecisionRunFilter::default())
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == t.run_id)
+            .unwrap()
+            .followup
+    };
+    // Refused: the try and its stamp go back; the next turn grades nothing.
+    s.mark_autofix_attempt(id, 20).unwrap();
+    s.refuse_autofix_attempt_keeping(id, "open", None, Some(None), "moved on")
+        .unwrap();
+    follow_up(&s, w.session, 2, "done", 30).unwrap();
+    assert_eq!(followup(&s), None);
+    // Ran, and the turn after it is stuck again: corrected.
+    s.mark_autofix_attempt(id, 40).unwrap();
+    follow_up(&s, w.session, 1, "done", 50).unwrap();
+    assert_eq!(
+        followup(&s),
+        None,
+        "the turn the answer read grades nothing"
+    );
+    follow_up(&s, w.session, 2, "stuck", 50).unwrap();
+    assert_eq!(followup(&s).as_deref(), Some("corrected"));
+}

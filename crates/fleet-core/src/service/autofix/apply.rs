@@ -824,8 +824,9 @@ async fn execute(store: &Mutex<Store>, exec: &dyn FixExec, plan: &FixPlan) -> Re
             {
                 return Err(refused(
                     codes::E_INVALID,
-                    "someone is attached to that session, so it was not restarted; \
-                     restart it there, or apply again once they detach",
+                    "a terminal is attached to that session (this app's own view of it \
+                     counts), so it was not restarted; close the terminal, or restart it \
+                     from the session itself",
                 ));
             }
             exec.recreate(*session_id).await.map_err(Stop::Failed)
@@ -1070,6 +1071,7 @@ async fn apply_with(
                 id,
                 &row.state,
                 row.last_error.as_deref(),
+                (!auto).then_some(row.last_attempt_at),
                 &e.message,
             )?;
             return Err(e);
@@ -1111,8 +1113,8 @@ async fn apply_with(
             // answer, not the closed one, and the closed one was never
             // fixed, so it is retired rather than listed as fixed (r17-3).
             if let Some(live) = s.live_autofix_finding_of(&row.kind, &row.subject)? {
-                if live.id != id && s.autofix_finding(id)?.is_some_and(|r| r.state == "cleared") {
-                    s.set_autofix_state(id, "retired", None, now)?;
+                if live.id != id {
+                    s.retire_cleared_autofix_finding(id, now)?;
                 }
                 return Ok(live);
             }
@@ -2840,6 +2842,10 @@ mod tests {
             (row.state.as_str(), row.kind.as_str(), row.subject.as_str()),
             ("open", "host.hooks_silent", "host:h1")
         );
+        // r18-1: the closed one was never fixed: retired, not listed.
+        let s = store.lock().unwrap();
+        assert_eq!(s.autofix_finding(id).unwrap().unwrap().state, "retired");
+        assert!(s.recently_fixed_autofix_findings(0).unwrap().is_empty());
     }
 
     /// r10-4: the relaunch after a login switch died. No detector reports a

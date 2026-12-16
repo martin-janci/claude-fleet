@@ -320,12 +320,19 @@ const LOST_COMING_BACK: &str = "lost:auto_restore";
 
 /// PURE: `events`' `lost` events for a reason auto-restore resumes, renamed
 /// [`LOST_COMING_BACK`] while it is on.
-pub fn mark_lost_coming_back(events: &mut [FeedEventRow], auto_restore: bool) {
+pub fn mark_lost_coming_back(
+    events: &mut [FeedEventRow],
+    auto_restore: bool,
+    will_restore: &dyn Fn(i64) -> bool,
+) {
     if !auto_restore {
         return;
     }
     for e in events.iter_mut().filter(|e| {
         e.kind == "lost"
+            // One the tick never restores (the controller, a row with no
+            // conversation) stays urgent (r15-3).
+            && will_restore(e.session_id)
             && e.detail
                 .as_deref()
                 .is_some_and(|d| crate::store::RESUMABLE_LOST_REASONS.contains(&d))
@@ -1046,6 +1053,12 @@ pub async fn run_with(
         mark_lost_coming_back(
             &mut events,
             settings::get_bool(&s, settings::RECOVERY_AUTO_RESTORE),
+            &|id| {
+                s.get_session_by_id(id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|r| crate::service::auto_restore::tick_restores(&s, &r))
+            },
         );
         fold(&mut state, &events, now);
         let now_raised = conditions(&s, &follows, now);

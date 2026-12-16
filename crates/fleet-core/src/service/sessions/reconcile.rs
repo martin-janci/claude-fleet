@@ -1249,7 +1249,8 @@ fn write_reachable_host(
     s.ensure_in_tx()?;
     let stored_identity_read_ok = stored_identity_read.is_ok();
     let stored_identity = stored_identity_read.unwrap_or_default();
-    let verdict = mass_loss_verdict(&stored_identity, probe.identity.as_ref());
+    let verdict = mass_loss_verdict(&stored_identity, probe.identity.as_ref())
+        .filter(|r| !(*r == "tmux_server_gone" && s.lone_pane_died(&host.alias).unwrap_or(false)));
     // `true` only once `mark_host_sessions_lost` is known to have
     // actually marked at least one row — a verdict whose mark
     // failed, or that had nothing left to mark (every affected row

@@ -224,6 +224,9 @@ pub fn answer_for(s: &Store, session_id: i64, turn_seq: i64) -> Result<Option<Tr
     }))
 }
 
+/// How long after a restart the next turn still grades it.
+pub const FOLLOW_UP_MAX_SECS: i64 = 24 * 60 * 60;
+
 /// The follow-up on the runs whose restart a person applied, read from
 /// the session's NEXT turn (J2's outcome for `turn_seq`): stuck again is
 /// `corrected` to `needs_person`, anything else `confirmed`. A restart
@@ -238,6 +241,16 @@ pub fn follow_up(
 ) -> Result<(), IpcError> {
     let rows = s.tried_autofix_findings_of("stuck.ai", &format!("session:{session_id}"))?;
     for r in rows {
+        // Only a restart that ran: a refusal gives its stamp and try back,
+        // a failed one is no read of the answer, and an old one is not
+        // this turn's to judge (r18-2).
+        if r.attempts == 0
+            || r.state == "apply_failed"
+            || r.last_attempt_at
+                .is_none_or(|t| now - t > FOLLOW_UP_MAX_SECS)
+        {
+            continue;
+        }
         let Ok(body) = crate::service::autofix::apply::body_of(&r) else {
             continue;
         };

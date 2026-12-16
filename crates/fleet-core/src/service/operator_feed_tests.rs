@@ -49,7 +49,7 @@ fn a_loss_auto_restore_brings_back_is_not_urgent() {
         ev(1, 2, 100, "lost", Some("host_reboot")),
         ev(2, 3, 100, "lost", Some("killed")),
     ];
-    mark_lost_coming_back(&mut on, true);
+    mark_lost_coming_back(&mut on, true, &|_| true);
     let lines = session_lines(&on, 100);
     assert!(
         lines[0]
@@ -65,7 +65,15 @@ fn a_loss_auto_restore_brings_back_is_not_urgent() {
         .unwrap()
         .needs_control());
     let mut off = vec![ev(1, 2, 100, "lost", Some("host_reboot"))];
-    mark_lost_coming_back(&mut off, false);
+    mark_lost_coming_back(&mut off, false, &|_| true);
+    // r15-3: a loss the tick never restores (the controller) stays urgent.
+    let mut ctl = vec![
+        ev(1, 2, 100, "lost", Some("process_died")),
+        ev(2, 3, 100, "lost", Some("process_died")),
+    ];
+    mark_lost_coming_back(&mut ctl, true, &|id| id != 2);
+    assert_eq!(ctl[0].kind, "lost");
+    assert_eq!(ctl[1].kind, LOST_COMING_BACK);
     assert_eq!(
         classify(&off[0].kind, off[0].detail.as_deref()),
         Some(What::Lost("host_reboot".into()))

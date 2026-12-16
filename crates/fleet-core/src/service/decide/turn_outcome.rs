@@ -368,6 +368,16 @@ pub async fn ask(ctx: &DecideCtx, input: &TurnInput) -> Asked {
                     Some("blocked") => Some("asked"),
                     _ => None,
                 };
+                // A rule's stuck screen grades an earlier AI restart too.
+                if said == Some("stuck") {
+                    let _ = super::stuck_triage::follow_up(
+                        &s,
+                        input.session_id,
+                        input.turn_seq,
+                        "stuck",
+                        now,
+                    );
+                }
                 if let Some(said) = said {
                     let _ = mark(&s, id, &answer.value, said, now);
                 }

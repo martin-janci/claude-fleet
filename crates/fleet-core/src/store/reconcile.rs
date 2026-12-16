@@ -246,6 +246,27 @@ pub(crate) fn lifecycle_kind(change: &RowChange) -> Option<&'static str> {
 }
 
 impl Store {
+    /// A tmux server that went with its ONLY fleet pane, whose agent died
+    /// under it (the pane chain exits on a kill, r12-1, and the last pane
+    /// takes the server with it): Phase 1's `process_died`, not a mass loss
+    /// (r15-1). The same conditions as [`PROCESS_DIED_CASE`], so the row
+    /// WILL read `process_died`; a lone row without hooks stays a mass loss
+    /// (resumable) rather than becoming `missing`.
+    pub fn lone_pane_died(&self, host_alias: &str) -> rusqlite::Result<bool> {
+        let (live, dies): (i64, i64) = self.conn.query_row(
+            concat!(
+                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN ",
+                agent_conversation!(),
+                " AND COALESCE(claude_status, '') != 'stopped' THEN 1 ELSE 0 END), 0) \
+                 FROM sessions WHERE host_alias = ?1 AND status NOT IN ('ghost', 'lost') \
+                 AND kind NOT IN ('bg', 'external')"
+            ),
+            [host_alias],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(live == 1 && dies == 1)
+    }
+
     // ---- Reconcile write-burst: one SAVEPOINT + emit-after-release ----
     //
     // The `*_in_tx` helpers below run ONLY their SQL against the

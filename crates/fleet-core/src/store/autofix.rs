@@ -190,29 +190,53 @@ impl Store {
     /// was done) is kept in `last_error`. A row a person dismissed since
     /// stays dismissed. Returns false when the row is no longer live.
     pub fn refuse_autofix_attempt(&self, id: i64, prev_state: &str, note: &str) -> Result<bool> {
-        self.refuse_autofix_attempt_keeping(id, prev_state, None, note)
+        self.refuse_autofix_attempt_keeping(id, prev_state, None, None, note)
     }
 
     /// [`Self::refuse_autofix_attempt`] for a row that had failed before:
     /// its failure's reason (`prev_error`, read before the attempt's mark
-    /// cleared it) stays, since a refusal is no news about the fix (r17-1).
+    /// cleared it) stays, since a refusal is no news about the fix (r17-1);
+    /// so does a "could not check" note (r18-5). With `prev_attempt_at`
+    /// the try's stamp goes back too (a person's refusal, r18-2/r18-3): a
+    /// try that never ran is not graded, and a verifying row's window is
+    /// not restarted. `None` keeps the stamp (an automatic try, which it
+    /// spaces).
     pub fn refuse_autofix_attempt_keeping(
         &self,
         id: i64,
         prev_state: &str,
         prev_error: Option<&str>,
+        prev_attempt_at: Option<Option<i64>>,
         note: &str,
     ) -> Result<bool> {
+        let (restore, at) = match prev_attempt_at {
+            Some(at) => (true, at),
+            None => (false, None),
+        };
         let n = self.conn.execute(
             &format!(
                 "UPDATE autofix_findings
                  SET attempts = MAX(attempts - 1, 0),
-                     last_error = CASE WHEN ?2 = 'apply_failed' AND ?4 IS NOT NULL THEN ?4
-                                       ELSE ?3 END,
+                     last_error = CASE WHEN ?4 IS NOT NULL
+                                        AND (?2 = 'apply_failed' OR ?4 LIKE 'could not check:%')
+                                       THEN ?4 ELSE ?3 END,
+                     last_attempt_at = CASE WHEN ?5 THEN ?6 ELSE last_attempt_at END,
                      state = CASE WHEN state = 'verifying' THEN ?2 ELSE state END
                  WHERE id = ?1 AND {LIVE_SQL}"
             ),
-            rusqlite::params![id, prev_state, note, prev_error],
+            rusqlite::params![id, prev_state, note, prev_error, restore, at],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// A `cleared` row that was never fixed (a new episode of the same
+    /// problem answered its fix): `retired`, so it never lists as fixed
+    /// (r18-1). Live rows are left to [`Self::set_autofix_state`].
+    pub fn retire_cleared_autofix_finding(&self, id: i64, now: i64) -> Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE autofix_findings SET state = 'retired', last_seen_at = MAX(last_seen_at, ?2)
+             WHERE id = ?1 AND state = 'cleared'",
+            rusqlite::params![id, now],
         )?;
         Ok(n == 1)
     }

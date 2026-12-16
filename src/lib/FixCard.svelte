@@ -40,7 +40,7 @@
   let failure = $state<{ text: string; rows: string[] } | null>(null);
   let loginOn = $state<string | null>(null);
 
-  const rowKey = (f: Finding) => `${f.state}:${f.last_attempt_at ?? ''}:${f.attempts}`;
+  const rowKey = (f: Finding) => `${f.state}:${f.attempts}:${f.last_error ?? ''}`;
   const shownFailure = $derived(failure && failure.rows.includes(rowKey(finding)) ? failure.text : null);
   const fix = $derived(finding.fix ?? null);
   const status = $derived(stateWords(finding));
