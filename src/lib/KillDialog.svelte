@@ -130,7 +130,9 @@
         {/each}
       </ul>
     {:else if unknown.length === 0 && n > 0}
-      <p class="muted" data-testid="kill-clean">Nothing uncommitted or unpushed.</p>
+      <p class="muted" data-testid="kill-clean">
+        Nothing uncommitted or unpushed{#if !many && checks[targets[0].id]?.state === 'clean' && (checks[targets[0].id] as { merged?: true }).merged}; its PR is merged{/if}.
+      </p>
     {/if}
     {#if !checking && unknown.length > 0}
       <p class="muted" data-testid="kill-unknown">

@@ -542,6 +542,10 @@ export interface SafeKillInspection {
   dirty_files: DirtyFile[];
   unpushed_commits: number;
   safe_to_remove: boolean;
+  /** The session's PR is merged and HEAD is its head commit (review w30-7):
+   *  the work is on the base branch even with the remote branch deleted
+   *  and pruned; `unpushed_commits` is then 0. Absent from an older hub. */
+  merged?: boolean;
   error: string | null;
 }
 

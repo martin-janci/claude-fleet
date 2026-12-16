@@ -26,7 +26,17 @@
   import { settingsOpen } from './app_views';
   import { trackViewedSession } from './session_viewed';
 
-  let { fleet, session }: { fleet: FleetInfo; session: SessionRow } = $props();
+  let {
+    fleet,
+    session,
+    visible = true,
+  }: {
+    fleet: FleetInfo;
+    session: SessionRow;
+    /** Nothing covers it: App's Board, Missions and task overlays draw over
+     *  it without unmounting it (review w45-3). */
+    visible?: boolean;
+  } = $props();
 
   type Tab = 'conversation' | 'agent';
   const AWAY_ONLY = 'Not available for another fleet’s session yet';
@@ -84,6 +94,10 @@
   $effect(() => {
     viewedRow.set(session);
   });
+  const shownNow = writable(true);
+  $effect(() => {
+    shownNow.set(visible);
+  });
   // By its id: a new `fleet` object for the same fleet must not restart it.
   const fleetId = $derived(fleet.id);
   $effect(() => {
@@ -94,9 +108,9 @@
         viewedRow,
         (id) => fleetTouchViewed(at, { id }),
         undefined,
-        // Not while Settings covers it; and the visit is the primary's
-        // (review w40-3).
-        derived(settingsOpen, (open) => !open),
+        // Not while Settings or an overlay covers it (reviews w40-3,
+        // w45-3); and the visit is the primary's.
+        derived([settingsOpen, shownNow], ([open, shown]) => shown && !open),
         false,
       ),
     );
@@ -164,7 +178,7 @@
       <div class="conv" data-testid="fleet-session-conversation">
         <ConversationPanel
           session={row}
-          visible={tab === 'conversation'}
+          visible={tab === 'conversation' && visible}
           onOpenTerminal={noPane ? undefined : () => pick('agent')}
         />
       </div>

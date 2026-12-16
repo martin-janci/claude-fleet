@@ -95,6 +95,7 @@
     turnDuration,
     composerStatus,
     carriedCount,
+    lastCarriedAt,
     matchSlashCommands,
     completeSlashCommand,
     newDividerAnchor,
@@ -1952,6 +1953,9 @@
         // catching up. The outbox adds identical prompts still in line, and
         // zeroes it for a body with files (uploaded paths make it new).
         seen: carriedCount(conv, outboxBody({ kind, text, prefix })),
+        // When the newest of those began: a lost send is settled only by
+        // a turn after it, not by a repeat sent a moment before (w45-5).
+        seenAt: lastCarriedAt(conv, outboxBody({ kind, text, prefix })),
       },
     );
     attachments = clearSent(

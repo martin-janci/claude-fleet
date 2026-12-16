@@ -26,8 +26,9 @@ import { errorText } from './error_copy';
 /** What a Kill would leave behind in one session's worktree. */
 export type WorkCheck =
   | { state: 'checking' }
-  | { state: 'clean' }
-  | { state: 'dirty'; files: DirtyFile[]; unpushed: number; branch: string | null }
+  /** `merged`: the session's PR is merged at this HEAD (review w30-7). */
+  | { state: 'clean'; merged?: true }
+  | { state: 'dirty'; files: DirtyFile[]; unpushed: number; branch: string | null; merged?: true }
   /** Fleet could not look: on a hub client, not this person's, or the read failed. */
   | { state: 'unknown'; why: string; /** A project's main checkout: fleet tracks no worktree and did not look. */ noWorktree?: true };
 
@@ -55,8 +56,11 @@ export async function checkWork(row: SessionRow): Promise<WorkCheck> {
             : 'no tracked worktree, not checked',
         };
   }
-  if ((i.dirty_files ?? []).length === 0 && (i.unpushed_commits ?? 0) === 0) return { state: 'clean' };
-  return { state: 'dirty', files: i.dirty_files ?? [], unpushed: i.unpushed_commits ?? 0, branch: i.branch ?? null };
+  // A merged PR at this HEAD: its commits are on the base branch even when
+  // the remote branch was deleted and pruned (review w30-7).
+  const merged = i.merged === true ? { merged: true as const } : {};
+  if ((i.dirty_files ?? []).length === 0 && (i.unpushed_commits ?? 0) === 0) return { state: 'clean', ...merged };
+  return { state: 'dirty', files: i.dirty_files ?? [], unpushed: i.unpushed_commits ?? 0, branch: i.branch ?? null, ...merged };
 }
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
@@ -67,9 +71,11 @@ export function workLine(c: WorkCheck): string | null {
   const parts: string[] = [];
   if (c.files.length > 0) parts.push(`${plural(c.files.length, 'uncommitted file')}`);
   if (c.unpushed > 0) parts.push(`${plural(c.unpushed, 'commit')} not pushed`);
-  // `-1`: the branch has no upstream yet (w10-3).
-  else if (c.unpushed < 0) parts.push('branch never pushed');
-  return parts.join(' and ');
+  // `-1`: the branch has no upstream yet (w10-3). A merged PR's branch is
+  // on the base branch, pushed or pruned (w30-7).
+  else if (c.unpushed < 0 && !c.merged) parts.push('branch never pushed');
+  const line = parts.join(' and ');
+  return c.merged ? `${line}; its PR is merged` : line;
 }
 
 /** The files to show under a session, the rest folded into "+N more". */

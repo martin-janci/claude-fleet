@@ -121,7 +121,8 @@ describe('lowHeadroomWarning', () => {
   it('nothing at ok or caution, when expired, or without an account', () => {
     expect(lowHeadroomWarning(hostBy('mefistos'), hostsAll, ADMIN, snapshot(ADMIN.uuid), NOW)).toBeNull();
     expect(lowHeadroomWarning(hostBy('mefistos'), hostsAll, ADMIN, fiveLeft(ADMIN.uuid, 30), NOW)).toBeNull();
-    expect(lowHeadroomWarning(hostBy('mefistos'), hostsAll, ADMIN, fiveLeft(ADMIN.uuid, 8, { fetched_at: NOW - HOUR }), NOW)).toBeNull();
+    // Under the pause line (review w31-3 keeps a reading past it, as the hub does).
+    expect(lowHeadroomWarning(hostBy('mefistos'), hostsAll, ADMIN, fiveLeft(ADMIN.uuid, 12, { fetched_at: NOW - HOUR }), NOW)).toBeNull();
     expect(lowHeadroomWarning(host('nas'), hostsAll, null, null, NOW)).toBeNull();
   });
 
