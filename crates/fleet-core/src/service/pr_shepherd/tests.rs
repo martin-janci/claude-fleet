@@ -367,7 +367,17 @@ async fn an_attached_pane_leaves_the_episode_open() {
         None
     );
     exec.attached = false;
-    assert_eq!(run_with(&store, &exec, NOW + 20).await, 1);
+    // Review w30-5: an attached pane is left alone for a while, not probed
+    // every tick, and `explain` says why.
+    assert_eq!(run_with(&store, &exec, NOW + 20).await, 0);
+    let x = explain(&store.lock().unwrap(), NOW + 20);
+    let v = x.sessions.iter().find(|v| v.session_id == id).unwrap();
+    assert_eq!(v.verdict, "waiting", "{v:?}");
+    assert!(v.detail.contains("attached"), "{}", v.detail);
+    assert_eq!(
+        run_with(&store, &exec, NOW + ATTACHED_RECHECK_SECS).await,
+        1
+    );
 }
 
 #[tokio::test]
