@@ -518,6 +518,13 @@ fn lost_transaction() -> rusqlite::Error {
 /// CLI beside the daemon) before it fails with `SQLITE_BUSY`.
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How many prepared statements each connection keeps. rusqlite's default is
+/// 16, against ~200 `prepare_cached` sites: a reconcile pass alone uses more
+/// than 16, so its statements evicted each other and every pass paid the
+/// parse again (0.4 ms for each `SESSION_COLUMNS` read; perf BE-7). A slot is
+/// a few KB.
+const STATEMENT_CACHE_CAPACITY: usize = 256;
+
 /// The size `state.db-wal` is cut back to after a full checkpoint.
 const WAL_SIZE_LIMIT: i64 = 64 * 1024 * 1024;
 
@@ -535,6 +542,7 @@ const WAL_SIZE_LIMIT: i64 = 64 * 1024 * 1024;
 /// under a rollback journal can corrupt on power loss.
 fn tune_file_connection(conn: &Connection) -> Result<()> {
     conn.busy_timeout(BUSY_TIMEOUT)?;
+    conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
     let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
     if mode.eq_ignore_ascii_case("wal") {
         // `journal_size_limit`: without it `state.db-wal` keeps its largest
@@ -715,6 +723,9 @@ impl Store {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
+        // The read pool's connections are built here: they serve the same hot
+        // lists as the writer, so they keep as many statements.
+        conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
         Ok(Self {
             conn,
             bus: StoreBus::new(Arc::new(crate::events::NoopEventBus)),

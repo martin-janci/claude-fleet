@@ -565,8 +565,7 @@ impl Store {
         // clauses see the OLD row, so this compares against the prior id. A
         // first sighting (prior id NULL) is not a change: nothing stored
         // belonged to another conversation.
-        let id_changes =
-            format!("claude_session_id IS NOT NULL AND ({NEW_ID}) IS NOT claude_session_id");
+        // (`id_changes`, built inside the statement's `LazyLock` below.)
         // Whether this observation may be written onto an EXISTING row at
         // all (#170). A row that is lost (`lost_at` set — ghosted by the
         // keep-set prune, by a mass-loss verdict, or by `mark_session_killed`)
@@ -633,7 +632,14 @@ impl Store {
                                         THEN sessions.project_id ELSE excluded.project_id END";
         const FRESH_CONTEXT: &str = "context_source IN ('transcript','hook') \
                                      AND context_at >= ?19 - 120";
-        let sql = format!(
+        // Every piece of this statement is a constant, so it is built once
+        // and prepared through the statement cache: rebuilding and re-parsing
+        // its ~16 KB per session per pass cost ~0.6 ms each, inside the host's
+        // write transaction (perf BE-1: 300 upserts 173 ms -> 12 ms).
+        static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            let id_changes =
+                format!("claude_session_id IS NOT NULL AND ({NEW_ID}) IS NOT claude_session_id");
+            format!(
             "INSERT INTO sessions (tmux_name, host_alias, project_id, worktree_id,
                                    created_at, last_activity_at, status, account_uuid,
                                    worktree_key, lost_at,
@@ -815,40 +821,38 @@ impl Store {
             fresh = FRESH_CONTEXT,
             not_stale = NOT_STALE,
             new_project = NEW_PROJECT,
-        );
-        tx.execute(
-            &sql,
-            rusqlite::params![
-                tmux_name,
-                host_alias,
-                project_id,
-                worktree_id,
-                created_at,
-                last_activity_at,
-                account_uuid,
-                worktree_key,
-                claude_session_id,
-                claude_status,
-                effort_level,
-                pr_url,
-                current_activity,
-                context_pct,
-                stuck_kind,
-                intel_observed,
-                ci_status,
-                pr_observed,
-                now_unix(),
-                probe_started_at,
-                tmux_pane_id,
-                pending_input,
-                reconciled_at,
-                crate::service::playbooks::OOM_RECREATE_MIN_SPACING_SECS,
-                pane_working,
-                pr_evidence,
-                crate::service::outcome::PR_CHECKED_REFRESH_SECS,
-                pane_idle
-            ],
-        )?;
+        )
+        });
+        tx.prepare_cached(&SQL)?.execute(rusqlite::params![
+            tmux_name,
+            host_alias,
+            project_id,
+            worktree_id,
+            created_at,
+            last_activity_at,
+            account_uuid,
+            worktree_key,
+            claude_session_id,
+            claude_status,
+            effort_level,
+            pr_url,
+            current_activity,
+            context_pct,
+            stuck_kind,
+            intel_observed,
+            ci_status,
+            pr_observed,
+            now_unix(),
+            probe_started_at,
+            tmux_pane_id,
+            pending_input,
+            reconciled_at,
+            crate::service::playbooks::OOM_RECREATE_MIN_SPACING_SECS,
+            pane_working,
+            pr_evidence,
+            crate::service::outcome::PR_CHECKED_REFRESH_SECS,
+            pane_idle
+        ])?;
         if let Some(row) = fetch_session(tx, tmux_name, host_alias)? {
             match prior {
                 None => out.push(RowChange::SessionCreated(row)),
