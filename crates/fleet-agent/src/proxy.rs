@@ -29,16 +29,17 @@ pub struct Proxy {
     authorization: Option<String>,
 }
 
-/// `url` as an error may show it: `scheme://***@rest` when it has userinfo
-/// (everything up to the last `@` before the first `/`, `?` or `#` after
-/// the scheme).
+/// `url` as an error may show it: `scheme://***@rest` when it has userinfo:
+/// everything up to the LAST `@` after the scheme. Not only up to the first
+/// `/`, `?` or `#`: a password typed with one of those unencoded puts the
+/// `@` after it, and that same character is what makes `parse` fail, so
+/// the error printed the password it was meant to hide (review w15-5).
 fn shown(url: &str) -> String {
     let (scheme, rest) = match url.find("://") {
         Some(i) => url.split_at(i + 3),
         None => ("", url),
     };
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    match rest[..end].rfind('@') {
+    match rest.rfind('@') {
         Some(at) => format!("{scheme}***{}", &rest[at..]),
         None => url.to_string(),
     }
@@ -333,11 +334,16 @@ mod tests {
             "http://alice:Corp%2Fpw@proxy.corp:8443/path",
             "http://alice:Corp%2Fpw@proxy.corp:port",
             "socks5://alice:Corp%2Fpw@proxy.corp",
+            // Review w15-5: the unencoded character that makes the parse
+            // fail sits before the `@`.
+            "http://alice:Corp/pw@proxy.corp:8080",
+            "http://alice:Corp#pw@proxy.corp:8080",
+            "http://alice:Corp?pw@proxy.corp:8080",
         ] {
             let Err(e) = super::Proxy::parse(url) else {
                 panic!("{url} parsed")
             };
-            assert!(!e.contains("Corp%2Fpw") && !e.contains("alice"), "{e}");
+            assert!(!e.contains("Corp") && !e.contains("alice"), "{e}");
             assert!(e.contains("***@proxy.corp"), "{e}");
         }
     }
