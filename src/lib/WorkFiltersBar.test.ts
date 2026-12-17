@@ -151,6 +151,19 @@ describe('WorkFiltersBar', () => {
     expect(input.value).toBe('log');
   });
 
+  it('status words typed one after another add stages, never a status ANDed with them (review w37-2)', async () => {
+    render(WorkFiltersBar, { orgs, trackers, searchDebounceMs: 20 });
+    await flush();
+    const input = screen.getByTestId('work-search') as HTMLInputElement;
+    await fireEvent.input(input, { target: { value: 'status:todo ' } });
+    await flush();
+    await fireEvent.input(input, { target: { value: 'status:doing ' } });
+    await flush();
+    const f = get(workViewFilters);
+    expect(f.stages).toEqual(['backlog', 'in_progress']);
+    expect(f.status).toBeUndefined();
+  });
+
   it('a search typed but not yet applied when the bar goes is applied, not lost (review r07)', async () => {
     const { unmount } = render(WorkFiltersBar, { orgs, trackers, searchDebounceMs: 10_000 });
     await flush();

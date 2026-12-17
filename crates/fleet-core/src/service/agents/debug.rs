@@ -168,7 +168,7 @@ fn rule_explain(
         let when = if j.next_attempt_at <= now {
             "the next run pass".to_string()
         } else {
-            format!("its retry time ({})", j.next_attempt_at)
+            format!("its retry time ({})", in_time(j.next_attempt_at - now))
         };
         (
             "ok",
@@ -238,12 +238,19 @@ fn job_words(j: &AgentJobRow, now: i64) -> String {
         "pending" if j.attempts == 0 && j.next_attempt_at <= now => {
             "Waiting for the next run pass.".to_string()
         }
-        "pending" if j.attempts == 0 => format!("Waiting until {}.", j.next_attempt_at),
+        "pending" if j.attempts == 0 => {
+            format!("Waiting, {}.", in_time(j.next_attempt_at - now))
+        }
         "pending" => format!(
-            "Attempt {} failed: {}; retries at {}.",
+            "Attempt {} failed: {}; retries {}.",
             j.attempts,
             err(),
-            j.next_attempt_at
+            // Overdue: waiting for the run pass, not "in 0 s" (w23-7).
+            if j.next_attempt_at <= now {
+                "on the next run pass".to_string()
+            } else {
+                in_time(j.next_attempt_at - now)
+            }
         ),
         "running" => match j.lease_until {
             Some(l) if l < now => "Its run's lease ran out: the next pass releases it.".into(),
@@ -278,6 +285,17 @@ pub fn job(store: &Mutex<Store>, id: i64, now: i64) -> Result<AgentJobDetail, Ip
     })
 }
 
+/// "in 4 min" for a time `secs` from now: a person does not read unix
+/// seconds (review w20-13).
+fn in_time(secs: i64) -> String {
+    match secs.max(0) {
+        s if s < 90 => format!("in {s} s"),
+        s if s < 5400 => format!("in {} min", (s + 30) / 60),
+        s if s < 172_800 => format!("in {} h", (s + 1800) / 3600),
+        s => format!("in {} d", (s + 43_200) / 86_400),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,6 +320,34 @@ mod tests {
             })
             .unwrap();
         (Mutex::new(s), id)
+    }
+
+    /// Review w23-7: an overdue retry waits for the run pass, never
+    /// "retries in 0 s".
+    #[test]
+    fn an_overdue_retry_says_it_waits_for_the_run_pass() {
+        let job = |next| AgentJobRow {
+            id: 1,
+            rule_id: None,
+            agent: "review".into(),
+            subject: "s".into(),
+            trigger: "t".into(),
+            dedup_key: "k".into(),
+            state: "pending".into(),
+            attempts: 2,
+            next_attempt_at: next,
+            lease_until: None,
+            error_kind: None,
+            error: Some("boom".into()),
+            result: None,
+            cost_micros: 0,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let due = job_words(&job(100), 1_300);
+        assert!(due.ends_with("retries on the next run pass."), "{due}");
+        let ahead = job_words(&job(1_600), 1_300);
+        assert!(ahead.ends_with("retries in 5 min."), "{ahead}");
     }
 
     fn rule(e: &AgentsExplain, id: i64) -> &AgentRuleExplain {

@@ -150,6 +150,35 @@ fn a_person_linked_session_queues_one_write_however_often_the_pr_is_seen() {
     }
 }
 
+/// Review w44-3: a task promoted after its session ended still gets that
+/// session's PR, read from the ended link's snapshot; once, and only for
+/// a person's link.
+#[test]
+fn an_ended_links_pr_is_queued_onto_the_promoted_ticket() {
+    for (source, want) in [("manual", 1), ("agent_inferred", 0)] {
+        let f = fx("manual", true);
+        f.s.conn_ref()
+            .execute(
+                "UPDATE work_links SET ended_at = 1, snap_pr_url = ?1, state = 'confirmed', \
+                   source = ?3 WHERE item_id = ?2",
+                rusqlite::params![PR, f.item, source],
+            )
+            .unwrap();
+        let t = f.s.get_tracker(f.tracker).unwrap().unwrap();
+        assert_eq!(on_ended_prs(&f.s, &t, f.item).unwrap(), want, "{source}");
+        assert_eq!(on_ended_prs(&f.s, &t, f.item).unwrap(), 0, "{source}: once");
+        let rows = outbox(&f.s);
+        assert_eq!(rows.len(), want, "{source}");
+        if let Some(w) = rows.first() {
+            assert_eq!(
+                (w.item_key.as_str(), w.url.as_str()),
+                ("ABC-1", PR),
+                "{source}"
+            );
+        }
+    }
+}
+
 #[test]
 fn nothing_is_queued_without_the_setting_for_a_guess_or_for_a_non_pr_url() {
     let off = fx("manual", false);

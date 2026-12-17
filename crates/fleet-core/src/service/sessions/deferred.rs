@@ -806,9 +806,13 @@ pub fn spawn_deliver_all_due(store: &Arc<Mutex<Store>>, ssh: &Arc<SshClient>) {
     static RUNNING: AtomicBool = AtomicBool::new(false);
     let ids = match lock(store).and_then(|s| Ok(s.sessions_with_deferred_prompts()?)) {
         Ok(ids) if !ids.is_empty() => ids,
-        Ok(_) => return,
+        Ok(_) => {
+            crate::service::loops::report("queued_prompts", Ok::<_, String>(()), None);
+            return;
+        }
         Err(e) => {
             tracing::debug!(error = %e.message, "[deferred] waiting sessions not read");
+            crate::service::loops::report("queued_prompts", Err::<(), _>(e.message), None);
             return;
         }
     };
@@ -817,13 +821,16 @@ pub fn spawn_deliver_all_due(store: &Arc<Mutex<Store>>, ssh: &Arc<SshClient>) {
     }
     let store = Arc::clone(store);
     let ssh = Arc::clone(ssh);
-    crate::rt::spawn(async move {
+    crate::service::loops::kick("queued_prompts", None, async move {
         let _flight = crate::rt::ClearOnDrop::of_static(&RUNNING);
+        let mut failed = None;
         for id in ids {
             if let Err(e) = deliver_due(&store, &ssh, id).await {
                 tracing::debug!(session_id = id, error = %e.message, "[deferred] delivery failed");
+                failed = Some(e.message);
             }
         }
+        crate::service::loops::report("queued_prompts", failed.map_or(Ok(()), Err), None);
     });
 }
 
@@ -1300,6 +1307,41 @@ mod tests {
         .await
         .unwrap();
         assert!(!r.delivered && r.queued_id.is_some(), "{r:?}");
+    }
+
+    /// Review w91-2 (tested by w08-8): while a move carries the session, a
+    /// prompt for it is queued and none goes out, even though the source
+    /// row reads idle: a turn typed now would fork the source the move is
+    /// copying. Once the move's claim drops, the prompt goes out.
+    #[tokio::test]
+    async fn a_prompt_holds_while_a_move_carries_the_session() {
+        let (store, id) = store_with("idle");
+        let now = now_unix();
+        set_idle_since(&store, id, now - 10);
+        let claim = crate::service::move_session::MoveClaim::acquire(&store, id).unwrap();
+        let r = queue_prompt_with(args(id, "carry on"), &store, now, |_, _| async {
+            panic!("nothing is typed into a session its move is carrying")
+        })
+        .await
+        .unwrap();
+        assert!(!r.delivered && r.queued_id.is_some(), "{r:?}");
+        let out = deliver_due_with(&store, id, now, |_, _| async {
+            panic!("nothing is delivered while the move runs")
+        })
+        .await
+        .unwrap();
+        assert!(out.is_none());
+
+        drop(claim);
+        let typed = Mutex::new(Vec::<String>::new());
+        let out = deliver_due_with(&store, id, now, |_, b| {
+            typed.lock().unwrap().push(b);
+            async { Ok(()) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(out.map(|r| r.id), r.queued_id);
+        assert_eq!(*typed.lock().unwrap(), vec!["carry on".to_string()]);
     }
 
     /// A host that does not answer keeps its last-known rows, so its idle

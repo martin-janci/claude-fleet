@@ -142,6 +142,22 @@ describe('KillDialog', () => {
     expect(screen.getByTestId('kill-clean')).toBeTruthy();
   });
 
+  it('a merged PR whose branch was pruned reads clean, with the PR named, and is removed directly (review w30-7)', async () => {
+    inspections['api--merged'] = { ...clean, upstream: null, merged: true };
+    render(KillDialog, {
+      targets: [session('mac', 'api--merged', { id: 4 })],
+      onkill: vi.fn(),
+      oncleaned: vi.fn(),
+      oncancel: vi.fn(),
+    });
+    await flush();
+    expect(screen.getByTestId('kill-clean').textContent).toContain('its PR is merged');
+    await fireEvent.click(screen.getByTestId('kill-cleanup'));
+    await flush();
+    expect(calls('discard_kill_session')).toHaveLength(1);
+    expect(calls('safe_kill_session')).toHaveLength(0);
+  });
+
   it('a failed read is shown, never hidden as clean', async () => {
     inspections['api--odd'] = { ...dirty, error: 'git: not a repository' };
     render(KillDialog, { targets: [session('mac', 'api--odd', { id: 3 })], onkill: vi.fn(), oncleaned: vi.fn(), oncancel: vi.fn() });
@@ -216,6 +232,10 @@ describe('KillDialog', () => {
     expect(workLine({ state: 'dirty', files: [], unpushed: 1, branch: null })).toBe('1 commit not pushed');
     // w10-3: no upstream yet (`-1`) is said, not an empty reason.
     expect(workLine({ state: 'dirty', files: [], unpushed: -1, branch: 'fix-login' })).toBe('branch never pushed');
+    // Review w30-7: a merged PR's pruned branch is not "never pushed".
+    expect(workLine({ state: 'dirty', files: [{ status: 'M', path: 'a' }], unpushed: 0, branch: null, merged: true })).toBe(
+      '1 uncommitted file; its PR is merged',
+    );
     expect(workLine({ state: 'dirty', files: [{ status: 'M', path: 'a' }], unpushed: -1, branch: null })).toBe(
       '1 uncommitted file and branch never pushed',
     );

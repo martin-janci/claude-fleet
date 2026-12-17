@@ -671,6 +671,21 @@ fn a_tracker_move_brings_an_archived_ticket_back() {
     s.upsert_tracker_item(tracker, &write("Fix the login", "In Review"))
         .unwrap();
     assert_eq!(archived(), None, "a status move is");
+    // Review w29-3: a sprint that closes is no move; one it is put into is.
+    let sprint = |iteration: Option<&str>, active: bool| TrackerItemWrite {
+        iteration: iteration.map(Into::into),
+        iteration_active: active,
+        ..write("Fix the login", "In Review")
+    };
+    s.upsert_tracker_item(tracker, &sprint(Some("PLAT Sprint 3"), true))
+        .unwrap();
+    assert!(s.set_item_archived(item.id, true).unwrap());
+    s.upsert_tracker_item(tracker, &sprint(None, false))
+        .unwrap();
+    assert!(archived().is_some(), "its sprint closed");
+    s.upsert_tracker_item(tracker, &sprint(Some("PLAT Sprint 4"), true))
+        .unwrap();
+    assert_eq!(archived(), None, "put into a new sprint");
 }
 
 /// The scoping matrix: master and paired clients see everything; host A
@@ -3678,4 +3693,24 @@ fn a_ticket_of_an_org_is_placed_on_a_host_that_fits_its_org() {
         "{:?}",
         p.excluded
     );
+}
+
+/// Review w20-2: a GitHub issue's brief asks for the closing keyword; no
+/// other tracker's does, nor a key that is not `owner/repo#n`.
+#[test]
+fn a_github_issue_brief_asks_for_the_closing_keyword() {
+    let line = closing_keyword_line(Some("github"), "acme/app#42").unwrap();
+    assert!(line.contains("`Fixes acme/app#42`"), "{line}");
+    assert!(line.ends_with('\n'));
+    assert_eq!(closing_keyword_line(Some("jira"), "acme/app#42"), None);
+    assert_eq!(closing_keyword_line(None, "acme/app#42"), None);
+    for key in [
+        "PROJ-7",
+        "acme/app#",
+        "acme/app#4 2",
+        "a b/app#1",
+        "acme/app#1`\nrm",
+    ] {
+        assert_eq!(closing_keyword_line(Some("github"), key), None, "{key}");
+    }
 }

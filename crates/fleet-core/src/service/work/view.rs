@@ -155,6 +155,18 @@ pub struct WorkTreeFilters {
     /// older hub ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sort: Option<String>,
+    /// One order over every task (review w37-1): the page is cut by
+    /// [`Self::sort`] alone, not first by organisation and group, so a
+    /// List or Board that reads one page gets the most recent tasks of
+    /// every organisation. An older hub ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flat: Option<bool>,
+    /// Leave out done tasks last touched (activity or the tracker's
+    /// change, as the Board's Done window reads it) before this unix time
+    /// (review w37-1): old Done rows the client hides take no place in the
+    /// page. An older hub ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done_since: Option<i64>,
 }
 
 /// [`WorkTreeFilters::sort`]'s values.
@@ -715,6 +727,11 @@ pub struct TreePage {
     /// section's read (`filters.group`).
     #[serde(default)]
     pub hidden_by_filters: u32,
+    /// Top-level done tasks [`WorkTreeFilters::done_since`] left out (the
+    /// client's Done window count, `doneHidden`), with their subtasks; not
+    /// in `hidden_by_filters` (review w44-7). 0 when it is not set.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub done_hidden: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
     pub generated_at: i64,
@@ -3304,8 +3321,14 @@ fn regroup(g: &Graph, s: &TaskSummary<'_>, by: &str) -> Option<GroupRef> {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 struct SortKey(u8, String, u8, String, u8, i64, String);
 
-fn sort_key(t: &WorkTask, org_names: &HashMap<i64, String>, sort: Option<&str>) -> SortKey {
+fn sort_key(
+    t: &WorkTask,
+    org_names: &HashMap<i64, String>,
+    sort: Option<&str>,
+    flat: bool,
+) -> SortKey {
     let (org_rank, org_name) = match t.org_id.and_then(|o| org_names.get(&o)) {
+        _ if flat => (0, String::new()),
         Some(n) => (0, n.to_lowercase()),
         None => (1, String::new()),
     };
@@ -3352,11 +3375,19 @@ fn sort_key(t: &WorkTask, org_names: &HashMap<i64, String>, sort: Option<&str>) 
             t.task_id.clone(),
         ),
     };
+    let (group_none, group_label) = if flat {
+        (0, String::new())
+    } else {
+        (
+            u8::from(t.group.source == "none"),
+            t.group.label.to_lowercase(),
+        )
+    };
     SortKey(
         org_rank,
         org_name,
-        u8::from(t.group.source == "none"),
-        t.group.label.to_lowercase(),
+        group_none,
+        group_label,
         rank,
         number,
         tail,
@@ -3382,9 +3413,66 @@ struct Cursor {
     k: serde_json::Value,
 }
 
+/// [`WorkTreeFilters::done_since`], as the client's Done window reads it
+/// (review w44-7, `task_list.ts`): a done task last touched before `since`
+/// is left out with every task under it, and a subtask follows its root
+/// (the topmost ancestor among `tasks`), so a done subtask of an open
+/// parent stays on the parent's card. For each task: `None` when it stays,
+/// `Some(true)` when it is a root the window leaves out (what `done_hidden`
+/// counts), `Some(false)` when it goes with its root.
+fn done_window(tasks: &[&WorkTask], since: Option<i64>) -> Vec<Option<bool>> {
+    let Some(since) = since else {
+        return vec![None; tasks.len()];
+    };
+    let by_id: HashMap<&str, usize> = tasks
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.task_id.as_str(), i))
+        .collect();
+    let old_done = |t: &WorkTask| {
+        let status = t
+            .status_category
+            .as_deref()
+            .or((t.counts.active > 0).then_some("in_progress"));
+        let touched = t
+            .last_activity_at
+            .unwrap_or(0)
+            .max(t.updated_at.unwrap_or(0));
+        status == Some("done") && touched < since
+    };
+    (0..tasks.len())
+        .map(|i| {
+            let mut root = i;
+            // Bounded as the client's climb: a chain is at most three deep,
+            // and a cycle never loops.
+            for _ in 0..4 {
+                let Some(p) = tasks[root]
+                    .parent_task_id
+                    .as_deref()
+                    .and_then(|p| by_id.get(p).copied())
+                else {
+                    break;
+                };
+                if p == i {
+                    break;
+                }
+                root = p;
+            }
+            old_done(tasks[root]).then_some(root == i)
+        })
+        .collect()
+}
+
+/// The cursor's filters hash. `done_since` is left out (review w44-7): it
+/// narrows which tasks a page holds, never their order, so a client that
+/// computes its Done window afresh for its next page keeps its place.
 fn filters_hash(f: &WorkTreeFilters) -> String {
     use sha2::Digest;
-    let raw = serde_json::to_string(f).unwrap_or_default();
+    let f = WorkTreeFilters {
+        done_since: None,
+        ..f.clone()
+    };
+    let raw = serde_json::to_string(&f).unwrap_or_default();
     hex::encode(&sha2::Sha256::digest(raw.as_bytes())[..8])
 }
 
@@ -3518,8 +3606,14 @@ pub(crate) fn tree_of(g: &Graph, scope: &OrgScope, args: &TreeArgs) -> Result<Tr
         group_by: args.filters.group_by.clone(),
         ..WorkTreeFilters::default()
     };
-    let count_hidden = args.filters.group.is_none() && unfiltered != args.filters;
+    let count_hidden = args.filters.group.is_none()
+        && unfiltered
+            != WorkTreeFilters {
+                done_since: None,
+                ..args.filters.clone()
+            };
     let mut hidden_by_filters = 0u32;
+    let mut done_hidden = 0u32;
     // Section headers count every task under the filters but the group
     // one, so every section of the view has its header and count.
     let mut groups: BTreeMap<(Option<i64>, String), GroupAcc> = BTreeMap::new();
@@ -3533,11 +3627,17 @@ pub(crate) fn tree_of(g: &Graph, scope: &OrgScope, args: &TreeArgs) -> Result<Tr
             }
         }
     }
+    let window = done_window(
+        &summaries.iter().map(|s| &s.task).collect::<Vec<_>>(),
+        args.filters.done_since,
+    );
     let mut matching: Vec<(SortKey, usize)> = Vec::new();
     for (i, summary) in summaries.iter().enumerate() {
         let t = &summary.task;
         if !matches_filters(t, &with_archived, false) {
-            if count_hidden && matches_filters(t, &unfiltered, false) {
+            // A task the Done window hides anyway is not "hidden by
+            // filters": with none set it would not show either.
+            if count_hidden && window[i].is_none() && matches_filters(t, &unfiltered, false) {
                 hidden_by_filters += 1;
             }
             continue;
@@ -3553,7 +3653,24 @@ pub(crate) fn tree_of(g: &Graph, scope: &OrgScope, args: &TreeArgs) -> Result<Tr
             }
             continue;
         }
-        let key = sort_key(t, &org_names, args.filters.sort.as_deref());
+        if let Some(root) = window[i] {
+            if root
+                && args
+                    .filters
+                    .group
+                    .as_deref()
+                    .is_none_or(|gid| gid == t.group.id)
+            {
+                done_hidden += 1;
+            }
+            continue;
+        }
+        let key = sort_key(
+            t,
+            &org_names,
+            args.filters.sort.as_deref(),
+            args.filters.flat == Some(true),
+        );
         let e = groups
             .entry((t.org_id, t.group.id.clone()))
             .or_insert_with(|| (t.group.clone(), 0, key.clone(), BTreeMap::new()));
@@ -3634,6 +3751,7 @@ pub(crate) fn tree_of(g: &Graph, scope: &OrgScope, args: &TreeArgs) -> Result<Tr
         total,
         archived_hidden,
         hidden_by_filters,
+        done_hidden,
         next_cursor,
         generated_at: g.now,
         sections,
@@ -3673,14 +3791,26 @@ fn section_pages(
         group: None,
         ..args.filters.clone()
     };
+    let window = done_window(
+        &summaries.iter().map(|s| &s.task).collect::<Vec<_>>(),
+        args.filters.done_since,
+    );
     let mut buckets: HashMap<SectionKey<'_>, Vec<(SortKey, usize)>> = HashMap::new();
     for (i, s) in summaries.iter().enumerate() {
         let t = &s.task;
-        if matches_filters(t, &rest, false) {
+        if window[i].is_none() && matches_filters(t, &rest, false) {
             buckets
                 .entry((t.org_id, t.group.id.as_str()))
                 .or_default()
-                .push((sort_key(t, org_names, args.filters.sort.as_deref()), i));
+                .push((
+                    sort_key(
+                        t,
+                        org_names,
+                        args.filters.sort.as_deref(),
+                        args.filters.flat == Some(true),
+                    ),
+                    i,
+                ));
         }
     }
     for bucket in buckets.values_mut() {

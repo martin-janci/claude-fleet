@@ -22,6 +22,7 @@ import type { HostRow, SignedOutLogin } from './hosts';
 import { isFinal, type Mission } from './missions';
 import { readPref, writePref } from './prefs';
 import type { SessionRow } from './sessions';
+import { shq } from './shell';
 
 /** The buckets that escalate, worst first, and how a card says each. */
 const WHY: Partial<Record<TriageBucket, string>> = {
@@ -139,10 +140,6 @@ export function loginCardText(host: string, l: SignedOutLogin, token = false): s
  *  "ssh htz then …" reads well but does not run (review 2026-11-03 D1).
  *  For a setup-token profile (`token`) it is `claude setup-token`, whose
  *  token then goes into + Add account. */
-function shq(s: string): string {
-  return /^[A-Za-z0-9_.@%+=:,/-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`;
-}
-
 export function loginShellCommand(host: string, profile: string | null, token = false): string {
   const inner = token
     ? 'claude setup-token'

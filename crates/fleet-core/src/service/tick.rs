@@ -221,6 +221,7 @@ pub fn spawn_reconcile_tick(
         return None;
     };
     tracing::info!("reconcile tick enabled every {}s", period.as_secs());
+    service::sessions::note_probe_period(period.as_secs());
 
     // J5 quick answer: after each pass, new agent questions are asked about
     // in a task of their own (off by default; one short lock when off).

@@ -356,7 +356,9 @@ other in one repository, touches?: [the repository paths or globs it will change
 \"src/store/**\"]; Fleet does not run two items whose touches meet side by side}; \
 add_dep {item_id, \
 depends_on}; remove_dep {item_id, depends_on}; run {item_id, role?: implement | review | test \
-| research | integrate}; retry {item_id, note?}; cancel {item_id}; hold {item_id}; ask \
+| research | integrate}; retry {item_id, note?}; cancel {item_id} (stops its runs and also holds the item: only a \
+person releases a hold, so you cannot run it again); hold {item_id} (the same, without \
+stopping anything); ask \
 {question, options?}; complete {evidence?}; note {text}. Use [] when nothing needs judgment.";
 
 /// How [`PLANNER_PROMPT`] opens, and how it opens instead when the planner

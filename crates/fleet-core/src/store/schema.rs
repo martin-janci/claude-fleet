@@ -2815,6 +2815,11 @@ pub fn open_failure_advice<'a>(e: &rusqlite::Error, corrupt: &'a str) -> &'a str
     }
 }
 
+/// Set once [`Store::release_dangling_session_refs`] has run on a database:
+/// when (unix seconds). Outside the settings registry, like
+/// `internal.work_retention_last_sweep`.
+const SESSION_REFS_RELEASED_KEY: &str = "internal.session_refs_released";
+
 impl Store {
     pub(super) fn migrate(&self) -> Result<()> {
         // Downgrade guard, before anything is written: a database a newer
@@ -3270,9 +3275,27 @@ impl Store {
     /// a session is dropped rather than released (review w01-1), since its
     /// owner cannot be told any more. A PR's opener is released only when no
     /// session holds the id: a later session adopting a PR is legitimate.
-    /// Runs on every open; idempotent, and every statement is answered by an
-    /// index (migration 232) or reads one small table.
+    /// Every statement is answered by an index (migration 232) or reads one
+    /// small table.
+    ///
+    /// Runs ONCE per database ([`SESSION_REFS_RELEASED_KEY`], review w07-5):
+    /// from 232 on the trigger releases every reference on every delete
+    /// path, so there is nothing left for a later pass to find, and the
+    /// reuse test compares two clocks. `sessions.created_at` is the HOST's
+    /// (tmux `session_created`), the rows' `at` is the hub's; on a host
+    /// whose clock runs more than the slack ahead, every row written early
+    /// in a LIVE session matched on each start, and a library row left its
+    /// session, a routine decision was deleted and Jev's runs were asked
+    /// (and paid for) again.
     fn release_dangling_session_refs(&self) -> Result<usize> {
+        let done: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM settings WHERE key = ?1)",
+            [SESSION_REFS_RELEASED_KEY],
+            |r| r.get(0),
+        )?;
+        if done {
+            return Ok(0);
+        }
         let slack = crate::store::control_journal::SESSION_ID_REUSE_SLACK_SECS;
         let mut n = 0;
         for table in ["library_items", "downloads"] {
@@ -3314,6 +3337,13 @@ impl Store {
              WHERE session_id IS NOT NULL \
                AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = pull_requests.session_id)",
             [],
+        )?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+            rusqlite::params![
+                SESSION_REFS_RELEASED_KEY,
+                crate::store::now_unix().to_string()
+            ],
         )?;
         Ok(n)
     }
@@ -8357,7 +8387,12 @@ mod tests {
             "UPDATE library_items SET session_id = NULL WHERE session_id = 5",
             "UPDATE downloads SET session_id = NULL WHERE session_id = 5",
             "UPDATE routine_decisions SET session_id = NULL WHERE session_id = 5",
-            "SELECT COALESCE(SUM(cost_micros), 0) FROM agent_jobs WHERE rule_id = 1 AND updated_at >= 0",
+            // Review w07-6: the cost query as it is issued (it reads the
+            // run trace by time since w74-1, not `agent_jobs` by rule).
+            &crate::store::agents::AGENT_RULE_COST_SINCE_SQL
+                .replace("?1", "1")
+                .replace("?2", "0"),
+            "SELECT id FROM agent_jobs WHERE rule_id = 1 AND updated_at >= 0",
             "SELECT id FROM agent_actions WHERE job_id = 1",
         ] {
             let plan: Vec<String> = c
@@ -8372,6 +8407,34 @@ mod tests {
                 "{stmt}: {plan:?}"
             );
         }
+
+        // Review w07-5: the repair ran once. A live session on a host whose
+        // clock is 25 minutes ahead (`created_at` is the host's, `at` the
+        // hub's) keeps what was stored in its first minutes over a restart.
+        c.execute_batch(&format!(
+            "INSERT INTO sessions (id, tmux_name, host_alias, created_at, last_activity_at, status)
+               VALUES (20, 'ahead', 'h', {ahead}, {ahead}, 'running');
+             INSERT INTO library_items (at, kind, host_alias, session_id, path, name)
+               VALUES ({new}, 'upload', 'h', 20, '/z', 'z');
+             INSERT INTO decision_runs (at, feature, subject_kind, subject_id, mode, provider,
+                                        question_version)
+               VALUES ({new}, 'f', 'session', '20', 'shadow', 'p', 'q');",
+            ahead = new + 1500
+        ))
+        .unwrap();
+        drop(s);
+        let s = Store::open_with_bus(&path, Arc::new(crate::events::NoopEventBus)).unwrap();
+        let c = s.conn_for_test();
+        let kept: i64 = c
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM library_items WHERE session_id = 20) \
+                      + (SELECT COUNT(*) FROM decision_runs \
+                          WHERE subject_kind = 'session' AND subject_id = '20')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, 2);
     }
 }
 

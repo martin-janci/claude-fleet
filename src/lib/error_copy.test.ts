@@ -43,7 +43,7 @@ describe('error copy', () => {
   it('says a timed-out call may have gone through unless it was a read', () => {
     const e = { code: 'E_SSH_TIMEOUT', message: 'ssh mercury: timed out after 10 s' };
     expect(errorText(e)).toBe(
-      'The host took too long to answer over SSH. It may have gone through anyway. The list refreshes; check it before trying again',
+      'The SSH connection to the host timed out or dropped. It may have gone through anyway. The list refreshes; check it before trying again',
     );
     expect(errorText({ code: 'E_TIMEOUT', message: 'x' })).toMatch(/^That took too long to answer\. It may have gone through/);
     expect(errorText({ code: 'E_HUB_TIMEOUT', message: 'x', details: { outcome_unknown: true } })).toContain('may have gone through');
@@ -57,7 +57,7 @@ describe('error copy', () => {
     expect(errorSentence({ code: 'E_AGENT_PROTOCOL', message: 'x' })).toContain('It may have gone through');
     expect(errorDetail(e)).toBe('E_SSH_TIMEOUT: ssh mercury: timed out after 10 s');
     // A read (LoadError, a list refresh) gets the sentence alone.
-    expect(errorText(e, { read: true })).toBe('The host took too long to answer over SSH');
+    expect(errorText(e, { read: true })).toBe('The SSH connection to the host timed out or dropped');
     expect(errorSentence({ code: 'E_TIMEOUT', message: 'x' }, { read: true })).toBe('That took too long to answer.');
     expect(errorText({ code: 'E_AGENT_PROTOCOL', message: 'x' }, { read: true })).not.toContain('gone through');
   });

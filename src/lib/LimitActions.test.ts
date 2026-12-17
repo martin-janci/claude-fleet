@@ -17,6 +17,7 @@ import {
   resetText,
   switchCheck,
   usedText,
+  waitOf,
   waitingOut,
 } from './account_limits';
 import type { Result } from './result';
@@ -127,6 +128,36 @@ describe('LimitActions', () => {
     await fireEvent.click(screen.getByTestId('limit-wait'));
     await fireEvent.click(screen.getByTestId('limit-unwait'));
     expect(get(waitingOut).has(sess.id)).toBe(false);
+    expect(screen.getByTestId('limit-switch')).toBeTruthy();
+  });
+
+  it('Switch instead keeps its click from the row it sits in (review w09-5)', async () => {
+    const sess = session('mac', 'a');
+    const rowClick = vi.fn();
+    render(LimitActions, { props: { sess, resetsAt: RESET_WEEK, accountName: name } });
+    // Above the root Svelte delegates clicks at, where the row's handler is.
+    document.body.addEventListener('click', rowClick);
+    try {
+      await fireEvent.click(screen.getByTestId('limit-wait'));
+      await fireEvent.click(screen.getByTestId('limit-unwait'));
+      expect(rowClick).not.toHaveBeenCalled();
+    } finally {
+      document.body.removeEventListener('click', rowClick);
+    }
+  });
+
+  it('a wait chosen on one account does not hold once the row is on another (review w17-6)', async () => {
+    const sess = session('mac', 'a', { account_uuid: 'acc-own' });
+    const first = render(LimitActions, { props: { sess, resetsAt: RESET_WEEK, accountName: name } });
+    await fireEvent.click(screen.getByTestId('limit-wait'));
+    expect(screen.getByTestId('limit-waiting')).toBeTruthy();
+    expect(waitOf(get(waitingOut), sess)).toBe(RESET_WEEK);
+    first.unmount();
+    // Resumed under another login, which reached its own line later.
+    const moved = { ...sess, account_uuid: 'acc-spare' };
+    expect(waitOf(get(waitingOut), moved)).toBeUndefined();
+    render(LimitActions, { props: { sess: moved, resetsAt: RESET_WEEK + 3600, accountName: name } });
+    expect(screen.queryByTestId('limit-waiting')).toBeNull();
     expect(screen.getByTestId('limit-switch')).toBeTruthy();
   });
 

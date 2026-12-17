@@ -1287,7 +1287,7 @@ async fn finish_by_markers(
     }
     for task in &remind {
         let text = crate::service::work::report::marker_reminder(task.id, &task.nonce);
-        if let Err(e) = crate::service::sessions::send_system_prompt(
+        if let Err(e) = crate::service::sessions::send_system_prompt_in_lane(
             &worker.host_alias,
             &worker.tmux_name,
             &text,

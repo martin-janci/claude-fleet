@@ -348,6 +348,9 @@ fn backup_before_migrate_with(
     }
     let dir = data_dir.join("backups");
     crate::store::backup::create_private_dir(&dir)?;
+    // A copy an earlier start had cut short (review w35-3) goes before the
+    // room for this one is judged.
+    prune_parts(&dir, now);
     let same_schema: Vec<String> = pre_migrate_names(&dir)
         .into_iter()
         .filter(|(schema, _, _)| *schema == from.to_string())
@@ -485,15 +488,17 @@ fn db_bytes(db: &Path) -> u64 {
     size(db).saturating_add(size(Path::new(&wal)))
 }
 
-/// Remove `daily-*.db.part` files in `dir` older than a day.
+/// Remove `*.db.part` files in `dir` older than a day, whatever their
+/// prefix (review w35-3): a pre-migration copy cut short by a kill leaves
+/// one the size of the database, and the next start uses a new stamp, so
+/// nothing else ever removes it. No copy takes a day.
 fn prune_parts(dir: &Path, now: i64) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let prefix = format!("{DAILY_PREFIX}-");
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        if !(name.starts_with(&prefix) && name.ends_with(".db.part")) {
+        if !name.ends_with(".db.part") {
             continue;
         }
         let old = e
@@ -639,13 +644,15 @@ mod tests {
         let now = crate::store::now_unix();
         let old = dir.path().join("daily-20200101-000000.db.part");
         let fresh = dir.path().join("daily-20990101-000000.db.part");
-        let other = dir.path().join("pre-0.6.4.db.part");
-        for p in [&old, &fresh, &other] {
+        // Review w35-3: a pre-migration copy cut short is stranded too.
+        let other = dir.path().join("pre-migrate-231-20261201-000000.db.part");
+        let kept = dir.path().join("daily-20200101-000000.db");
+        for p in [&old, &fresh, &other, &kept] {
             std::fs::write(p, b"x").unwrap();
         }
         let two_days_ago =
             std::time::UNIX_EPOCH + Duration::from_secs((now - 2 * BACKUP_EVERY_SECS) as u64);
-        for p in [&old, &other] {
+        for p in [&old, &other, &kept] {
             std::fs::File::options()
                 .write(true)
                 .open(p)
@@ -654,8 +661,8 @@ mod tests {
                 .unwrap();
         }
         prune_parts(dir.path(), now);
-        assert!(!old.exists());
-        assert!(fresh.exists() && other.exists());
+        assert!(!old.exists() && !other.exists());
+        assert!(fresh.exists() && kept.exists());
     }
 
     /// Review w02-4: a reading that never returns (a hung NAS mount) stops

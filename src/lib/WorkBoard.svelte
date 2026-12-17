@@ -89,6 +89,7 @@
     boardStep,
     displayTitle,
     groupTasksForBoard,
+    listingFilters,
     unplacedNote,
     type BoardLane,
     type TaskNode,
@@ -166,7 +167,12 @@
     const want = liveScope(get(boardScope), sprints);
     const filters = boardFilters(get(workViewFilters), want);
     const key = JSON.stringify([filters, want]);
-    const r = await workTree({ filters, limit: 200, per_task: 3, with_missions: true });
+    const r = await workTree({
+      filters: listingFilters(filters, Math.floor(Date.now() / 1000), typeof want !== 'number'),
+      limit: 200,
+      per_task: 3,
+      with_missions: true,
+    });
     if (mine !== seq) return false;
     loaded = true;
     if (!r.ok) {
@@ -286,10 +292,13 @@
     const taskId = `item:${r.value.id}`;
     // A task the filters hide must not vanish without a word, or the
     // person adds it again.
-    if ((await load()) && !more && !tasks.some((t) => t.task_id === taskId)) {
+    // Also when the hub held more than the page: a new task has no org
+    // and no activity, so it sorts after the page and is just as unseen
+    // (review w37-1).
+    if ((await load()) && !tasks.some((t) => t.task_id === taskId)) {
       push({
         kind: 'info',
-        message: 'Task created; hidden by the current filters.',
+        message: more ? 'Task created; not in the tasks shown here.' : 'Task created; hidden by the current filters.',
         action: { label: 'Open', run: () => openTask(taskId) },
       });
     }
@@ -553,7 +562,7 @@
       </p>
     {/if}
     {#if more}
-      <p class="muted pad" data-testid="work-board-more">Showing the 200 most recent tasks. Narrow the Work view's filters to see the rest.</p>
+      <p class="muted pad" data-testid="work-board-more">Showing 200 tasks only; more are not shown. Narrow the Work view's filters to see the rest.</p>
     {/if}
     {@const facets = workFacets({ ...$workViewFilters, status: undefined })}
     {#if facets.length > 0 && columns.lanes.every((l) => (columns.cards[l.id] ?? []).length === 0)}

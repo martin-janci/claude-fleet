@@ -1030,10 +1030,17 @@ impl Store {
             // treats as "leave this row out of the reaped set", wrongly
             // exempting it.
             if let Some(c) = &lost_ttl_cutoff {
+                // A `bg` row is kept only through the pass that marked it
+                // (so its loss is seen once): nothing resumes a pane-less
+                // row, and the TTL kept it listed for two weeks with no
+                // Restore (review w13-4).
+                head.push(&now);
+                let marked_now = head.len();
                 head.push(c);
                 exempt.push_str(&format!(
                     " AND NOT COALESCE((claude_session_id IS NOT NULL \
                                         AND kind != 'external' \
+                                        AND (kind != 'bg' OR lost_at >= ?{marked_now}) \
                                         AND lost_reason IN ('host_reboot','tmux_server_gone','process_died') \
                                         AND (lost_at >= ?{n} \
                                              OR EXISTS (SELECT 1 FROM session_events e \
@@ -1135,6 +1142,10 @@ impl Store {
                 params_then(rusqlite::params![now], &pre_ghost_ids).as_slice(),
             )?;
             Store::release_pr_openers_in(tx, &pre_ghost_ids)?;
+            // The reaped controller's record goes with its row (w07-1).
+            for id in &pre_ghost_ids {
+                super::sessions::clear_controller_record_where(tx, "s.id = ?1", id)?;
+            }
             tx.execute(
                 &format!("DELETE FROM sessions WHERE id IN ({phs})"),
                 rusqlite::params_from_iter(&pre_ghost_ids),
@@ -2761,6 +2772,63 @@ mod tests {
             assert_eq!(row.kind, "external");
             assert_eq!(row.status, "running", "external row ghosted on pass {pass}");
         }
+    }
+
+    /// Review w13-4: a `claude --bg` row lost to a reboot is not kept for
+    /// the lost-session TTL. Nothing resumes a pane-less row, so it is
+    /// reaped like any other ghost, while a tmux row of the same loss
+    /// waits out the TTL for its Restore.
+    #[test]
+    fn a_bg_row_lost_to_a_reboot_is_not_kept_for_the_lost_ttl() {
+        let store = Store::open_in_memory().unwrap();
+        store.upsert_host("alpha").unwrap();
+        store
+            .upsert_bg_session(
+                "alpha",
+                "bg:sess-uuid-1",
+                None,
+                "sess-uuid-1",
+                Some("working"),
+                100,
+                "bg",
+                100,
+            )
+            .unwrap();
+        let pane = store
+            .upsert_session("work-a", "alpha", None, None, 1, 1, "running", None)
+            .unwrap();
+        store.set_claude_session_id(pane, "c-a").unwrap();
+        store
+            .conn_ref()
+            .execute(
+                "UPDATE sessions SET status = 'ghost', lost_at = 900, lost_reason = 'host_reboot'",
+                [],
+            )
+            .unwrap();
+        // A pass inside the TTL (the cutoff is before the loss).
+        let mut out = Vec::new();
+        for kind in [KIND_TMUX, KIND_PANE_LESS] {
+            Store::ghost_and_clean(
+                store.conn_ref(),
+                "alpha",
+                &[],
+                1_000,
+                kind,
+                None,
+                Some(500),
+                None,
+                None,
+                &mut out,
+            )
+            .unwrap();
+        }
+        let left: Vec<String> = store
+            .list_sessions_for_host("alpha")
+            .unwrap()
+            .into_iter()
+            .map(|r| r.tmux_name)
+            .collect();
+        assert_eq!(left, ["work-a"]);
     }
 
     #[test]

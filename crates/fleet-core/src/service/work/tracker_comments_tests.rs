@@ -392,6 +392,9 @@ async fn a_comment_fleet_posted_is_shown_once_until_it_is_deleted_in_fleet() {
         ["10"],
         "fleet shows its own post as its own comment"
     );
+    // Review w29-4: the brief has no fleet copy, so it keeps the post.
+    let tail = brief_extras(&w.store, &plan_for(&w), &w.net()).await;
+    assert!(tail.contains("Bob (2026-10-02): second"), "{tail}");
     // Deleted in fleet: the tracker keeps it, so it shows from there.
     w.store
         .lock()
@@ -445,6 +448,9 @@ fn deleting_a_comment_mid_send_keeps_its_post_to_settle() {
     {
         let s = w.store.lock().unwrap();
         assert!(s.mark_tracker_write_sending(id).unwrap());
+        // Review w29-6: the in-flight marker is not served as an error.
+        let post = s.get_comment(c.id).unwrap().unwrap().tracker_post.unwrap();
+        assert_eq!(post.error, None, "{post:?}");
         s.delete_comment(c.id, None, "desktop").unwrap();
         assert!(s
             .fail_pending_writes(w.tracker, "comment", "Post comments was turned off")

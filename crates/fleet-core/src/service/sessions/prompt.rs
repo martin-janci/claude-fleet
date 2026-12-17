@@ -290,7 +290,7 @@ async fn run_local_script(
 /// Validating `host_alias` / `tmux_name` is the caller's job — both callers
 /// do it (`crate::validate::host_alias` / `tmux_name_addressable`) before
 /// building the script this runs.
-async fn run_tmux_script(
+pub(super) async fn run_tmux_script(
     host_alias: &str,
     ssh: &dyn crate::ssh::SshExec,
     script: &str,
@@ -334,10 +334,14 @@ async fn run_tmux_script(
             ),
         ));
     }
-    // ssh exiting 255 without the typing mark never reached the host: a
-    // transport failure, not a tmux one, and nothing was typed.
+    // ssh exiting 255 without the typing mark: a transport failure, not a
+    // tmux one, and nothing was typed. The mark is the authority here, so
+    // the code is `E_SSH` whatever `host_unreached` read in ssh's words:
+    // callers retry it rather than report "may have been typed" (reviews
+    // r5-03-2, w48-2).
     if host_alias != "local" {
-        if let Some(e) = crate::ssh::host_unreached(host_alias, &out) {
+        if let Some(mut e) = crate::ssh::host_unreached(host_alias, &out) {
+            e.code = codes::E_SSH.to_string();
             return Err(e);
         }
     }
@@ -1015,6 +1019,97 @@ pub async fn send_system_prompt(
     .await
 }
 
+/// [`send_system_prompt`] in the session's typing lane (review w32-1), for
+/// a caller that does not hold it already: a fleet reminder, a nudge or a
+/// message header never lands inside, or glued onto, a queued prompt's
+/// paste-then-Enter. Checked again on the row read in the lane: a session
+/// at a dialog or stuck, or one being moved (review w44-5: a turn typed
+/// into the source during the carry forks it), is refused
+/// (`E_INVALID_STATE`), since Enter would answer the dialog. A caller
+/// already in the lane (inside `deferred::send_direct`) calls
+/// [`send_system_prompt`] itself.
+pub async fn send_system_prompt_in_lane(
+    host_alias: &str,
+    tmux_name: &str,
+    prompt: &str,
+    submit: bool,
+    store: &Mutex<Store>,
+    ssh: &Arc<SshClient>,
+) -> Result<(), IpcError> {
+    match send_system_prompt_in_lane_unless_busy(host_alias, tmux_name, prompt, submit, store, ssh)
+        .await?
+    {
+        LaneSend::Sent => Ok(()),
+        LaneSend::NotNow(e) => Err(e),
+    }
+}
+
+/// What [`send_system_prompt_in_lane_unless_busy`] did.
+#[derive(Debug)]
+pub enum LaneSend {
+    Sent,
+    /// Nothing was typed, for a reason that passes (a dialog, a stuck
+    /// session, a move in flight): the `E_INVALID_STATE` refusal
+    /// [`send_system_prompt_in_lane`] returns. A caller that retries on a
+    /// later pass treats it as "not now" rather than a failure (review
+    /// w44-4).
+    NotNow(IpcError),
+}
+
+/// [`send_system_prompt_in_lane`], telling a refusal that passes apart from
+/// a failure.
+pub async fn send_system_prompt_in_lane_unless_busy(
+    host_alias: &str,
+    tmux_name: &str,
+    prompt: &str,
+    submit: bool,
+    store: &Mutex<Store>,
+    ssh: &Arc<SshClient>,
+) -> Result<LaneSend, IpcError> {
+    let id = crate::ipc_error::lock(store)?
+        .get_session(tmux_name, host_alias)?
+        .map(|r| r.id)
+        .ok_or_else(|| {
+            IpcError::new(
+                codes::E_NOTFOUND,
+                format!("session {tmux_name} not found on {host_alias}"),
+            )
+        })?;
+    let _lane = super::deferred::typing_lane(store, id).await;
+    if let Some(e) = lane_refusal(store, id, tmux_name, submit)? {
+        return Ok(LaneSend::NotNow(e));
+    }
+    send_system_prompt(host_alias, tmux_name, prompt, submit, store, ssh).await?;
+    Ok(LaneSend::Sent)
+}
+
+/// Why nothing may be typed into session `id` now, read in its lane.
+fn lane_refusal(
+    store: &Mutex<Store>,
+    id: i64,
+    tmux_name: &str,
+    submit: bool,
+) -> Result<Option<IpcError>, IpcError> {
+    if crate::service::move_session::move_in_flight(store, id) {
+        return Ok(Some(IpcError::new(
+            codes::E_INVALID_STATE,
+            format!("session {tmux_name} is being moved; nothing was typed"),
+        )));
+    }
+    if let Some(row) = crate::ipc_error::lock(store)?.get_session_by_id(id)? {
+        if submit && (row.claude_status.as_deref() == Some("blocked") || row.stuck_kind.is_some()) {
+            return Ok(Some(IpcError::new(
+                codes::E_INVALID_STATE,
+                format!(
+                    "session {tmux_name} is waiting on {}; nothing was typed",
+                    row.stuck_kind.as_deref().unwrap_or("a dialog")
+                ),
+            )));
+        }
+    }
+    Ok(None)
+}
+
 // --- broadcast_prompt (fan-out to matching work sessions) ------------------
 
 /// Filter narrowing which work sessions a broadcast targets. Any field left
@@ -1330,10 +1425,51 @@ pub async fn capture_session_output(
 ) -> Result<String, IpcError> {
     let (host, name) = crate::service::repo::session_target(store, session_id)?;
     let tmux = exec_for(&host, ssh);
-    match clamp_scrollback(scrollback_lines) {
+    let text = match clamp_scrollback(scrollback_lines) {
         Some(n) => tmux.capture_pane_scrollback(&name, n).await,
         None => tmux.capture_pane(&name).await,
+    }?;
+    if !text.trim().is_empty() {
+        return Ok(text);
     }
+    // The capture answers "" for a pane that is not there and for a host
+    // that was never reached (right for the pollers, which keep waiting).
+    // Here it would be worded "the pane is empty", a success: Control then
+    // concludes the agent printed nothing and waits (review w18-3). Say
+    // which it is.
+    let lost = lock(store)?
+        .get_session_by_id(session_id)?
+        .is_none_or(|r| r.lost_at.is_some() || r.status == "ghost");
+    if lost {
+        return Err(no_pane(&name, &host));
+    }
+    let probe = format!(
+        "tmux has-session -t {} 2>/dev/null",
+        crate::shell::quote(&crate::tmux::exact_session(&name))
+    );
+    match crate::ssh::run_shell_reached(
+        ssh.as_ref(),
+        &host,
+        &probe,
+        std::time::Duration::from_secs(10),
+    )
+    .await
+    {
+        // Any transport failure: an unreached host is not "the pane is
+        // empty" (reviews w18-3, w48-1).
+        Err(e) if codes::is_transport_failure(&e.code) => Err(e),
+        // tmux's own "no such session" (or no server): exit 1.
+        Ok(out) if out.status.code() == Some(1) => Err(no_pane(&name, &host)),
+        // There, and blank; or the probe could not tell.
+        _ => Ok(text),
+    }
+}
+
+fn no_pane(name: &str, host: &str) -> IpcError {
+    IpcError::new(
+        codes::E_NOTFOUND,
+        format!("session {name} has no pane on {host}: it ended or was lost, so there is nothing to capture"),
+    )
 }
 
 /// Default `max_lines` for a pane capture: the tail of the pane returned when

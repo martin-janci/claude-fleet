@@ -15,6 +15,10 @@ pub struct SshHost {
     pub hostname: Option<String>,
     pub user: Option<String>,
     pub port: Option<u16>,
+    /// The block reaches the host through another one (`ProxyJump` /
+    /// `ProxyCommand`, not `none`): a failure to connect may be the jump's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub proxied: bool,
 }
 
 /// Parse a slice of `~/.ssh/config` lines into a list of named hosts. We
@@ -47,6 +51,8 @@ pub fn parse(input: &str) -> Vec<SshHost> {
     let mut nested_block = false;
     // One frame per open include: what to restore at its end.
     let mut frames: Vec<(Vec<usize>, bool, bool, bool)> = Vec::new();
+    // Indices into `hosts` that already took a ProxyJump / ProxyCommand.
+    let mut proxy_seen: Vec<usize> = Vec::new();
     // A byte-order mark is not part of the first keyword: Windows editors
     // (older Notepad) save `.ssh\config` with one, and the first `Host` line
     // would otherwise be lost.
@@ -99,6 +105,7 @@ pub fn parse(input: &str) -> Vec<SshHost> {
                             hostname: None,
                             user: None,
                             port: None,
+                            proxied: false,
                         });
                         listed.push(false);
                         hosts.len() - 1
@@ -125,6 +132,17 @@ pub fn parse(input: &str) -> Vec<SshHost> {
             continue;
         }
         let value = value.trim();
+        if matches!(key_l.as_str(), "proxyjump" | "proxycommand") {
+            // The first value wins here too, and `none` is a value: it
+            // turns a later (wildcard) proxy off for this host.
+            for &i in &current {
+                if !proxy_seen.contains(&i) {
+                    proxy_seen.push(i);
+                    hosts[i].proxied = !value.eq_ignore_ascii_case("none");
+                }
+            }
+            continue;
+        }
         for &i in &current {
             let host = &mut hosts[i];
             match key_l.as_str() {

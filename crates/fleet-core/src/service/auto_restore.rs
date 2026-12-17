@@ -1488,6 +1488,27 @@ mod tests {
         }
     }
 
+    /// Review w08-4: the operator feed says "fleet brings it back" only for
+    /// a loss the tick takes. A row lost before it had a conversation id
+    /// gets no `auto_restore_*` event at all.
+    #[test]
+    fn a_loss_with_nothing_to_resume_is_not_one_the_tick_takes() {
+        let s = Store::open_in_memory().unwrap();
+        s.upsert_host("h").unwrap();
+        let bare = s
+            .upsert_session("a", "h", None, None, 1, 1, "running", None)
+            .unwrap();
+        let resumable = s
+            .upsert_session("b", "h", None, None, 1, 1, "running", None)
+            .unwrap();
+        s.set_claude_session_id(resumable, "c-b").unwrap();
+        s.mark_host_sessions_lost("h", "host_reboot", &[], 100, 0)
+            .unwrap();
+        let row = |id| s.get_session_by_id(id).unwrap().unwrap();
+        assert!(!tick_restores(&s, &row(bare)));
+        assert!(tick_restores(&s, &row(resumable)));
+    }
+
     /// Review w27-5: only a safe remove still waiting keeps a lost row out
     /// of auto-restore; one that failed earlier does not leave it lost.
     #[test]

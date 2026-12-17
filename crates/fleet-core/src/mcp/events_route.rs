@@ -894,6 +894,14 @@ pub(crate) fn fence_frame_as(
 /// `list_accounts` and `account_usage` serve it (review w88-3). Every other
 /// kind, and an unfenced stream, passes.
 fn org_sees_account_frame(scope: &ViewScope, msg: &EventMessage, store: &Mutex<Store>) -> bool {
+    // A removed account is one no host is logged in to any more, so it is
+    // in no scope by construction and the fence below dropped every
+    // `account:removed` for a bound device, which then listed the account
+    // until it reconnected (review w08-3). The frame carries a bare uuid: a
+    // stream that never heard of the account drops it.
+    if msg.name == "account:removed" {
+        return true;
+    }
     let field = match msg.kind() {
         "account" => "uuid",
         "account_usage" => "account_uuid",
@@ -3333,7 +3341,6 @@ mod tests {
         for uuid in ["ua", "ub"] {
             let frames = [
                 frame("account:upserted", serde_json::json!({ "uuid": uuid })),
-                frame("account:removed", serde_json::json!({ "uuid": uuid })),
                 frame(
                     "account_usage:updated",
                     serde_json::json!({ "account_uuid": uuid }),
@@ -3349,5 +3356,12 @@ mod tests {
                 assert!(fence_frame(&free, f, &store).is_some(), "{}", f.name);
             }
         }
+        // Review w08-3: an account is removed once no host is logged in to
+        // it, so it is in nobody's scope when its frame goes out. A bound
+        // stream must still hear that it is gone.
+        store.lock().unwrap().set_host_account("h-a", None).unwrap();
+        let gone = frame("account:removed", serde_json::json!({ "uuid": "ua" }));
+        assert!(fence_frame(&bound, &gone, &store).is_some());
+        assert!(fence_frame(&free, &gone, &store).is_some());
     }
 }

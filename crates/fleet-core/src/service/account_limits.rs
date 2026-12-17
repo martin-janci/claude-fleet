@@ -189,6 +189,26 @@ pub fn used_pct_family(
     }
 }
 
+/// [`used_pct_on`] for ranking and showing a login: a reading whose windows
+/// have all ended, one of them at a known reset, is `0.0`, not "no
+/// reading". That is the usual spare login: nothing ran on it since, so no
+/// newer reading came, and its windows reset (review w31-2). A reading that
+/// lapsed only by its age (no reset time) stays `None`.
+pub fn login_used_on(
+    usage: &AccountUsage,
+    fetched_at: Option<i64>,
+    now: i64,
+    launch_model: Option<&str>,
+) -> Option<f64> {
+    used_pct_on(usage, fetched_at, now, launch_model).or_else(|| {
+        [&usage.five_hour, &usage.seven_day]
+            .into_iter()
+            .flatten()
+            .any(|w| w.resets_at.is_some_and(|at| at <= now))
+            .then_some(0.0)
+    })
+}
+
 /// [`used_pct`] of one reading, fetched at `fetched_at`.
 pub fn used_pct_of(usage: &AccountUsage, fetched_at: Option<i64>, now: i64) -> Option<f64> {
     let live = |w: &Option<Window>, len: i64| {
@@ -221,7 +241,7 @@ pub fn host_logins_on(
 ) -> Vec<HostLogin> {
     logins_with(host, |uuid| {
         let snap = usage.iter().find(|s| s.account_uuid == uuid)?;
-        let used = used_pct_on(snap.usage.as_ref()?, snap.fetched_at, now, launch_model)?;
+        let used = login_used_on(snap.usage.as_ref()?, snap.fetched_at, now, launch_model)?;
         Some((used, snap.fetched_at))
     })
 }
@@ -599,7 +619,7 @@ pub fn login_accounts_on(
     let pause_at = pause_at_pct(s);
     let logins = logins_with(&host, |uuid| {
         snaps.iter().find(|r| r.account_uuid == uuid).and_then(|r| {
-            used_pct_on(&r.usage, Some(r.fetched_at), now, launch_model)
+            login_used_on(&r.usage, Some(r.fetched_at), now, launch_model)
                 .map(|u| (u, Some(r.fetched_at)))
         })
     });
@@ -722,7 +742,7 @@ fn best_login(
     let flagged = Flagged::in_store(s);
     let all = logins_with(&host, |uuid| {
         snaps.iter().find(|r| r.account_uuid == uuid).and_then(|r| {
-            used_pct_on(&r.usage, Some(r.fetched_at), now, launch_model)
+            login_used_on(&r.usage, Some(r.fetched_at), now, launch_model)
                 .map(|u| (u, Some(r.fetched_at)))
         })
     });
@@ -732,11 +752,17 @@ fn best_login(
             keep(l) && !crate::service::login_health::is_signed_out(&host, l.profile.as_deref())
         })
         .collect();
+    // A login with room is one whose account has not spent its daily limit
+    // either: a reading whose windows reset reads 0% (w31-2), and the start
+    // would still be refused on such an account (review w42-3).
     let least = |under: bool| {
         min_pick(
             kept.iter().filter_map(|l| {
                 let u = l.used_pct.unwrap_or(100.0);
-                (!under || l.used_pct.is_some_and(|u| u < pause_at)).then_some((u, l))
+                (!under
+                    || (l.used_pct.is_some_and(|u| u < pause_at)
+                        && !daily_spent(s, &l.account_uuid, now)))
+                .then_some((u, l))
             }),
             now,
         )
@@ -1358,6 +1384,25 @@ mod tests {
         );
     }
 
+    /// Review w42-3: a login with room by its windows (a reading whose
+    /// windows reset reads 0%) whose account spent its daily limit is not
+    /// the freer login: the start would be refused there.
+    #[test]
+    fn a_measured_login_whose_daily_limit_is_spent_is_not_the_freer_one() {
+        let s = Store::open_in_memory().unwrap();
+        seed_usage(&s, "mac", None, "acct-full", 95.0, NOW);
+        seed_usage(&s, "mac", Some("spent"), "acct-spent", 0.0, NOW);
+        seed_usage(&s, "mac", Some("room"), "acct-room", 40.0, NOW);
+        let pick = |s: &Store| {
+            freer_login_for(s, None, "mac", "acct-full", NOW)
+                .unwrap()
+                .and_then(|l| l.profile)
+        };
+        assert_eq!(pick(&s).as_deref(), Some("spent"), "0% ranks first");
+        seed_daily_spend(&s, "acct-spent", 1.0, 2.0, NOW);
+        assert_eq!(pick(&s).as_deref(), Some("room"));
+    }
+
     /// Step 4.4 server-side: a login past the line is refused with the
     /// account named and the login with headroom offered; under the line,
     /// without a reading, or confirmed by the caller, a start goes ahead.
@@ -1940,5 +1985,45 @@ mod tests {
             assert!(body.contains(&format!("  {field}:")), "{field} in {body}");
         }
         assert!(!body.contains("  login"), "{body}");
+    }
+
+    /// Review w31-2: a reading whose windows have reset since is 0% used,
+    /// not "no reading"; one that only aged out stays unknown.
+    #[test]
+    fn a_reading_whose_windows_reset_is_zero_not_unknown() {
+        let now = 100_000;
+        let reset = AccountUsage {
+            five_hour: Some(Window {
+                utilization: 0.0,
+                resets_at: None,
+            }),
+            seven_day: Some(Window {
+                utilization: 30.0,
+                resets_at: Some(now - 3 * 3_600),
+            }),
+            ..Default::default()
+        };
+        let read = Some(now - 10 * 3_600);
+        assert_eq!(used_pct_of(&reset, read, now), None);
+        assert_eq!(login_used_on(&reset, read, now, None), Some(0.0));
+        let aged = AccountUsage {
+            seven_day: Some(Window {
+                utilization: 30.0,
+                resets_at: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            login_used_on(&aged, Some(now - 8 * 86_400), now, None),
+            None
+        );
+        let live = AccountUsage {
+            seven_day: Some(Window {
+                utilization: 30.0,
+                resets_at: Some(now + 60),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(login_used_on(&live, read, now, None), Some(30.0));
     }
 }

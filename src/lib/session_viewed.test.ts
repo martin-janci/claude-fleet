@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { writable } from 'svelte/store';
-import { trackViewedSession, wantsViewedStamp } from './session_viewed';
+import { seenBeforeVisit, trackViewedSession, wantsViewedStamp } from './session_viewed';
+import { PRIMARY, emptyRows, fleetSelection, _resetFleetsForTest, _setFleetRowsForTest, _setFleetsForTest } from './fleets';
+import { fleetInfo } from './fleets_fixture';
 import type { SessionRow } from './sessions';
 
 function row(over: Partial<SessionRow> = {}): SessionRow {
@@ -79,5 +81,33 @@ describe('session_viewed', () => {
     expect(touch).not.toHaveBeenCalled();
     shown.set(true);
     expect(touch).toHaveBeenCalledTimes(1);
+  });
+
+  // Review w40-3: another fleet's session covering this window's.
+  it("waits while another fleet's session covers this window's", () => {
+    _resetFleetsForTest();
+    _setFleetsForTest([fleetInfo(PRIMARY, { url: null }), fleetInfo('company', { url: 'https://fleet.company.dev' })]);
+    _setFleetRowsForTest('company', { ...emptyRows(), sessions: new Map([[9, row({ id: 9 })]]) });
+    fleetSelection.set({ fleet: 'company', id: 9 });
+    const selected = writable<SessionRow | null>(null);
+    const touch = vi.fn();
+    const stop = trackViewedSession(selected, touch, fakeDoc() as unknown as Document);
+    selected.set(row({ last_stop_at: 200 }));
+    expect(touch).not.toHaveBeenCalled();
+    fleetSelection.set(null);
+    expect(touch).toHaveBeenCalledTimes(1);
+    stop();
+    _resetFleetsForTest();
+  });
+
+  it("another fleet's tracker leaves the primary's visit alone", () => {
+    const primary = writable<SessionRow | null>(row({ id: 7, last_viewed_at: 10 }));
+    const stopPrimary = trackViewedSession(primary, vi.fn(), fakeDoc() as unknown as Document, writable(true));
+    const other = writable<SessionRow | null>(row({ id: 9, last_viewed_at: 99 }));
+    const stopOther = trackViewedSession(other, vi.fn(), fakeDoc() as unknown as Document, writable(true), false);
+    expect(seenBeforeVisit(7)).toBe(10);
+    expect(seenBeforeVisit(9)).toBeUndefined();
+    stopOther();
+    stopPrimary();
   });
 });

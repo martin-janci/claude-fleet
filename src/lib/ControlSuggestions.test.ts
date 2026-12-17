@@ -56,6 +56,12 @@ const acted = () => vi.mocked(invoke).mock.calls.map((c) => c[0]).filter((c) => 
 const tidyCand = (id: number, reason: string): TidyCandidate => ({ session_id: id, host_alias: 'mac', tmux_name: `t${id}`, reason, action: 'safe_kill', since: 1 });
 
 describe('fleetSuggestions', () => {
+  it('raises no CI card for a merged or closed PR (review w30-4)', () => {
+    const merged = { ...failing, pr_evidence: { ...failing.pr_evidence!, state: 'MERGED' } } as typeof failing;
+    const closed = { ...failing, id: 4, pr_evidence: { ...failing.pr_evidence!, state: 'CLOSED' } } as typeof failing;
+    expect(fleetSuggestions([merged, closed]).filter((x) => x.kind === 'ci')).toEqual([]);
+  });
+
   it('suggests finishing CI on a live failing PR, then restoring a mass loss', () => {
     const out = fleetSuggestions([failing, lost(7), lost(8), lost(9), row({ id: 2, ci_status: 'passing', pr_url: 'u' })]);
     expect(out.map((s) => s.title)).toEqual(['Finish CI on PR #478', 'Restore 3 stopped sessions on trn']);

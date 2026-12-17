@@ -31,6 +31,7 @@ pub fn discover_hosts() -> Result<Vec<SshHost>, IpcError> {
             hostname: Some(format!("WSL: {distro}")),
             user: None,
             port: None,
+            proxied: false,
         });
     }
     Ok(hosts)
@@ -566,6 +567,21 @@ pub async fn remove_host_with(
     tmux: &dyn crate::tmux::TmuxExec,
 ) -> Result<RemovedHost, IpcError> {
     let row = list_one(store, &args.alias)?;
+    // An install job mid-way would mint and store a token for the gone
+    // alias and start an agent with it (review w33-5): wait for it.
+    let installing = lock(store)?
+        .agent_installs(Some(&args.alias), 1)?
+        .first()
+        .is_some_and(|j| j.state == "running");
+    if installing {
+        return Err(IpcError::new(
+            codes::E_CONFLICT,
+            format!(
+                "an agent install on {} is running; remove the host once it has finished",
+                args.alias
+            ),
+        ));
+    }
     // `local` is never removed (`Store::delete_host`), so its files stay.
     let credentials = if args.delete_credentials && args.alias != "local" {
         Some(
@@ -636,6 +652,7 @@ pub async fn remove_host_with(
         let s = lock(store)?;
         s.delete_host(&args.alias)?;
         rehome_host_settings(&s, &args.alias, None);
+        crate::service::operator_login::forget_pin_on(&s, &args.alias, None);
         crate::service::add_account::sweep_unused_accounts(&s)?
     };
     tunnels.stop(&args.alias);
@@ -728,6 +745,7 @@ pub fn merge_host(
         let before = s.session_orgs()?;
         let report = s.merge_host_alias(&args.from, &args.into)?;
         rehome_host_settings(&s, &args.from, Some(&args.into));
+        crate::service::operator_login::rehome_pin(&s, &args.from, &args.into);
         crate::service::orgs::bump_org_generation();
         s.announce_org_moves(&before)?;
         report
@@ -957,6 +975,51 @@ fn probe_local() -> (bool, Option<String>, Option<String>, Option<OauthAccount>)
     probe_local_in(&local_claude_json_dir())
 }
 
+/// How long the local probe waits for `tmux -V` / `claude --version`. A
+/// `claude` that hangs (a first-run prompt, a stuck updater) used to hold the
+/// blocking thread, and with it the `local` probe, for as long as it liked
+/// (review w20-12).
+const LOCAL_VERSION_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// `<bin> <arg>`'s trimmed stdout when it exits 0 within `wait`; `None` when
+/// it is missing, fails, or is still running at the deadline (it is killed
+/// and reaped then). A version line is far under a pipe buffer, so reading
+/// stdout after the exit cannot block the child.
+pub(crate) fn local_version_within(
+    bin: &str,
+    arg: &str,
+    wait: std::time::Duration,
+) -> Option<String> {
+    use std::io::Read as _;
+    let mut child = crate::proc::std_command(bin)
+        .arg(arg)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + wait;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    let mut out = String::new();
+    child.stdout.take()?.read_to_string(&mut out).ok()?;
+    Some(out.trim().to_string())
+}
+
 /// Probe the local machine's tmux/claude versions and `oauthAccount`, reading
 /// `<home>/.claude.json` for the account instead of `$HOME` directly — so
 /// tests can drive this with a temp directory and never touch the real
@@ -964,28 +1027,8 @@ fn probe_local() -> (bool, Option<String>, Option<String>, Option<OauthAccount>)
 pub(crate) fn probe_local_in(
     home: &std::path::Path,
 ) -> (bool, Option<String>, Option<String>, Option<OauthAccount>) {
-    let tmux = crate::proc::std_command("tmux")
-        .arg("-V")
-        .output()
-        .ok()
-        .and_then(|o| {
-            if o.status.success() {
-                Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
-            } else {
-                None
-            }
-        });
-    let claude = crate::proc::std_command("claude")
-        .arg("--version")
-        .output()
-        .ok()
-        .and_then(|o| {
-            if o.status.success() {
-                Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
-            } else {
-                None
-            }
-        });
+    let tmux = local_version_within("tmux", "-V", LOCAL_VERSION_WAIT);
+    let claude = local_version_within("claude", "--version", LOCAL_VERSION_WAIT);
     // Read local ~/.claude.json directly — no subprocess needed.
     let account = match probe_local_account_in(home) {
         LocalAccountProbe::LoggedIn(a) => Some(a),
@@ -1746,6 +1789,21 @@ mod tests {
         }
         assert_eq!(run(None).as_deref(), Some("personal"));
         assert_eq!(run(Some(&work)).as_deref(), Some("work"));
+    }
+
+    /// Review w20-12: a tool that hangs is given up on (and killed), not waited for.
+    #[cfg(unix)]
+    #[test]
+    fn a_local_tool_that_hangs_is_given_up_on() {
+        let short = std::time::Duration::from_millis(200);
+        let t0 = std::time::Instant::now();
+        assert_eq!(local_version_within("sleep", "30", short), None);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(
+            local_version_within("echo", "tmux 3.4", std::time::Duration::from_secs(5)).as_deref(),
+            Some("tmux 3.4")
+        );
+        assert_eq!(local_version_within("false", "x", short), None);
     }
 
     #[test]
@@ -2813,11 +2871,7 @@ mod tests {
             Match::script_contains(".claude-profiles/"),
             Reply::ok("__fleet_ok__\n"),
         );
-        ssh.on_host(
-            "mac",
-            Match::script_contains(".claude-profiles/\"'ci'"),
-            Reply::Unreachable,
-        );
+        ssh.on_host("mac", Match::script_contains("p='ci'"), Reply::Unreachable);
         let tmux = crate::tmux::RemoteTmux {
             client: Arc::clone(&ssh),
             host: "mac".into(),
@@ -2845,7 +2899,7 @@ mod tests {
         assert!(
             scripts
                 .iter()
-                .any(|s| s.contains(".claude-profiles/\"'work'") && s.contains("[ -L")),
+                .any(|s| s.contains("p='work'") && s.contains("[ -L")),
             "{scripts:?}"
         );
         assert!(store.lock().unwrap().get_host_row("mac").unwrap().is_none());

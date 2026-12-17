@@ -242,6 +242,15 @@ fn invalid(msg: String) -> rusqlite::Error {
     rusqlite::Error::InvalidParameterName(msg)
 }
 
+/// [`Store::agent_rule_cost_since`]'s statement (`?1` the rule, `?2` since
+/// when), named so the 232 upgrade test checks the plan of the statement
+/// that is issued (review w07-6).
+pub(crate) const AGENT_RULE_COST_SINCE_SQL: &str =
+    "SELECT COALESCE(SUM(t.cost_micros), 0) FROM run_trace t \
+     JOIN agent_jobs j ON j.id = CAST(substr(t.run_ref, 7) AS INTEGER) \
+     WHERE t.at >= ?2 AND t.phase = 'settle' AND t.run_ref LIKE 'agent:%' \
+       AND j.rule_id = ?1";
+
 impl Store {
     /// Write a rule, replacing the one with the same `(agent, scope)`.
     /// Returns its id. Refuses an unknown agent or level and over-long or
@@ -591,14 +600,10 @@ impl Store {
     /// every day it was touched, and held the instance for good (review
     /// w74-1).
     pub fn agent_rule_cost_since(&self, rule_id: i64, since: i64) -> Result<i64, rusqlite::Error> {
-        self.conn.query_row(
-            "SELECT COALESCE(SUM(t.cost_micros), 0) FROM run_trace t \
-             JOIN agent_jobs j ON j.id = CAST(substr(t.run_ref, 7) AS INTEGER) \
-             WHERE t.at >= ?2 AND t.phase = 'settle' AND t.run_ref LIKE 'agent:%' \
-               AND j.rule_id = ?1",
-            params![rule_id, since],
-            |r| r.get(0),
-        )
+        self.conn
+            .query_row(AGENT_RULE_COST_SINCE_SQL, params![rule_id, since], |r| {
+                r.get(0)
+            })
     }
 
     /// How many runs of `agent` on `subject` ended (done or needing a

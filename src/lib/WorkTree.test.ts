@@ -892,6 +892,40 @@ describe('WorkTree', () => {
     expect(screen.getByTestId('work-bulk-notice').textContent).toBe('Planned 1 task into “Sprint 25”.');
   });
 
+  it('Remove from sprint takes picked Archived rows out too (review w37-7)', async () => {
+    const S24 = { id: 'sprint:4', label: 'Sprint 24', source: 'sprint' };
+    const sprint = { id: 4, kind: 'sprint', name: 'Sprint 24', state: 'active', total: 2, done: 0, created_at: 0, updated_at: 0, version: 1 };
+    vi.mocked(invoke).mockImplementation(async (cmd: string, raw?: unknown) => {
+      const a = (raw as { args?: { filters?: { archived_only?: boolean } } } | undefined)?.args ?? {};
+      if (cmd === 'work_tree')
+        return a.filters?.archived_only
+          ? { ...firstPage, tasks: [task({ task_id: 'item:90', item_id: 90, key: 'OLD-1', group: S24, org_id: 1, archived: true, sessions: [] })], next_cursor: null }
+          : {
+              ...firstPage,
+              tasks: [task({ task_id: 'item:20', item_id: 20, key: 'TASK-20', group: S24, org_id: 1, sessions: [] })],
+              groups: [{ org_id: 1, org_name: 'Acme', group: S24, count: 1 }],
+              archived_hidden: 1,
+              next_cursor: null,
+            };
+      if (cmd === 'work_buckets') return [sprint];
+      if (cmd === 'remove_work_from_bucket') return sprint;
+      if (cmd === 'work_review') return { items: [], total: 0, next_cursor: null };
+      return [];
+    });
+    workViewFilters.set({ group_by: 'sprint' });
+    render(WorkTree);
+    await flush();
+    await fireEvent.click(screen.getByTestId('work-archived-head'));
+    await flush();
+    await fireEvent.click(screen.getByTestId('work-select-toggle'));
+    await flush();
+    for (const box of screen.getAllByTestId('work-task-pick')) await fireEvent.click(box);
+    await fireEvent.click(screen.getByTestId('work-bulk-remove'));
+    await flush();
+    const removed = vi.mocked(invoke).mock.calls.filter((c) => c[0] === 'remove_work_from_bucket').map((c) => (c[1] as { args: { item_id: number } }).args.item_id);
+    expect(removed.sort()).toEqual([20, 90]);
+  });
+
   it('files the selected tasks under an epic (sprints design §3)', async () => {
     const EPIC = { id: 'epic:9', label: 'TASK-9 · Login revamp', source: 'epic' };
     vi.mocked(invoke).mockImplementation(async (cmd: string) => {

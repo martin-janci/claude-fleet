@@ -96,6 +96,18 @@ pub(super) async fn finalise_source(
         }
     }
     if !a.keep_source {
+        // The source's typing lane is held from the re-check of its
+        // transcript through the re-point of its queued prompts, its kill
+        // and the row's delete (reviews w32-3, w44-5): a send that held the
+        // lane when finalise arrived has typed its turn before the re-check
+        // reads the transcript, so that turn fails the move rather than
+        // dying with the source; and a `queue_prompt` for the source in
+        // that window (it still reads `running`) waits, then reads a gone
+        // or ghost row and is refused, instead of inserting on the source
+        // id after the re-point and being deleted with the row. Nothing in
+        // the kill takes this lane.
+        let _source_lane =
+            crate::service::sessions::deferred::typing_lane(store, a.source_row_id).await;
         // The source kept running through the copy: if its transcript moved
         // on since, it took a turn the target does not have. Killing it would
         // lose that turn, so stop here with both sessions alive.
@@ -268,6 +280,17 @@ pub(super) async fn finalise_source(
             ));
         }
         source_killed = true;
+        // A routine's open run follows its turn to the target: the kill
+        // left it open (a move's kill is no person's stop, review w43-3),
+        // and on the deleted source row it would fail as removed.
+        if let Ok(s) = store.lock() {
+            if let Err(e) = s.repoint_open_routine_runs(a.source_row_id, a.target_row_id) {
+                warnings.push(format!(
+                    "the source's open routine run was not moved to the target ({})",
+                    e.message
+                ));
+            }
+        }
         // One last look: a write between the final check and the kill means
         // the target may lack the source's last turn. Nothing is left to
         // undo, so say so in the report.

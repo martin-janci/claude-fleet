@@ -966,6 +966,129 @@ async fn a_held_item_is_not_retried_or_run_by_the_loop() {
     assert!(r.detail.contains("holds"), "{}", r.detail);
 }
 
+/// Review w08-1: the tick plans an `ask`, never a retry, for an item whose
+/// retries are spent or that failed twice the same way, and that ask is
+/// what calls the planner. Its retry must pass the loop's gate; a run of
+/// an item behind an unfinished dependency must not.
+#[test]
+fn the_loop_takes_a_planner_retry_of_an_item_the_tick_only_asks_about() {
+    let fx = granted();
+    let (item, other, blocked) = (member(&fx, "one"), member(&fx, "two"), member(&fx, "three"));
+    let s = lock(&fx.deps.store).unwrap();
+    for _ in 0..2 {
+        let t =
+            crate::service::work::run::record_headless_run(&s, "x", item, 1, "implement").unwrap();
+        crate::service::tasks::fail_task(&s, t.id, "boom").unwrap();
+    }
+    s.add_item_dep(blocked, other, "planner", "t").unwrap();
+    let m = s.get_mission(fx.m.id).unwrap().unwrap();
+    let a = autonomy(&s, &m, now_unix()).unwrap();
+    let steps = steps_for(&s, &m, &a).unwrap();
+    assert!(
+        steps
+            .iter()
+            .any(|st| st.item_id == Some(item) && st.kind == "ask"),
+        "{steps:?}"
+    );
+    assert!(
+        !steps
+            .iter()
+            .any(|st| st.item_id == Some(item) && st.kind == "retry"),
+        "{steps:?}"
+    );
+    loop_may_run(&s, &m, item).expect("the planner's answer to the ask");
+    let e = loop_may_run(&s, &m, blocked).unwrap_err();
+    assert_eq!(e.code, codes::E_INVALID_STATE);
+    // The tick's own plan is not changed by the gate's reading.
+    assert_eq!(steps_for(&s, &m, &a).unwrap(), steps);
+}
+
+/// Review w22-3: a done_when line a person failed plans an `ask`, and the
+/// planner's retry of it passes the loop's gate.
+#[test]
+fn the_loop_takes_a_planner_retry_of_an_item_a_person_failed() {
+    let fx = granted();
+    let item = member(&fx, "one");
+    let s = lock(&fx.deps.store).unwrap();
+    let line = "the dialog looks right".to_string();
+    s.set_item_done_when(item, std::slice::from_ref(&line), "t")
+        .unwrap();
+    let t = s.insert_task(None, None, "go", "n-1").unwrap();
+    s.set_task_run(t.id, item, 1, "implement").unwrap();
+    let t = s.get_task(t.id).unwrap().unwrap();
+    let report = TaskReport {
+        summary: "did it".into(),
+        outcome: "done".into(),
+        ..Default::default()
+    };
+    crate::service::tasks::complete_task_reported(&s, &t, "", Some(&report)).unwrap();
+    s.record_verification(
+        item,
+        &line,
+        false,
+        "person:1",
+        Some("the button is cut off"),
+    )
+    .unwrap();
+    let m = s.get_mission(fx.m.id).unwrap().unwrap();
+    let a = autonomy(&s, &m, now_unix()).unwrap();
+    let steps = steps_for(&s, &m, &a).unwrap();
+    assert!(
+        steps
+            .iter()
+            .any(|st| st.item_id == Some(item) && st.kind == "ask"),
+        "{steps:?}"
+    );
+    loop_may_run(&s, &m, item).expect("the planner's retry of a person's failure");
+}
+
+/// Review w28-1: an item ask with the same words asks again for a new
+/// attempt once the earlier card was answered, and only once per attempt.
+#[test]
+fn an_item_ask_asks_again_for_a_new_attempt_that_failed_the_same_way() {
+    let fx = granted();
+    let item = member(&fx, "one");
+    let s = lock(&fx.deps.store).unwrap();
+    let fail = |s: &Store| {
+        let t =
+            crate::service::work::run::record_headless_run(s, "x", item, 1, "implement").unwrap();
+        crate::service::tasks::fail_task(s, t.id, "boom").unwrap();
+    };
+    fail(&s);
+    let ask = Step {
+        kind: "ask".into(),
+        item_id: Some(item),
+        role: None,
+        reason: "X failed twice the same way".into(),
+        context: None,
+        auto: false,
+    };
+    let first = ask_card(&s, fx.m.id, &ask).unwrap().expect("a card");
+    assert!(ask_card(&s, fx.m.id, &ask).unwrap().is_none(), "still open");
+    s.decide_card(first.id, "applied", "fleet", None).unwrap();
+    assert!(
+        ask_card(&s, fx.m.id, &ask).unwrap().is_none(),
+        "the same attempt asks once"
+    );
+    fail(&s);
+    let again = ask_card(&s, fx.m.id, &ask).unwrap().expect("a new card");
+    assert_ne!(again.id, first.id);
+    // Review w28-2: while the plan still asks it, the card stays open; once
+    // it no longer does (the retry ran), it is closed as stale.
+    let state = |id: i64| {
+        s.mission_cards(fx.m.id, 50)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == id)
+            .unwrap()
+            .state
+    };
+    close_stale_asks(&s, fx.m.id, std::slice::from_ref(&ask));
+    assert_eq!(state(again.id), "open");
+    close_stale_asks(&s, fx.m.id, &[]);
+    assert_eq!(state(again.id), "stale");
+}
+
 #[test]
 fn a_continuous_mission_wakes_on_its_timer() {
     let mut m = fixture().m;

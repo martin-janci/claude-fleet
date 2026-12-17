@@ -84,12 +84,24 @@ fn accept_trust(r: &SessionRow, kind: &str) -> Fix {
     }
 }
 
+/// What [`other_login`] picked. The profile is `""` for the host's own login.
+struct OtherLogin {
+    profile: String,
+    same_account: bool,
+    /// An API-key login: billed per token (the fix says so, w05-7).
+    api_key: bool,
+    /// Percent used, when the account is at or past `accounts.pause_at`.
+    over_line: Option<f64>,
+}
+
 /// The login a session stopped at the sign-in menu can be resumed under:
 /// another login on its host that fleet does not know to be signed out, one
 /// of the session's own account first (the same subscription, so nothing
 /// about who pays changes), a setup token before a `/login` among equals.
-/// `(profile, same account)`; the profile is `""` for the host's own login.
-fn other_login(cx: &ScanCx, r: &SessionRow) -> Option<(String, bool)> {
+/// Never a login on an account the session's project forbids or whose daily
+/// limit is spent (`restart_session` refuses both, review w12-4); a login
+/// under `accounts.pause_at` before one over it.
+fn other_login(cx: &ScanCx, r: &SessionRow) -> Option<OtherLogin> {
     use crate::service::login_health::{is_setup_token, is_signed_out};
     let host = cx.hosts.iter().find(|h| h.alias == r.host_alias)?;
     let own = r.claude_profile.as_deref().filter(|p| !p.is_empty());
@@ -102,22 +114,58 @@ fn other_login(cx: &ScanCx, r: &SessionRow) -> Option<(String, bool)> {
             .find(|x| x.name == p)
             .and_then(|x| x.account_uuid.as_deref()),
     });
+    let barred = cx
+        .barred_accounts
+        .iter()
+        .find(|(id, _)| *id == r.id)
+        .map(|(_, a)| a.as_slice())
+        .unwrap_or_default();
     crate::service::account_limits::host_logins(host, &[], cx.now)
         .into_iter()
         .filter(|l| l.profile.as_deref() != own)
         .filter(|l| !is_signed_out(host, l.profile.as_deref()))
+        .filter(|l| !barred.contains(&l.account_uuid))
         .map(|l| {
             let same = account == Some(l.account_uuid.as_str());
             let token = is_setup_token(host, l.profile.as_deref());
+            let api_key = crate::service::add_account::is_api_key_account(&l.account_uuid);
+            let over_line = cx
+                .over_line_accounts
+                .iter()
+                .find(|(a, _)| a == &l.account_uuid)
+                .map(|(_, u)| *u);
             // Stable: the first of the best rank wins, in the host's order.
-            ((!same, !token), l.profile.unwrap_or_default(), same)
+            (
+                (over_line.is_some(), !same, !token),
+                OtherLogin {
+                    profile: l.profile.unwrap_or_default(),
+                    same_account: same,
+                    api_key,
+                    over_line,
+                },
+            )
         })
         .min_by(|a, b| a.0.cmp(&b.0))
-        .map(|(_, profile, same)| (profile, same))
+        .map(|(_, l)| l)
 }
 
 /// The `auth_menu` fix: resume the session under `profile`.
-fn switch_login(r: &SessionRow, profile: &str, same_account: bool) -> Fix {
+fn switch_login(r: &SessionRow, to: &OtherLogin) -> Fix {
+    let (profile, same_account) = (to.profile.as_str(), to.same_account);
+    let mut who_pays = if to.api_key {
+        "It is an API key, not a subscription: from now on the session is billed per token \
+         on that key."
+            .to_string()
+    } else if same_account {
+        "It is the same account, so its usage is counted where it was.".to_string()
+    } else {
+        "It is another account, so the session's usage is counted there from now on.".to_string()
+    };
+    if let Some(used) = to.over_line {
+        who_pays.push_str(&format!(
+            " That account is at {used:.0}% of its limit, so the session may stop there soon."
+        ));
+    }
     let login = if profile.is_empty() {
         format!("{}'s own login", r.host_alias)
     } else {
@@ -127,20 +175,17 @@ fn switch_login(r: &SessionRow, profile: &str, same_account: bool) -> Fix {
         summary: format!("Resume {} under {login}", name(r)),
         changes: vec![format!(
             "Restarts the session's Claude Code on {} under {login}, which is signed in, and              resumes the same conversation. {} The login it leaves stays signed out until              someone signs it in.",
-            r.host_alias,
-            if same_account {
-                "It is the same account, so its usage is counted where it was."
-            } else {
-                "It is another account, so the session's usage is counted there from now on."
-            }
+            r.host_alias, who_pays
         )],
-        safety: if same_account {
+        // Onto a login past the line only when a person says so, whatever
+        // the account.
+        safety: if same_account && to.over_line.is_none() {
             Safety::Safe
         } else {
             Safety::NeedsApproval
         },
         reversible: true,
-        auto: same_account,
+        auto: same_account && to.over_line.is_none(),
         plan: FixPlan::SwitchLogin {
             session_id: r.id,
             host: r.host_alias.clone(),
@@ -337,7 +382,13 @@ pub fn scan(cx: &ScanCx) -> Vec<Finding> {
                 None,
             ),
             "auth_menu" => {
-                let other = other_login(cx, r);
+                // Control's own sign-out is `operator_account`'s: it moves
+                // or re-logs Control and tells it. No switch from here.
+                let operator = cx
+                    .operator
+                    .as_ref()
+                    .is_some_and(|(h, t)| h == &r.host_alias && t == &r.tmux_name);
+                let other = other_login(cx, r).filter(|_| !operator);
                 (
                     Severity::Blocking,
                     format!("{n} needs you to sign in"),
@@ -354,7 +405,7 @@ pub fn scan(cx: &ScanCx) -> Vec<Finding> {
                              then the session carries on."
                         ),
                     },
-                    other.map(|(profile, same)| switch_login(r, &profile, same)),
+                    other.map(|to| switch_login(r, &to)),
                     Some(ClientAction::Login {
                         host: host.to_string(),
                     }),
@@ -725,6 +776,57 @@ mod tests {
             checked_at: 1,
         });
         assert_eq!(switch_to(&c), None, "nowhere signed in to go");
+    }
+
+    /// Review w12-4: a login `restart_session` would refuse is never the
+    /// pick, a login past the line comes after one under it and waits for
+    /// a person, and Control's own session is `operator_account`'s.
+    #[test]
+    fn an_auth_menu_skips_barred_logins_and_ranks_a_spent_one_last() {
+        let mut c = auth_cx(&[("client", "b", false), ("spare", "c", false)]);
+        let sid = c.sessions[0].id;
+        c.barred_accounts = vec![(sid, vec!["b".into()])];
+        assert_eq!(switch_to(&c).map(|s| s.0).as_deref(), Some("spare"));
+        c.barred_accounts = vec![(sid, vec!["b".into(), "c".into()])];
+        assert_eq!(switch_to(&c), None);
+
+        let mut c = auth_cx(&[("tok", "a", true), ("spare", "c", false)]);
+        c.over_line_accounts = vec![("a".into(), 97.0)];
+        assert_eq!(
+            switch_to(&c),
+            Some(("spare".into(), Safety::NeedsApproval, false)),
+            "under the line first"
+        );
+        let c2 = {
+            let mut c = auth_cx(&[("tok", "a", true)]);
+            c.over_line_accounts = vec![("a".into(), 97.0)];
+            c
+        };
+        assert_eq!(
+            switch_to(&c2),
+            Some(("tok".into(), Safety::NeedsApproval, false)),
+            "its own account past the line: a person decides"
+        );
+        let fix = only(&c2).body.fix.unwrap();
+        assert!(fix.changes[0].contains("97%"), "{:?}", fix.changes);
+
+        let mut c = auth_cx(&[("tok", "a", true)]);
+        c.operator = Some(("h1".into(), c.sessions[0].tmux_name.clone()));
+        assert!(only(&c).body.fix.is_none(), "Control's own session");
+    }
+
+    /// Review w05-7: an API-key login is not "another account": it bills
+    /// per token, and the fix says so.
+    #[test]
+    fn a_switch_onto_an_api_key_says_it_is_billed_per_token() {
+        let key = format!("{}k1", crate::service::add_account::API_KEY_ACCOUNT_PREFIX);
+        let c = auth_cx(&[("api", key.as_str(), false)]);
+        let fix = only(&c).body.fix.unwrap();
+        assert!(
+            fix.changes[0].contains("billed per token"),
+            "{:?}",
+            fix.changes
+        );
     }
 
     #[test]

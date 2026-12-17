@@ -252,7 +252,8 @@
 
 {#snippet groups(list: TodayGroup[], bucket: TodayBucket)}
   <ul class="groups">
-    {#each list as g (`${g.key ?? ''}|${bucket}`)}
+    <!-- By item first: two organisations' tickets can share a key (review w37-3). -->
+    {#each list as g (`${g.item_id != null ? `item:${g.item_id}` : (g.key ?? '')}|${bucket}`)}
       <li class="group" data-testid="today-group">
         <div class="head">
           <div class="what">

@@ -385,7 +385,8 @@ pub fn transcript_mtimes_script(ids: &[String]) -> Option<String> {
         return None;
     }
     Some(format!(
-        "for id in {}; do for f in \"$HOME\"/.claude/projects/*/\"$id\".jsonl; do \
+        "for id in {}; do for f in \"$HOME\"/.claude/projects/*/\"$id\".jsonl \
+         \"$HOME\"/.claude-profiles/*/projects/*/\"$id\".jsonl; do \
          if [ -f \"$f\" ]; then printf '%s\\t%s\\n' \"$id\" \"$(date -r \"$f\" +%s)\"; break; fi; \
          done; done",
         valid.join(" ")
@@ -539,6 +540,10 @@ fn api_key_account_in(dir: &std::path::Path) -> Option<crate::service::hosts::Oa
 /// carries the session's `cwd`/`gitBranch`. [`crate::service::sessions::parse_discover_output`]
 /// turns this into [`crate::service::sessions::TranscriptProbe`]s.
 ///
+/// It reads the host's own `projects` and every login profile's that is a
+/// directory of its own (review w11-8); a profile's `projects` that is a
+/// link names the host's files again and is skipped.
+///
 /// Before any of that it prints one boot-time line: `bootsec=<epoch>` when
 /// `/proc/uptime` is readable (Linux), else `bootraw=<kern.boottime output>`
 /// (macOS, via `sysctl`) — the same parser turns either into a boot epoch.
@@ -554,7 +559,7 @@ pub fn discover_transcripts_script(limit: usize) -> String {
         "now=$(date +%s)\n\
 if [ -r /proc/uptime ]; then printf 'bootsec=%s\\n' \"$(( now - $(cut -d. -f1 /proc/uptime) ))\"; else printf 'bootraw=%s\\n' \"$(sysctl -n kern.boottime 2>/dev/null)\"; fi\n\
 d=\"${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}\"\n\
-for f in \"$d\"/projects/*/*.jsonl; do [ -f \"$f\" ] || continue; case \"$f\" in */subagents/*) continue;; esac; m=$(stat -c %Y -- \"$f\" 2>/dev/null || stat -f %m -- \"$f\" 2>/dev/null || date -r \"$f\" +%s 2>/dev/null); case \"$m\" in ''|*[!0-9]*) continue;; esac; printf '%s\\t%s\\n' \"$m\" \"$f\"; done | sort -rn | head -n {limit} | while IFS=\"$(printf '\\t')\" read -r m f; do\n\
+for r in \"$d\"/projects \"$HOME\"/.claude-profiles/*/projects; do if [ -L \"$r\" ] && [ \"$r\" != \"$d/projects\" ]; then continue; fi; for f in \"$r\"/*/*.jsonl; do [ -f \"$f\" ] || continue; case \"$f\" in */subagents/*) continue;; esac; m=$(stat -c %Y -- \"$f\" 2>/dev/null || stat -f %m -- \"$f\" 2>/dev/null || date -r \"$f\" +%s 2>/dev/null); case \"$m\" in ''|*[!0-9]*) continue;; esac; printf '%s\\t%s\\n' \"$m\" \"$f\"; done; done | sort -rn | head -n {limit} | while IFS=\"$(printf '\\t')\" read -r m f; do\n\
   printf '@@F\\t%s\\t%s\\n' \"$m\" \"$(basename \"$f\" .jsonl)\"\n\
   printf '@@L\\t%s\\n' \"$(tail -c 4194304 \"$f\" | grep -a '\"cwd\"' | tail -n 1 | cut -c1-8192)\"\n\
 done"
@@ -3434,7 +3439,17 @@ mod tests {
         let found = "44366faf-ae97-426a-91cd-beaf3c74f1d7";
         let missing = "0b8e2f41-9d3c-4a7e-b1f0-6c5d4e3a2b19";
         std::fs::write(proj.join(format!("{found}.jsonl")), "{}\n").unwrap();
-        let script = transcript_mtimes_script(&[found.to_string(), missing.to_string()]).unwrap();
+        // One under a login profile's own projects dir (review w11-8).
+        let own = home.path().join(".claude-profiles/work/projects/-p");
+        std::fs::create_dir_all(&own).unwrap();
+        let under_profile = "5a1d2c3b-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+        std::fs::write(own.join(format!("{under_profile}.jsonl")), "{}\n").unwrap();
+        let script = transcript_mtimes_script(&[
+            found.to_string(),
+            missing.to_string(),
+            under_profile.to_string(),
+        ])
+        .unwrap();
         let out = std::process::Command::new("bash")
             .args(["-c", &script])
             .env("HOME", home.path())
@@ -3446,7 +3461,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs() as i64;
-        assert_eq!(m.len(), 1, "{m:?}");
+        assert_eq!(m.len(), 2, "{m:?}");
+        assert!(m.contains_key(under_profile), "{m:?}");
         assert!(
             (now - m[found]).abs() < 120,
             "mtime {} vs now {now}",

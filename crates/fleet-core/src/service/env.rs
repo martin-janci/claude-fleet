@@ -255,6 +255,10 @@ fn hosts_after_sweep(current: NotedHosts, clean: &[String], started: i64) -> Not
         .collect()
 }
 
+/// How soon a host whose directory still holds a (young) file is swept
+/// again.
+const LEFT_RECHECK: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// In-process only: a restart tries every host once more, which is fine.
 static ENV_SWEEP_BACKOFF: std::sync::LazyLock<SweepBackoff> =
     std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
@@ -313,14 +317,18 @@ async fn sweep_env_files_at(
         let failure = match outcome {
             Ok(out) if out.status.success() => {
                 swept += 1;
-                backoff
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(host);
-                if !String::from_utf8_lossy(&out.stdout)
+                let left = String::from_utf8_lossy(&out.stdout)
                     .trim_end()
-                    .ends_with("left")
-                {
+                    .ends_with("left");
+                let mut map = backoff.lock().unwrap_or_else(|e| e.into_inner());
+                if left {
+                    // A file too young to delete stays for up to
+                    // ENV_FILE_MAX_AGE_MIN: looked at again in a minute,
+                    // not on every 20 s tick (one launch cost ~33 `find`
+                    // round trips to delete one file, review w20-11).
+                    map.insert(host.clone(), (at + LEFT_RECHECK, 0));
+                } else {
+                    map.remove(host);
                     clean.push(host.clone());
                 }
                 None
@@ -1493,7 +1501,9 @@ mod tests {
                 st.insert_host("h", None).unwrap();
                 st.set_setting(ENV_FILES_HOSTS_KEY, r#"{"h":5}"#).unwrap();
             }
-            assert_eq!(sweep_env_files(&s, &ssh).await, 1);
+            let backoff = SweepBackoff::default();
+            let t0 = Instant::now();
+            assert_eq!(sweep_env_files_at(&s, &ssh, &backoff, t0).await, 1);
             assert!(!old.exists() && fresh.exists());
             // A fresh file remains, so the host is still recorded.
             assert!(s
@@ -1505,7 +1515,13 @@ mod tests {
                 .contains("\"h\""));
             // Once it ages out, the next sweep empties the dir and forgets the host.
             age(&fresh, 11);
-            assert_eq!(sweep_env_files(&s, &ssh).await, 1);
+            // Review w20-11: a host that answered `left` is not swept again
+            // on the next tick, only a minute later.
+            let soon = t0 + std::time::Duration::from_secs(20);
+            assert_eq!(sweep_env_files_at(&s, &ssh, &backoff, soon).await, 0);
+            assert!(fresh.exists());
+            let later = t0 + LEFT_RECHECK;
+            assert_eq!(sweep_env_files_at(&s, &ssh, &backoff, later).await, 1);
             assert!(!fresh.exists());
             assert_eq!(
                 s.lock().unwrap().get_setting(ENV_FILES_HOSTS_KEY).unwrap(),

@@ -748,6 +748,10 @@ impl SshClient {
             .run_child(host, cmd, UPLOAD_WALL_CLOCK, None, "E_UPLOAD")
             .await?;
         if !out.status.success() {
+            // ssh's own 255: the host was not reached (review w18-4).
+            if let Some(e) = host_unreached(host, &out) {
+                return Err(e);
+            }
             return Err(IpcError::new(
                 codes::E_UPLOAD,
                 format!(
@@ -1372,6 +1376,26 @@ pub async fn run_shell(
     .await
 }
 
+/// [`run_shell`], with ssh's own exit 255 on a remote host as the `E_SSH`
+/// it is ([`host_unreached`]): for a caller that otherwise words every
+/// non-zero exit under its own code (`E_REPO`, `E_SHELL`), so an unreached
+/// host read "git failed" or "rewind failed" with ssh's raw line (review
+/// w18-4). Not for a caller that reads 255 itself.
+pub async fn run_shell_reached(
+    exec: &dyn SshExec,
+    host: &str,
+    script: &str,
+    timeout: Duration,
+) -> Result<Output, IpcError> {
+    let out = run_shell(exec, host, script, timeout).await?;
+    if host != "local" {
+        if let Some(e) = host_unreached(host, &out) {
+            return Err(e);
+        }
+    }
+    Ok(out)
+}
+
 /// The LAST non-empty line of a script's stdout, trimmed. [`run_shell`]
 /// runs `bash -lc`, so whatever the login profile prints (a banner, an
 /// MOTD) lands ahead of the script's own output; a script that answers with
@@ -1797,6 +1821,9 @@ impl<T: SshExec + ?Sized> SshExec for Arc<T> {
 /// every `SshExec` implementation so they agree on the error shape.
 pub(crate) fn home_from_output(host: &str, out: &Output) -> Result<String, IpcError> {
     if !out.status.success() {
+        if let Some(e) = host_unreached(host, out) {
+            return Err(e);
+        }
         return Err(IpcError::new(
             codes::E_SSH,
             format!(
@@ -1817,15 +1844,18 @@ pub(crate) fn home_from_output(host: &str, out: &Output) -> Result<String, IpcEr
         .rfind(|l| !l.is_empty())
         .unwrap_or_default()
         .to_string();
+    // The host answered: these two are what it said, not a connection that
+    // failed. `E_SHELL`, so no client words them "couldn't reach the host"
+    // and nothing counts them as a transport failure (review w18-7).
     if home.is_empty() {
         return Err(IpcError::new(
-            codes::E_SSH,
+            codes::E_SHELL,
             format!("remote $HOME on {host} is empty"),
         ));
     }
     if !home.starts_with('/') {
         return Err(IpcError::new(
-            codes::E_SSH,
+            codes::E_SHELL,
             format!("remote $HOME on {host} is not an absolute path: {home:?}"),
         ));
     }
@@ -2055,6 +2085,10 @@ impl SshExec for LocalExec {
             .bounded(host, cmd, UPLOAD_WALL_CLOCK, None, "E_UPLOAD")
             .await?;
         if !out.status.success() {
+            // ssh's own 255: the host was not reached (review w18-4).
+            if let Some(e) = host_unreached(host, &out) {
+                return Err(e);
+            }
             return Err(IpcError::new(
                 codes::E_UPLOAD,
                 format!(
@@ -2081,15 +2115,32 @@ impl SshExec for LocalExec {
 /// shows "couldn't reach the host" rather than ssh's raw line under a tmux
 /// code; `None` for any other exit. Only for a REMOTE run: a local script
 /// may exit 255 itself.
+///
+/// `E_SSH_TIMEOUT` ("it may have gone through", review w23-1) only when ssh
+/// says a session it had made dropped ("Connection to h closed by remote
+/// host.", a ServerAlive timeout, a broken pipe:
+/// [`crate::ssh_diag::classify::dropped_after_connect`]) and names no
+/// connect failure. Every other 255 (a refused or timed-out connect, a
+/// failed login, a bad ssh config, no common host-key algorithm) is
+/// `E_SSH`: nothing ran, and callers retry (reviews w42-1, w48-1).
 pub fn host_unreached(host: &str, out: &Output) -> Option<IpcError> {
     (out.status.code() == Some(255)).then(|| {
-        IpcError::new(
-            codes::E_SSH,
-            format!(
-                "ssh to {host} failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ),
-        )
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        // One line, as the host's probe words the same failure: the kind
+        // and ssh's last line, never the `@@@` banner a changed host key
+        // opens with nor a login banner (review w06-3).
+        let why = crate::ssh_diag::failure_line(out.status.code(), &stderr)
+            .unwrap_or_else(|| stderr.trim().to_string());
+        if crate::ssh_diag::classify::connect_failure_kind(&stderr).is_none()
+            && crate::ssh_diag::classify::dropped_after_connect(&stderr)
+        {
+            IpcError::new(
+                codes::E_SSH_TIMEOUT,
+                format!("the connection to {host} dropped; the command may have run: {why}"),
+            )
+        } else {
+            IpcError::new(codes::E_SSH, format!("ssh to {host} failed: {why}"))
+        }
     })
 }
 
@@ -2172,6 +2223,110 @@ pub fn control_dir_is_private(dir: &std::path::Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review w23-4: `run_shell_reached` turns an unreached remote host
+    /// into `E_SSH`, a dropped session into `E_SSH_TIMEOUT`, and leaves a
+    /// local script's own 255 alone.
+    #[tokio::test]
+    async fn run_shell_reached_words_ssh_failures_and_spares_local() {
+        use crate::ssh_fake::{FakeSsh, Match, Reply};
+        let fake = FakeSsh::new();
+        fake.unreachable("h1");
+        let e = run_shell_reached(&fake, "h1", "true", Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, codes::E_SSH, "{}", e.message);
+        fake.on_host(
+            "h2",
+            Match::Any,
+            Reply::fail(255, "Connection to h2 closed by remote host.\n"),
+        );
+        let e = run_shell_reached(&fake, "h2", "true", Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, codes::E_SSH_TIMEOUT, "{}", e.message);
+        // `local` runs a real `bash -lc`, not the fake; on Windows that is
+        // whatever shell the runner has, so its exit code is not ours to pin.
+        #[cfg(unix)]
+        {
+            let out = run_shell_reached(&fake, "local", "exit 255", Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert_eq!(out.status.code(), Some(255));
+        }
+    }
+
+    /// Review w06-3: a changed host key reads as one line naming the kind,
+    /// as the host's probe words it, not as ssh's `@@@` banner.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreached_host_is_named_in_one_line() {
+        use std::os::unix::process::ExitStatusExt;
+        let out = |stderr: &str| Output {
+            status: std::process::ExitStatus::from_raw(255 << 8),
+            stdout: Vec::new(),
+            stderr: stderr.as_bytes().to_vec(),
+        };
+        let e = host_unreached(
+            "mac",
+            &out("@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
+                  @ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\n\
+                  @@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
+                  Host key verification failed.\n"),
+        )
+        .unwrap();
+        assert_eq!(e.code, codes::E_SSH);
+        assert_eq!(
+            e.message,
+            "ssh to mac failed: host key CHANGED since it was recorded: Host key verification failed."
+        );
+        // The connect line a person reads is kept.
+        let e = host_unreached(
+            "mac",
+            &out("ssh: connect to host 10.0.0.9 port 22: No route to host\n"),
+        )
+        .unwrap();
+        assert!(e.message.contains("No route to host"), "{}", e.message);
+        assert_eq!(e.code, codes::E_SSH);
+        // Review w23-1: a session that dropped after the command started
+        // may have run it.
+        let e = host_unreached("mac", &out("Connection to mac closed by remote host.\n")).unwrap();
+        assert_eq!(e.code, codes::E_SSH_TIMEOUT, "{}", e.message);
+        assert!(codes::may_have_run(&e.code));
+        for dropped in [
+            "Timeout, server mac not responding.",
+            "client_loop: send disconnect: Broken pipe",
+            "packet_write_wait: Connection to 10.0.0.9 port 22: Broken pipe",
+            "Read from remote host mac: Connection reset by peer",
+        ] {
+            let e = host_unreached("mac", &out(dropped)).unwrap();
+            assert_eq!(e.code, codes::E_SSH_TIMEOUT, "{dropped}");
+        }
+        // Reviews w42-1, w48-1: ssh never got in, so nothing ran.
+        for nothing_ran in [
+            "Connection timed out during banner exchange",
+            "Connection timed out during banner exchange\nConnection to 10.0.0.9 port 22 timed out",
+            "Received disconnect from 10.0.0.5 port 22:2: Too many authentication failures",
+            "Bad owner or permissions on /home/u/.ssh/config",
+            "/home/u/.ssh/config: line 3: Bad configuration option: foo",
+            "Unable to negotiate with 10.0.0.5 port 22: no matching host key type found. \
+             Their offer: ssh-rsa",
+            "/bin/sh: 1: exec: nc: not found",
+            "Connection reset by 10.0.0.5 port 22",
+        ] {
+            let e = host_unreached("mac", &out(nothing_ran)).unwrap();
+            assert_eq!(e.code, codes::E_SSH, "{nothing_ran}");
+        }
+        assert!(host_unreached(
+            "mac",
+            &Output {
+                status: std::process::ExitStatus::from_raw(1 << 8),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            }
+        )
+        .is_none());
+    }
 
     /// Review w66-1: a transfer cut short is not renamed over the target;
     /// a whole one is.
@@ -2294,7 +2449,7 @@ mod tests {
             "/home/u"
         );
         let e = home_from_output("h", &out("garbage\n")).unwrap_err();
-        assert_eq!(e.code, codes::E_SSH);
+        assert_eq!(e.code, codes::E_SHELL, "the host answered (w18-7)");
         assert!(home_from_output("h", &out("  \n")).is_err());
     }
 

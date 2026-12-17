@@ -22,10 +22,21 @@
   import FleetAttachButton from './FleetAttachButton.svelte';
   import SessionTabs from './SessionTabs.svelte';
   import { detectMac } from './terminal_keys';
-  import { readable, writable } from 'svelte/store';
+  import { derived, writable } from 'svelte/store';
+  import { settingsOpen } from './app_views';
   import { trackViewedSession } from './session_viewed';
 
-  let { fleet, session }: { fleet: FleetInfo; session: SessionRow } = $props();
+  let {
+    fleet,
+    session,
+    visible = true,
+  }: {
+    fleet: FleetInfo;
+    session: SessionRow;
+    /** Nothing covers it: App's Board, Missions and task overlays draw over
+     *  it without unmounting it (review w45-3). */
+    visible?: boolean;
+  } = $props();
 
   type Tab = 'conversation' | 'agent';
   const AWAY_ONLY = 'Not available for another fleet’s session yet';
@@ -83,12 +94,26 @@
   $effect(() => {
     viewedRow.set(session);
   });
+  const shownNow = writable(true);
+  $effect(() => {
+    shownNow.set(visible);
+  });
   // By its id: a new `fleet` object for the same fleet must not restart it.
   const fleetId = $derived(fleet.id);
   $effect(() => {
     void key;
     const at = fleetId;
-    return untrack(() => trackViewedSession(viewedRow, (id) => fleetTouchViewed(at, { id }), undefined, readable(true)));
+    return untrack(() =>
+      trackViewedSession(
+        viewedRow,
+        (id) => fleetTouchViewed(at, { id }),
+        undefined,
+        // Not while Settings or an overlay covers it (reviews w40-3,
+        // w45-3); and the visit is the primary's.
+        derived([settingsOpen, shownNow], ([open, shown]) => shown && !open),
+        false,
+      ),
+    );
   });
 
   function pick(t: Tab) {
@@ -153,7 +178,7 @@
       <div class="conv" data-testid="fleet-session-conversation">
         <ConversationPanel
           session={row}
-          visible={tab === 'conversation'}
+          visible={tab === 'conversation' && visible}
           onOpenTerminal={noPane ? undefined : () => pick('agent')}
         />
       </div>

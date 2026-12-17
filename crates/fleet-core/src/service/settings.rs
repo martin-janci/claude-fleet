@@ -1134,7 +1134,7 @@ pub const SPECS: &[Spec] = &[
         "true",
         Kind::Bool,
         "Move Control off a spent login",
-        "When Control's account hits its limit or its login is signed out, resume Control's conversation under another signed-in login with headroom: on its host first, then on another host.",
+        "When Control's account hits its limit or its login is signed out, resume Control's conversation under another signed-in login with headroom: on its host first, then on another host. Not while Control runs on a login you chose for it (Login in Control's header).",
     ),
     Spec::new(
         CONTROL_SWEEP,
@@ -3177,9 +3177,57 @@ pub fn set_by(
     Ok(())
 }
 
+/// Persist one setting on behalf of the subsystem that owns it
+/// ([`Spec::owned_by`]): the write [`set_by`] refuses for such a key, with
+/// the same audit row (a real change of a registered key only) and the same
+/// `settings:changed`. The owner validated the value; it is stored as given.
+/// Review w20-10: the Control API switches were written with a bare
+/// `set_setting`, so Settings › History never showed them.
+pub fn set_owned(s: &Store, key: &str, value: &str, actor: Actor<'_>) -> Result<(), IpcError> {
+    let before = s.get_setting(key)?;
+    if before.as_deref() == Some(value) {
+        return Ok(());
+    }
+    s.set_setting(key, value)?;
+    if spec(key).is_some() {
+        s.insert_setting_audit(
+            key,
+            before.as_deref(),
+            value,
+            actor.word(),
+            actor.detail(),
+            None,
+        )?;
+    }
+    s.emit_settings_changed(key);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review w20-10: the owner's write of a read-only key is audited once
+    /// per real change, where `set` refuses the key outright.
+    #[test]
+    fn an_owners_write_of_its_own_key_is_audited() {
+        let s = Store::open_in_memory().unwrap();
+        let key = crate::mcp::guard::SETTING_CONFIRM_DESTRUCTIVE;
+        assert!(set(&s, key, "true").is_err());
+        set_owned(&s, key, "true", Actor::Person).unwrap();
+        set_owned(&s, key, "true", Actor::Person).unwrap();
+        set_owned(&s, key, "false", Actor::Person).unwrap();
+        assert_eq!(s.get_setting(key).unwrap().as_deref(), Some("false"));
+        let n: i64 = s
+            .conn_ref()
+            .query_row(
+                "SELECT COUNT(*) FROM setting_audit WHERE key = ?1",
+                [key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 2);
+    }
 
     /// 11.9: quiet hours are a range of minutes that may wrap past
     /// midnight; empty means none.

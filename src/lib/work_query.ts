@@ -30,12 +30,17 @@ export interface WorkQueryVocab {
 
 const STATUS_WORDS: Record<string, Partial<WorkTreeFilters>> = {
   backlog: { stages: ['backlog'] },
-  todo: { status: 'todo' },
+  // A stage like the others, so `status:todo status:doing` reads as either,
+  // as the chips do, not as both (review w37-2).
+  todo: { stages: ['backlog'] },
   doing: { stages: ['in_progress'] },
   review: { stages: ['in_review'] },
   blocked: { stages: ['blocked'] },
   done: { stages: ['done'] },
-  open: { status: 'open' },
+  // Every stage but done: the same test as the hub's `status: open` (stage
+  // done is status_category done), so it joins the others instead of being
+  // dropped or ANDed with them (review w45-6).
+  open: { stages: ['backlog', 'in_progress', 'in_review', 'blocked'] },
 };
 const IS_WORDS: Record<string, Partial<WorkTreeFilters>> = {
   mine: { mine: true, assignee: undefined },
@@ -139,7 +144,12 @@ export function parseWorkQuery(input: string, vocab: WorkQueryVocab, all = false
     rest += input.slice(at, t.start);
     at = t.end;
   }
-  if (stages) patch.stages = stages;
+  if (stages) {
+    patch.stages = stages;
+    // A status from this box or from before would be ANDed with the
+    // stages (review w37-2).
+    patch.status = undefined;
+  }
   rest = (rest + input.slice(at)).replace(/\s{2,}/g, ' ').replace(/^\s+/, '');
   let query = '';
   let q = 0;

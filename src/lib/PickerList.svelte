@@ -73,6 +73,7 @@
     rowTrail,
     ongroupclick,
     oncontext,
+    focusable = false,
   }: {
     items: readonly PickerItem[];
     activeKey?: string | null;
@@ -95,6 +96,10 @@
     ongroupclick?: (groupKey: string) => void;
     /** Right-click on a row (the browser's menu is suppressed when set). */
     oncontext?: (key: string, e: MouseEvent) => void;
+    /** The listbox itself can take focus and names the active row through
+     *  aria-activedescendant (needs `listId`), for an owner with no search
+     *  box to carry it. Keys stay the owner's. */
+    focusable?: boolean;
   } = $props();
 
   let root: HTMLElement | undefined = $state();
@@ -119,6 +124,8 @@
   role="listbox"
   id={listId}
   aria-label={ariaLabel}
+  tabindex={focusable ? -1 : undefined}
+  aria-activedescendant={focusable && listId && activeKey !== null ? optionId(listId, activeKey) : undefined}
   style:max-height={maxHeight}
   bind:this={root}
   data-testid={testid}
@@ -192,6 +199,10 @@
 </div>
 
 <style>
+  .picker-list:focus-visible {
+    outline: var(--ring-w) solid var(--ring);
+    outline-offset: -1px;
+  }
   .picker-list {
     overflow-y: auto;
     min-height: 0;

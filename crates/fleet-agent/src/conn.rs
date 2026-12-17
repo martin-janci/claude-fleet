@@ -495,6 +495,9 @@ pub enum Beats {
     /// One beat per message; the agent answers each on its `oneshot` with
     /// whether the connection survived it.
     Manual(mpsc::UnboundedReceiver<oneshot::Sender<bool>>),
+    /// [`Beats::Manual`] whose beats also say what the wall clock reads at
+    /// them, so a test can drive the suspend check (review w50-6).
+    ManualAt(mpsc::UnboundedReceiver<(std::time::SystemTime, oneshot::Sender<bool>)>),
 }
 
 impl Beats {
@@ -511,6 +514,7 @@ impl Beats {
                 Ticker::Every(i)
             }
             Beats::Manual(rx) => Ticker::Manual(rx),
+            Beats::ManualAt(rx) => Ticker::ManualAt(rx),
         }
     }
 }
@@ -518,18 +522,24 @@ impl Beats {
 enum Ticker {
     Every(tokio::time::Interval),
     Manual(mpsc::UnboundedReceiver<oneshot::Sender<bool>>),
+    ManualAt(mpsc::UnboundedReceiver<(std::time::SystemTime, oneshot::Sender<bool>)>),
 }
 
 impl Ticker {
-    /// The next beat, and where to report the verdict on it, if anywhere.
-    async fn tick(&mut self) -> Option<oneshot::Sender<bool>> {
+    /// The next beat, where to report the verdict on it, if anywhere, and
+    /// the wall clock at it (`None`: read it now).
+    async fn tick(&mut self) -> (Option<oneshot::Sender<bool>>, Option<std::time::SystemTime>) {
         match self {
             Ticker::Every(i) => {
                 i.tick().await;
-                None
+                (None, None)
             }
             Ticker::Manual(rx) => match rx.recv().await {
-                Some(ack) => Some(ack),
+                Some(ack) => (Some(ack), None),
+                None => std::future::pending().await,
+            },
+            Ticker::ManualAt(rx) => match rx.recv().await {
+                Some((at, ack)) => (Some(ack), Some(at)),
                 None => std::future::pending().await,
             },
         }
@@ -543,6 +553,11 @@ pub enum SessionEnd {
     Closed(String),
     /// [`SILENT_BEATS`] beats with nothing from the hub.
     HubSilent,
+    /// A beat came long after the last one: this machine was asleep, and
+    /// the hub has dropped the connection meanwhile (review w23-3: this
+    /// used to read as `HubSilent`, which sent the operator looking at the
+    /// hub or the network).
+    Suspended,
     /// The hub sent something that is not a hub frame; the agent closed it.
     Protocol(String),
     /// Either side's protocol version was out of the other's range — the
@@ -564,6 +579,7 @@ impl std::fmt::Display for SessionEnd {
         match self {
             Self::Closed(why) => write!(f, "connection closed: {why}"),
             Self::HubSilent => write!(f, "nothing from the hub for {SILENT_BEATS} heartbeats"),
+            Self::Suspended => write!(f, "this machine was asleep; reconnecting"),
             Self::Protocol(why) => write!(f, "the hub broke the protocol: {why}"),
             Self::VersionRefused(why) => write!(f, "protocol version refused: {why}"),
             Self::Superseded(why) => write!(
@@ -611,6 +627,9 @@ enum Out {
     /// The hub gave up on request `id`: what is still queued of its chunked
     /// answer is not sent ([`Lanes::drop_answer`]).
     Drop(String),
+    /// Write a WebSocket ping: a beat passed with nothing from the hub
+    /// ([`serve`]'s beat arm).
+    Probe,
     /// Close the socket with this code and reason, and stop.
     Close(CloseCode, String),
 }
@@ -673,6 +692,9 @@ where
     let mut missed = 0;
     let mut heard = false;
     let mut heard_any = false;
+    // The wall clock of the previous beat: the beat timer runs on the
+    // monotonic clock, which stands still while the machine is suspended.
+    let mut last_beat = std::time::SystemTime::now();
     // Bounded, sanitised tracking of unknown frame kinds on this connection
     // — see `fleet_proto::UnknownKinds`'s doc.
     let mut unknown_kinds = fleet_proto::UnknownKinds::new();
@@ -786,7 +808,7 @@ where
                     Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
                 }
             }
-            ack = ticker.tick() => {
+            (ack, at) = ticker.tick() => {
                 if !welcomed {
                     // One heartbeat with no welcome at all: this hub is not
                     // going to send one. Treated the same as an
@@ -798,8 +820,26 @@ where
                     }
                     break SessionEnd::VersionRefused(no_welcome_timeout_reason());
                 }
+                // A beat that comes more than two heartbeats of wall clock
+                // after the last one means this process did not run in
+                // between (a closed lid): the hub dropped the connection
+                // after its own two silent beats and its kernel forgot the
+                // socket, but nothing here says so, and three more beats of
+                // awake time passed before the redial (review w14-1).
+                let now = at.unwrap_or_else(std::time::SystemTime::now);
+                let slept = now
+                    .duration_since(std::mem::replace(&mut last_beat, now))
+                    .is_ok_and(beat_gap_means_suspended);
                 missed = if std::mem::take(&mut heard) { 0 } else { missed + 1 };
-                let alive = missed < SILENT_BEATS;
+                let alive = missed < SILENT_BEATS && !slept;
+                // A silent beat: write something. The agent otherwise only
+                // answers, so a socket whose far end is gone (a path that
+                // changed with no RST) never errs; a ping provokes the RST
+                // that ends the read at once, and a live hub's pong counts
+                // as heard.
+                if alive && missed > 0 {
+                    let _ = out.send(Out::Probe);
+                }
                 if let Some(ack) = ack {
                     let _ = ack.send(alive);
                 }
@@ -809,7 +849,11 @@ where
                     }
                 }
                 if !alive {
-                    break SessionEnd::HubSilent;
+                    break if slept {
+                        SessionEnd::Suspended
+                    } else {
+                        SessionEnd::HubSilent
+                    };
                 }
             }
         }
@@ -820,7 +864,10 @@ where
     inflight.lock().unwrap_or_else(|e| e.into_inner()).clear();
     match &end {
         SessionEnd::Closed(_) | SessionEnd::Superseded(_) => writer.abort(),
-        SessionEnd::HubSilent | SessionEnd::Protocol(_) | SessionEnd::VersionRefused(_) => {
+        SessionEnd::HubSilent
+        | SessionEnd::Suspended
+        | SessionEnd::Protocol(_)
+        | SessionEnd::VersionRefused(_) => {
             let code = match &end {
                 SessionEnd::VersionRefused(_) => CloseCode::from(VERSION_REFUSED_CLOSE_CODE),
                 _ => CloseCode::Policy,
@@ -974,6 +1021,8 @@ pub(crate) struct Lanes {
     /// Chunks already handed to the socket, by the id of a chunked answer
     /// whose final frame is still queued.
     sent_chunks: HashMap<String, u32>,
+    /// A WebSocket ping is owed ([`Out::Probe`]).
+    probe: bool,
     close: Option<(CloseCode, String)>,
 }
 
@@ -994,6 +1043,7 @@ impl Lanes {
                 answer: Some((id, last)),
             }),
             Out::Drop(id) => self.drop_answer(&id),
+            Out::Probe => self.probe = true,
             // Kept for last: the frames queued before it still go out.
             Out::Close(code, reason) => self.close = Some((code, reason)),
         }
@@ -1042,6 +1092,13 @@ impl Lanes {
     }
 }
 
+/// Whether `gap` of wall clock between two beats says the process was
+/// suspended in between: more than two heartbeats, by when the hub has
+/// dropped the connection.
+fn beat_gap_means_suspended(gap: Duration) -> bool {
+    gap > HEARTBEAT * 2
+}
+
 async fn write_loop<S>(
     mut sink: SplitSink<WebSocketStream<S>, Message>,
     mut rx: mpsc::UnboundedReceiver<Out>,
@@ -1053,6 +1110,12 @@ async fn write_loop<S>(
         // Everything queued meanwhile is sorted before the next write.
         while let Ok(out) = rx.try_recv() {
             lanes.push(out);
+        }
+        if std::mem::take(&mut lanes.probe) {
+            if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                return;
+            }
+            continue;
         }
         if let Some(text) = lanes.pop() {
             if sink.send(Message::Text(text.into())).await.is_err() {
@@ -1893,6 +1956,14 @@ mod tests {
     fn small_frames_overtake_bulk_ones_and_a_close_goes_last() {
         let mut lanes = Lanes::default();
         let big = |c: char| c.to_string().repeat(SMALL_FRAME_BYTES + 1);
+        // Review w14-1: a probe is owed until the writer takes it, and a
+        // lid closed for five minutes reads as a suspend.
+        lanes.push(Out::Probe);
+        assert!(std::mem::take(&mut lanes.probe));
+        assert!(beat_gap_means_suspended(Duration::from_secs(300)));
+        assert!(!beat_gap_means_suspended(
+            HEARTBEAT + Duration::from_secs(5)
+        ));
         lanes.push(Out::Frame(big('a')));
         lanes.push(Out::Frame(big('b')));
         lanes.push(Out::Close(CloseCode::Normal, "bye".into()));
@@ -2745,6 +2816,61 @@ mod tests {
 
     // ── liveness ───────────────────────────────────────────────────────────
 
+    /// Review w50-6: a beat that comes three heartbeats of wall clock after
+    /// the last one ends the connection as `Suspended`, closed with Policy,
+    /// even though the hub was heard just before it.
+    #[tokio::test]
+    async fn a_beat_after_a_wall_clock_gap_ends_the_connection_as_suspended() {
+        let fake = FakeHub::new().await;
+        let dialer = fake.dialer();
+        let (beats, rx) = mpsc::unbounded_channel();
+        let agent = quiet_agent(None, crate::exec::MAX_CONCURRENT);
+        let served = tokio::spawn(async move {
+            let ws = dialer.dial().await.expect("the dial");
+            serve(ws, &agent, Beats::ManualAt(rx)).await
+        });
+        let (mut hub, _seen) = fake.accept().await;
+        match next_frame(&mut hub).await {
+            Some((AgentFrame::Hello { .. }, _)) => {}
+            other => panic!("the first frame must be hello, got {other:?}"),
+        }
+        send(&mut hub, &compatible_welcome()).await;
+        send(
+            &mut hub,
+            &HubFrame::Ping {
+                id: "barrier".into(),
+            },
+        )
+        .await;
+        match next_frame(&mut hub).await {
+            Some((AgentFrame::Pong { id }, _)) if id == "barrier" => {}
+            other => panic!("expected the barrier's pong, got {other:?}"),
+        }
+        let beat = |at: std::time::SystemTime| {
+            let (tx, rx) = oneshot::channel();
+            beats.send((at, tx)).unwrap();
+            rx
+        };
+        let now = std::time::SystemTime::now();
+        // One beat on time: the hub was heard, the connection stays.
+        let alive = tokio::time::timeout(PATIENCE, beat(now + HEARTBEAT))
+            .await
+            .unwrap()
+            .unwrap_or(false);
+        assert!(alive);
+        // The next one, three heartbeats of wall clock later.
+        let alive = tokio::time::timeout(PATIENCE, beat(now + HEARTBEAT * 4))
+            .await
+            .unwrap()
+            .unwrap_or(false);
+        assert!(!alive, "a suspended machine's connection goes");
+        let served = tokio::time::timeout(PATIENCE, served)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(served.end, SessionEnd::Suspended);
+    }
+
     #[tokio::test]
     async fn a_silent_hub_is_given_up_on_after_three_beats() {
         let mut p = pair().await;
@@ -2770,6 +2896,28 @@ mod tests {
         // connection that reached `pair()` at all: a compliant hub always
         // welcomes it first, and that alone is something heard.
         assert!(served.heard_any);
+    }
+
+    /// Review w14-1 / w23-3: a silent beat writes a ping to the hub, so a
+    /// connection whose far end is gone errs at once instead of after
+    /// three beats.
+    #[tokio::test]
+    async fn a_silent_beat_pings_the_hub() {
+        let mut p = pair().await;
+        assert!(p.beat().await, "still riding the barrier's own life signal");
+        assert!(p.beat().await, "one silent beat");
+        let pinged = tokio::time::timeout(PATIENCE, async {
+            loop {
+                match p.hub.next().await {
+                    Some(Ok(Message::Ping(_))) => return true,
+                    Some(Ok(_)) => continue,
+                    _ => return false,
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(pinged, "the agent pinged the hub after a silent beat");
     }
 
     #[tokio::test]

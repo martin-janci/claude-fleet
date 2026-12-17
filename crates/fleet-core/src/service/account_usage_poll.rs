@@ -161,6 +161,28 @@ fn reannounce_lapsed(
     }
 }
 
+/// The accounts [`reannounce_lapsed`] looks at: `read` (the poller's own
+/// list), then every account the bus's facts hold a limit for, then every
+/// one whose reset this poller remembers. First-seen order, no repeats.
+fn lapse_watch(poller: &AccountUsagePoller, bus: &dyn EventBus, read: &[String]) -> Vec<String> {
+    let facts = bus.attention_facts();
+    let remembered: Vec<String> = poller
+        .limits
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .keys()
+        .map(|k| k.split('#').next().unwrap_or(k).to_string())
+        .collect();
+    let mut seen = HashSet::new();
+    read.iter()
+        .cloned()
+        .chain(facts.limited_accounts.keys().cloned())
+        .chain(facts.limited_models.keys().cloned())
+        .chain(remembered)
+        .filter(|a| seen.insert(a.clone()))
+        .collect()
+}
+
 /// One account's place in [`AccountUsagePoller::in_flight`], given up when
 /// the fetch task ends however it ends: a fetch that panicked used to leave
 /// its account marked in flight, and [`poll_due_accounts`] then skipped it
@@ -388,8 +410,14 @@ pub(crate) fn poll_due_accounts(
     store: Option<Arc<Mutex<Store>>>,
 ) -> Vec<tokio::task::JoinHandle<()>> {
     let mut handles = Vec::new();
-    for account in distinct_account_uuids(&hosts) {
+    let accounts = distinct_account_uuids(&hosts);
+    // Every account whose limit the bus still holds or this poller saw, not
+    // only those it reads: one used only by setup-token logins now still
+    // has its sessions re-announced when its last limit lapses (w31-4).
+    for account in lapse_watch(poller, bus.as_ref(), &accounts) {
         reannounce_lapsed(poller, &account, bus.as_ref(), &cache, store.as_deref());
+    }
+    for account in accounts {
         // Cheap pre-filter: skip the common case (not due yet) without
         // touching the in-flight set or spawning anything.
         if !lock_cache(&cache).due(&account) {
@@ -1446,6 +1474,24 @@ mod tests {
         assert!(
             frames().iter().all(|f| f.0 != "session:updated"),
             "a new reading that moves no block re-announces nothing"
+        );
+    }
+
+    /// Review w31-4: an account the poller does not read (setup-token
+    /// logins only) is still watched for its limit lapsing.
+    #[test]
+    fn an_account_no_longer_read_is_still_watched_for_its_lapse() {
+        let bus = crate::events::BroadcastEventBus::new(4);
+        let poller = AccountUsagePoller::new();
+        poller
+            .limits
+            .lock()
+            .unwrap()
+            .insert("acct-s#sonnet".into(), 100);
+        let read = vec!["acct-1".to_string()];
+        assert_eq!(
+            lapse_watch(&poller, &bus, &read),
+            vec!["acct-1".to_string(), "acct-s".to_string()]
         );
     }
 

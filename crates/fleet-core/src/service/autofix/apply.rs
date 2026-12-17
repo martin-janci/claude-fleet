@@ -410,6 +410,23 @@ impl FixExec for SshFixExec<'_> {
         };
         crate::service::provision::rewrite_mcp_entry(self.ssh.as_ref(), host, &base, &token)
             .await?;
+        // Each login profile's `.claude.json` carries its own copy of the
+        // entry: the same fix there, or sessions under a second login keep
+        // the old URL or header (review w33-2). Best effort.
+        match crate::service::provision::refresh_profile_entries(
+            self.ssh.as_ref(),
+            host,
+            &base,
+            &token,
+        )
+        .await
+        {
+            Ok(None) => {}
+            Ok(Some(w)) => tracing::warn!(host, "[autofix] {w}"),
+            Err(e) => {
+                tracing::warn!(host, error = %e.message, "[autofix] login profiles not refreshed")
+            }
+        }
         // A re-probe that cannot judge keeps the earlier reading (the row
         // stays `verifying`, never `cleared` unseen) and is due again on the
         // next pass.
@@ -517,9 +534,10 @@ fn restart_result(host: &str, out: &std::process::Output) -> Result<(), IpcError
 
 /// `(host, address)` for every host the hub's ssh config gives a HostName,
 /// and the ssh alias itself for the rest (an alias no config block names is
-/// the name ssh resolves). Read at most once in [`ADDRESSES_TTL`]: the scan
+/// the name ssh resolves); and the hosts whose block has a ProxyJump /
+/// ProxyCommand. Read at most once in [`ADDRESSES_TTL`]: the scan
 /// runs under the store's guard, and the file changes when a person edits it.
-fn host_addresses(hosts: &[crate::store::HostRow]) -> Vec<(String, String)> {
+fn host_addresses(hosts: &[crate::store::HostRow]) -> (Vec<(String, String)>, Vec<String>) {
     use std::sync::LazyLock;
     use std::time::{Duration, Instant};
     const ADDRESSES_TTL: Duration = Duration::from_secs(300);
@@ -530,7 +548,7 @@ fn host_addresses(hosts: &[crate::store::HostRow]) -> Vec<(String, String)> {
         Vec::new()
     } else {
         let Ok(mut c) = CONFIG.lock() else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         match c.as_ref() {
             Some((at, hosts)) if at.elapsed() < ADDRESSES_TTL => hosts.clone(),
@@ -541,18 +559,22 @@ fn host_addresses(hosts: &[crate::store::HostRow]) -> Vec<(String, String)> {
             }
         }
     };
-    hosts
+    let mut proxied = Vec::new();
+    let addresses = hosts
         .iter()
         .filter_map(|h| {
             let ssh_alias = h.ssh_alias.as_deref().filter(|a| !a.is_empty())?;
-            let address = config
-                .iter()
-                .find(|c| c.alias == ssh_alias)
+            let block = config.iter().find(|c| c.alias == ssh_alias);
+            if block.is_some_and(|c| c.proxied) {
+                proxied.push(h.alias.clone());
+            }
+            let address = block
                 .and_then(|c| c.hostname.clone())
                 .unwrap_or_else(|| ssh_alias.to_string());
             Some((h.alias.clone(), address))
         })
-        .collect()
+        .collect();
+    (addresses, proxied)
 }
 
 /// The agent was pinned (it installs at its next update check) but its
@@ -603,6 +625,65 @@ pub fn gather(s: &Store, live_agents: &[(String, String)], now: i64) -> Result<S
         now,
     );
     health::overlay_agents(&mut rows, live_agents, version);
+    // `hosts_health` copies the stored `reachable`, which the next reconcile
+    // pass writes: an agent that is connected now is reachable now (w05-4).
+    for row in rows.iter_mut() {
+        if live_agents.iter().any(|(a, _)| a == &row.alias) {
+            row.reachable = true;
+        }
+    }
+    let (host_addresses, proxied_hosts) = host_addresses(&hosts);
+    // When this process first saw each silent host fail (w05-3). A test
+    // never reads the process-wide table (another test's host of the same
+    // name is in it): there the row's own `last_reachable_at` counts.
+    let host_down_since = hosts
+        .iter()
+        .filter(|h| !h.reachable)
+        .filter_map(|h| {
+            let since = if cfg!(test) {
+                Some(i64::MIN)
+            } else {
+                crate::service::sessions::host_down_since(&h.alias)
+            };
+            since.map(|t| (h.alias.clone(), t))
+        })
+        .collect();
+    // What a login switch must know (w12-4), read only when a session
+    // sits at the sign-in menu.
+    let mut barred_accounts = Vec::new();
+    let mut over_line_accounts = Vec::new();
+    let at_menu = |r: &&crate::store::SessionRow| r.stuck_kind.as_deref() == Some("auth_menu");
+    if sessions.iter().any(|r| at_menu(&r)) {
+        use crate::service::account_limits;
+        let pause_at = account_limits::pause_at_pct(s);
+        for snap in s.latest_usage_snapshots()? {
+            let used = account_limits::used_pct_on(&snap.usage, Some(snap.fetched_at), now, None);
+            if let Some(u) = used.filter(|u| *u >= pause_at) {
+                over_line_accounts.push((snap.account_uuid.clone(), u));
+            }
+        }
+        for r in sessions.iter().filter(at_menu) {
+            let Some(host) = hosts.iter().find(|h| h.alias == r.host_alias) else {
+                continue;
+            };
+            let mut barred = crate::service::project_accounts::forbidden_accounts_on(
+                s,
+                r.project_id,
+                &r.host_alias,
+            )?;
+            for l in account_limits::host_logins(host, &[], now) {
+                if !barred.contains(&l.account_uuid)
+                    && account_limits::daily_spent(s, &l.account_uuid, now)
+                {
+                    barred.push(l.account_uuid);
+                }
+            }
+            if !barred.is_empty() {
+                barred_accounts.push((r.id, barred));
+            }
+        }
+    }
+    let operator = crate::service::operator::operator_ref(s).map(|r| (r.host_alias, r.tmux_name));
     let (client_tokens, revoked_client_tokens) = s
         .list_client_tokens(true)?
         .into_iter()
@@ -612,12 +693,16 @@ pub fn gather(s: &Store, live_agents: &[(String, String)], now: i64) -> Result<S
         now,
         owner: s.personal_owner_id()?,
         client_tokens,
-        host_addresses: host_addresses(&hosts),
+        host_addresses,
+        proxied_hosts,
+        host_down_since,
+        operator,
+        barred_accounts,
+        over_line_accounts,
         hosts,
         health: rows,
         sessions,
         controller: s.get_controller()?,
-        operator: crate::service::operator::operator_ref(s).map(|r| (r.host_alias, r.tmux_name)),
         ai_triage,
         playbooks: crate::service::playbooks::PlaybookConfig::from_store(s),
         mcp_url: crate::service::hub::HubBase::read(s)
@@ -1783,6 +1868,40 @@ mod tests {
         .unwrap();
         assert_eq!(*exec.switches.lock().unwrap(), ["restart-agent/h1@h1"]);
         assert_eq!(row.state, "verifying");
+    }
+
+    /// Review w05-2: ssh signs in to the host's `ssh_alias`, not its fleet
+    /// alias.
+    #[tokio::test]
+    async fn the_agent_restart_signs_in_to_the_hosts_ssh_alias() {
+        let s = Store::open_in_memory().unwrap();
+        s.insert_host("h1", Some("h1-ext")).unwrap();
+        s.update_host_probe("h1", false, None, None, 5).unwrap();
+        let mut fix = safe_fix(true);
+        fix.plan = FixPlan::RestartAgent { host: "h1".into() };
+        let id = sync(&s, &[finding_with(fix, "host_unreachable")], Scope::All, 10)
+            .unwrap()
+            .opened[0];
+        let store = Mutex::new(s);
+        let exec = FakeExec::default();
+        apply_with(&store, &exec, id, &test_actor(), 20, false, &|_| Ok(vec![]))
+            .await
+            .unwrap();
+        assert_eq!(*exec.switches.lock().unwrap(), ["restart-agent/h1@h1-ext"]);
+    }
+
+    /// Review w05-9: a plan this build does not know decodes, and is
+    /// refused.
+    #[tokio::test]
+    async fn a_plan_from_a_newer_hub_decodes_and_is_never_applied() {
+        let plan: FixPlan = serde_json::from_str(r#"{"op":"reticulate","host":"h1"}"#).unwrap();
+        assert_eq!(plan, FixPlan::Unknown);
+        let store = Mutex::new(Store::open_in_memory().unwrap());
+        let e = match execute(&store, &FakeExec::default(), &plan).await {
+            Err(Stop::Refused(e)) => e,
+            other => panic!("refused, not run: {:?}", other.is_ok()),
+        };
+        assert_eq!(e.code, codes::E_INVALID);
     }
 
     #[tokio::test]

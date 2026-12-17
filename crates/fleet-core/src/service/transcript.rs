@@ -82,16 +82,34 @@ const ALWAYS_BACKGROUND_TOOLS: [&str; 1] = ["Workflow"];
 const AGENT_LAUNCH_ACK: &str = "Async agent launched successfully";
 
 /// Encode a working directory the way Claude Code names its per-project
-/// transcript directory: every char outside `[A-Za-z0-9]` becomes `-`.
-/// The read script does this on the host (after `pwd -P`) with an
-/// equivalent `sed`; this is the tested reference for that rule, and what
-/// a fork into a new worktree names its copy's directory with (the new
-/// tree's path is known here, as `pwd -P` printed it).
+/// transcript directory: every UTF-16 code unit outside `[A-Za-z0-9]`
+/// becomes `-` (Claude's JS `replace(/[^a-zA-Z0-9]/g, "-")`), so one `-`
+/// for a character in the BMP and two for one beyond it (an emoji). The
+/// host scripts do this with [`ENC_SH`] (after `pwd -P`); this is the
+/// tested reference for that rule, and what a fork into a new worktree
+/// names its copy's directory with (the new tree's path is known here, as
+/// `pwd -P` printed it). Claude also composes the path (NFC) first; a
+/// directory name stored decomposed is a known gap on both sides.
 pub fn encode_project_dir(cwd: &str) -> String {
-    cwd.chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect()
+    let mut out = String::with_capacity(cwd.len());
+    for c in cwd.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else {
+            out.extend(std::iter::repeat_n('-', c.len_utf16()));
+        }
+    }
+    out
 }
+
+/// The shell fragment every host script pipes a physical path through to
+/// get [`encode_project_dir`]'s name, whatever the host's locale (review
+/// w49-1): under `C`, `sed` would write one `-` per byte of a non-ASCII
+/// character, under UTF-8 one per character. Bytewise, it drops UTF-8
+/// continuation bytes, writes two dashes for a 4-byte lead and one for
+/// every other byte outside `[A-Za-z0-9]`. POSIX `tr`/`sed` only (GNU, BSD,
+/// busybox). Used as `printf '%s' "$p" | {ENC_SH}`.
+pub(crate) const ENC_SH: &str = r#"LC_ALL=C tr -d '\200-\277' | LC_ALL=C sed -e "s/$(printf '[\360-\367]')/--/g" -e 's/[^A-Za-z0-9-]/-/g'"#;
 
 /// Bytes to read for `max_chars` of rendered text.
 pub fn read_bytes_for(max_chars: usize) -> usize {
@@ -191,15 +209,16 @@ if [ -z "$f" ]; then
   if [ -n "$cwd" ]; then
     phys=$(cd -- "$cwd" 2>/dev/null && pwd -P)
     if [ -n "$phys" ]; then cwd="$phys"; fi
-    enc=$(printf '%s' "$cwd" | sed 's/[^A-Za-z0-9]/-/g')
+    enc=$(printf '%s' "$cwd" | {ENC_SH})
     for r in "$HOME/.claude/projects" "$HOME"/.claude-profiles/*/projects; do
-      if [ -f "$r/$enc/$id.jsonl" ]; then f="$r/$enc/$id.jsonl"; break; fi
+      c="$r/$enc/$id.jsonl"
+      if [ -f "$c" ] && {{ [ -z "$f" ] || [ "$c" -nt "$f" ]; }}; then f="$c"; fi
     done
   fi
 fi
 if [ -z "$f" ]; then
   for c in "$HOME"/.claude/projects/*/"$id".jsonl "$HOME"/.claude-profiles/*/projects/*/"$id".jsonl; do
-    if [ -f "$c" ]; then f="$c"; break; fi
+    if [ -f "$c" ] && {{ [ -z "$f" ] || [ "$c" -nt "$f" ]; }}; then f="$c"; fi
   done
 fi
 if [ -z "$f" ]; then printf '{NO_TRANSCRIPT} %s\n' "$id" >&2; exit 4; fi
@@ -2309,6 +2328,14 @@ async fn read_tail(
 ) -> Result<String, IpcError> {
     let out = run_shell(ssh, &args.host_alias, script).await?;
     if !out.status.success() {
+        // ssh's own 255: the host was not reached. `E_SSH`, as the composer
+        // on the same screen says it, not `E_SHELL` with ssh's raw line
+        // (review w18-1). `local` runs bash here; its 255 is the script's.
+        if args.host_alias != "local" {
+            if let Some(e) = crate::ssh::host_unreached(&args.host_alias, &out) {
+                return Err(e);
+            }
+        }
         let stderr = String::from_utf8_lossy(&out.stderr);
         if stderr.contains(NO_TRANSCRIPT) {
             return Err(IpcError::new(
@@ -3035,6 +3062,46 @@ mod tests {
         );
         assert_eq!(encode_project_dir("/home/u"), "-home-u");
         assert_eq!(encode_project_dir("/home/u/a_b c"), "-home-u-a-b-c");
+        // Review w49-1, as Claude Code 2.1.42's JS gives them: one `-` per
+        // UTF-16 code unit.
+        assert_eq!(
+            encode_project_dir("/home/martin/Projekty/účtovníctvo"),
+            "-home-martin-Projekty---tovn-ctvo"
+        );
+        assert_eq!(encode_project_dir("/tmp/a😀b"), "-tmp-a--b");
+    }
+
+    /// Review w49-1: the hosts' fragment gives the same name as the Rust
+    /// rule under the C locale (what a Mac's `bash -lc` from a hub often
+    /// has) and under UTF-8.
+    #[cfg(unix)]
+    #[test]
+    fn the_host_encoding_is_locale_free_and_matches_the_rust_one() {
+        for path in [
+            "/home/martin/Projekty/účtovníctvo",
+            "/tmp/a😀b",
+            "/x/y-z_w.v",
+            "/ü/日本",
+        ] {
+            for locale in ["C", "C.UTF-8"] {
+                let out = crate::proc::std_command("sh")
+                    .args(["-c", &format!("printf '%s' \"$1\" | {ENC_SH}"), "sh", path])
+                    .env("LC_ALL", locale)
+                    .env("LANG", locale)
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert_eq!(
+                    String::from_utf8_lossy(&out.stdout),
+                    encode_project_dir(path),
+                    "{path} under {locale}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3064,7 +3131,7 @@ mod tests {
         assert!(s.contains("tail -c 1024"));
         assert!(s.contains("pwd -P"), "fallback dir is resolved physically");
         assert!(
-            s.contains("sed 's/[^A-Za-z0-9]/-/g'"),
+            s.contains(ENC_SH),
             "remote encoding mirrors encode_project_dir"
         );
         // No tmux lookup when the pane name is absent: the `-n ''` test fails.

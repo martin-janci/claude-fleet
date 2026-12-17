@@ -226,7 +226,8 @@ pub struct GrantChanged {
 /// The payload of `work:changed`.
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct WorkChanged {
-    /// placement | rule | view | org
+    /// placement | rule | view | org | prs (the orphan PR refresh changed a
+    /// pull request row, review w30-6)
     pub what: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,

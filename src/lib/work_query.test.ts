@@ -41,10 +41,30 @@ describe('parseWorkQuery', () => {
       mine: undefined,
       assignee: 'Ana Nováková',
       stages: ['in_progress', 'in_review'],
+      status: undefined,
       review: true,
       sort: 'key',
     });
     expect(p.query).toBe('x');
+  });
+
+  it('every status word sets the stages, so two of them read as either (review w37-2)', () => {
+    const p = parseWorkQuery('status:todo status:doing ', vocab);
+    expect(p.patch).toEqual({ stages: ['backlog', 'in_progress'], status: undefined });
+  });
+
+  it('status:open is the open stages, so it joins the other words (review w45-6)', () => {
+    expect(parseWorkQuery('status:open ', vocab).patch).toEqual({
+      stages: ['backlog', 'in_progress', 'in_review', 'blocked'],
+      status: undefined,
+    });
+    expect(parseWorkQuery('status:open status:done ', vocab).patch.stages).toEqual([
+      'backlog',
+      'in_progress',
+      'in_review',
+      'blocked',
+      'done',
+    ]);
   });
 
   it('filters and sorts by priority', () => {

@@ -78,6 +78,31 @@ pub(super) fn killed_payloads(
         .collect())
 }
 
+/// Forget the controller record (`controller.host` / `controller.tmux`) when
+/// the session it names is among the rows `pred` selects (a predicate over
+/// `sessions s` with one parameter). Called by every path that deletes
+/// session rows, before the delete: the record is kept by (host, name), so
+/// a later session of that name, anyone's, would inherit it (review w02-3),
+/// and the ghost reaper, a rename over a ghost, a host removal and a
+/// project delete did not go through `delete_session` (review w07-1).
+pub(crate) fn clear_controller_record_where(
+    tx: &rusqlite::Connection,
+    pred: &str,
+    param: &dyn rusqlite::ToSql,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        &format!(
+            "DELETE FROM settings WHERE key IN ('controller.host', 'controller.tmux') \
+               AND EXISTS (SELECT 1 FROM sessions s \
+                 JOIN settings h ON h.key = 'controller.host' AND h.value = s.host_alias \
+                 JOIN settings t ON t.key = 'controller.tmux' AND t.value = s.tmux_name \
+                 WHERE {pred})"
+        ),
+        [param],
+    )?;
+    Ok(())
+}
+
 impl Store {
     /// [`killed_payloads`] for one id, through this store's own connection.
     /// Call it BEFORE the delete.
@@ -1910,8 +1935,20 @@ impl Store {
                 rusqlite::params![now_unix(), id],
             )?;
             Store::release_pr_openers_in(&tx, &[id])?;
+            clear_controller_record_where(&tx, "s.id = ?1", &id)?;
             tx.execute("DELETE FROM sessions WHERE id=?1", rusqlite::params![id])?;
         }
+        // The controller record names its session by (host, name): it
+        // follows the rename, or the old name's next session would inherit
+        // it and the renamed controller would lose its guard (review w07-1).
+        tx.execute(
+            "UPDATE settings SET value = ?3 WHERE key = 'controller.tmux' AND value = ?2 \
+               AND EXISTS (SELECT 1 FROM settings h \
+                            WHERE h.key = 'controller.host' AND h.value = ?1) \
+               AND EXISTS (SELECT 1 FROM sessions s \
+                            WHERE s.host_alias = ?1 AND s.tmux_name = ?2)",
+            rusqlite::params![host_alias, old, new],
+        )?;
         let id: Option<i64> = tx
             .query_row(
                 "UPDATE sessions SET tmux_name=?3, last_reconciled_at=?4 \
@@ -1969,22 +2006,7 @@ impl Store {
         // (review w13-2).
         super::forms::cancel_pending_forms_in(&tx, &[id], now_unix())?;
         Store::release_pr_openers_in(&tx, &[id])?;
-        // The controller record is kept by (host, name): a later session of
-        // that name, anyone's, would inherit it (review w02-3).
-        let is_controller: bool = tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM sessions s \
-               JOIN settings h ON h.key = 'controller.host' AND h.value = s.host_alias \
-               JOIN settings t ON t.key = 'controller.tmux' AND t.value = s.tmux_name \
-               WHERE s.id = ?1)",
-            rusqlite::params![id],
-            |r| r.get(0),
-        )?;
-        if is_controller {
-            tx.execute(
-                "DELETE FROM settings WHERE key IN ('controller.host', 'controller.tmux')",
-                [],
-            )?;
-        }
+        clear_controller_record_where(&tx, "s.id = ?1", &id)?;
         tx.execute("DELETE FROM sessions WHERE id=?1", rusqlite::params![id])?;
         tx.commit()?;
         self.form_notify.notify_waiters();
@@ -3437,7 +3459,7 @@ mod tests {
         // a claude id is kept to the TTL so it can be resumed. Restore never
         // resumes an `external` row (fleet did not start it), so keeping one
         // only piles dead rows into the "Outside fleet" group. A `bg` row in
-        // the same state keeps the exemption.
+        // the same state is kept only through the pass that marked it (w13-4).
         let s = store();
         s.upsert_host("h").unwrap();
         s.upsert_bg_session("h", "bg:e1", None, "e1", Some("idle"), 1, "external", 1)
@@ -3456,9 +3478,11 @@ mod tests {
             s.get_session("bg:e1", "h").unwrap().is_none(),
             "a lost external row must be reaped, not kept to the TTL"
         );
+        // Review w13-4: nothing resumes a `bg` row either, so it is kept
+        // only through the pass that marked it.
         assert!(
-            s.get_session("bg:b1", "h").unwrap().is_some(),
-            "a lost bg row keeps the TTL exemption"
+            s.get_session("bg:b1", "h").unwrap().is_none(),
+            "a lost bg row is reaped on the pass after its loss"
         );
     }
 

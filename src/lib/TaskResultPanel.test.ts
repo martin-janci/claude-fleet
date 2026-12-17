@@ -136,6 +136,19 @@ describe('TaskResultPanel', () => {
     expect(onOpenTask).toHaveBeenCalledWith(77);
   });
 
+  it("a newer run's report does not inherit the rows created from the older one (review w37-5)", async () => {
+    createFollowupTask.mockResolvedValue({ ok: true, value: { id: 77, title: 'A' } });
+    const { getAllByTestId, findByTestId, queryByTestId, rerender } = render(TaskResultPanel, {
+      result: withTwoFollowups,
+      title: 'T',
+    });
+    await fireEvent.click(getAllByTestId('task-result-followup-create')[0]);
+    await findByTestId('task-result-followup-open-77');
+    await rerender({ result: { ...withTwoFollowups, task_id: 9, followups: [{ text: 'Fix the migration', item_id: null }] }, title: 'T' });
+    expect(queryByTestId('task-result-followup-open-77')).toBeNull();
+    expect(getAllByTestId('task-result-followup-create')).toHaveLength(1);
+  });
+
   it('shows a follow-up that already is a task as one', () => {
     const result = { ...base, followups: [{ text: 'A', item_id: 5 }] };
     const { getByTestId, queryByTestId } = render(TaskResultPanel, { result, title: 'T' });

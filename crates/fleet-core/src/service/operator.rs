@@ -250,10 +250,13 @@ pub fn pick_operator_home(
 ) -> Option<String> {
     let row = |alias: &str| hosts.iter().find(|h| h.alias == alias);
     let ok = |alias: &str| Some(alias) != avoid && home_usable(row(alias), alias, local_enabled);
-    if ok(preferred) {
+    // No host filed under an org, the configured home included: the token
+    // is fleet-wide whoever configured the home (review w47-1).
+    let org_free = |alias: &str| row(alias).is_none_or(|h| h.org_id.is_none());
+    if ok(preferred) && org_free(preferred) {
         return Some(preferred.to_string());
     }
-    if ok(OPERATOR_HOST) {
+    if ok(OPERATOR_HOST) && org_free(OPERATOR_HOST) {
         return Some(OPERATOR_HOST.to_string());
     }
     let mut rest: Vec<&crate::store::HostRow> = hosts
@@ -986,7 +989,9 @@ impl OperatorHost for LiveHost {
         if how == Start::TakeOver {
             // A login is passed only when it is not the one the row is
             // stored under: a restart that names one is a switch, which a
-            // killed row refuses.
+            // killed row refuses. A login this start was TOLD to use
+            // (`self.profile`) is named when it differs, the host's own as
+            // `""`: `None` would keep the stored one ([`takeover_login`]).
             let stored = {
                 let s = lock(&self.store)?;
                 s.get_session(OPERATOR_TMUX_NAME, host)?
@@ -998,7 +1003,7 @@ impl OperatorHost for LiveHost {
                     host_alias: host.to_string(),
                     name: OPERATOR_TMUX_NAME.to_string(),
                     force: false,
-                    profile: profile.filter(|p| Some(p) != stored.as_ref()),
+                    profile: takeover_login(self.profile.is_some(), profile, stored),
                     model: None,
                     effort: None,
                 },
@@ -1157,13 +1162,13 @@ pub(crate) fn operator_status_with(
             local_enabled,
         )
     };
-    // A host a person chose is where a birth lands while it is usable
-    // (`ensure_operator_with`), so it is the home reported too.
+    // A host a person chose is where a birth lands while it can take
+    // Control (`ensure_operator_with`), so it is the home reported too.
     let pinned = crate::service::operator_login::pinned(&s);
     let host = pinned
         .as_ref()
         .map(|p| p.host_alias.clone())
-        .filter(|h| usable(h))
+        .filter(|h| crate::service::operator_login::may_home(&hosts, h, local_enabled))
         .unwrap_or_else(|| read_operator_host(&s));
     let now = crate::store::now_unix();
     let account_of = |row: &SessionRow| crate::service::operator_account::account_of(&s, row, now);
@@ -1306,6 +1311,13 @@ pub(crate) struct BirthPlan {
     /// A live operator on this host is left (treated as stranded): a move
     /// off a host that still answers (control review F7, its login spent).
     pub leave: Option<String>,
+    /// A person's choice or the automatic switch named `prefer` (and the
+    /// login with it, [`LiveHost::profile`]): no fallback. An unusable
+    /// `prefer` is refused (`E_INVALID_STATE`) before anything is changed,
+    /// and a live Control that is not on `leave` (another birth moved it
+    /// meanwhile) is `E_CONFLICT`, never returned as this move's row
+    /// (reviews w24-2, w21-6, w26-1).
+    pub strict: bool,
 }
 
 /// Start Control on `host` under `profile` (`None` = the host's own),
@@ -1333,6 +1345,7 @@ pub async fn move_operator_to(
     let plan = BirthPlan {
         prefer: Some(host.to_string()),
         leave: Some(from.to_string()),
+        strict: true,
     };
     let row = ensure_operator_with(store, &live, &plan).await?;
     if let Some(old) = old.filter(|o| o.host_alias != row.host_alias) {
@@ -1353,7 +1366,38 @@ pub async fn move_operator_to(
     Ok(row)
 }
 
+/// PURE: the `profile` a take-over of Control's stored row passes to
+/// `restart_session`, where `None` keeps the stored login and `""` is the
+/// host's own. `chosen` is the login the start wants (`None` = the host's
+/// own), `stored` the one the row has. A login the caller named
+/// (`explicit`: a person's choice, the automatic move) is passed whenever
+/// it differs, so "the host's own" over a stored profile is a switch and
+/// not a silent keep (reviews w01-4, w12-2). Fleet's own pick at a birth
+/// names only a profile: its `None` also means "no candidate here", which
+/// must not switch a killed row.
+pub(crate) fn takeover_login(
+    explicit: bool,
+    chosen: Option<String>,
+    stored: Option<String>,
+) -> Option<String> {
+    match (chosen, stored) {
+        (None, Some(_)) if explicit => Some(String::new()),
+        (Some(p), stored) if stored.as_ref() != Some(&p) => Some(p),
+        _ => None,
+    }
+}
+
 type BirthLocks = Mutex<std::collections::HashMap<usize, Arc<tokio::sync::Mutex<()>>>>;
+
+/// Wait for a birth in flight to finish (take and release
+/// [`operator_birth_lock`]), so what is read next names the Control it
+/// started: a person's choice made mid-birth is not stored as "its next
+/// birth lands there" while the birth lands elsewhere (review w26-1).
+pub(crate) async fn wait_for_birth(store: &Mutex<Store>) -> Result<(), IpcError> {
+    let birth = operator_birth_lock(store)?;
+    drop(birth.lock().await);
+    Ok(())
+}
 
 /// The one-birth-at-a-time lock for a store, created on first use.
 ///
@@ -1433,6 +1477,7 @@ pub(crate) async fn ensure_operator_with(
     // live token is (step 6 reads this). A lost session on a reachable host
     // holds nothing, so a failed start gives it no token back.
     let mut held_on = None;
+    let mut in_org: Option<String> = None;
     let stranded = {
         let s = lock(store)?;
         let mut stranded = None;
@@ -1444,13 +1489,35 @@ pub(crate) async fn ensure_operator_with(
                 let host_row = s
                     .get_host_row(&r.host_alias)
                     .map_err(|e| IpcError::new(codes::E_SQLITE, format!("operator's host: {e}")))?;
-                let usable = home_usable(host_row.as_ref(), &r.host_alias, local_enabled);
-                if row.lost_at.is_none() || !usable {
+                // Judged by the birth rule: a host since filed under an org
+                // strands its Control too, or the fleet-wide token in its
+                // `.mcp.json` stays where that org's people can read it
+                // (review w47-1). It is reachable, so its token is not given
+                // back on a failed birth either: there, a Control that answers
+                // 401 is the safe outcome.
+                in_org = host_row.as_ref().and_then(|h| h.org_id).map(|id| {
+                    s.get_org(id)
+                        .ok()
+                        .flatten()
+                        .map_or_else(|| id.to_string(), |o| o.name)
+                });
+                let usable = home_usable(host_row.as_ref(), &r.host_alias, local_enabled)
+                    && in_org.is_none();
+                if (row.lost_at.is_none() || !usable) && in_org.is_none() {
                     held_on = Some(r.host_alias.clone());
                 }
                 if !usable || plan.leave.as_deref() == Some(r.host_alias.as_str()) {
                     stranded = Some(r.host_alias);
                 } else if row.lost_at.is_none() {
+                    if plan.strict {
+                        return Err(IpcError::new(
+                            codes::E_CONFLICT,
+                            format!(
+                                "Control was moved to {} meanwhile; choose again",
+                                row.host_alias
+                            ),
+                        ));
+                    }
                     return Ok(row);
                 }
             }
@@ -1494,17 +1561,48 @@ pub(crate) async fn ensure_operator_with(
             // A host a person chose for Control (`operator_login`), while
             // it can take it; else the configured home.
             .or_else(|| {
+                // Held to the rule that admitted the pin (`may_home`): a
+                // host since filed under an org is not preferred, or
+                // Control's fleet-wide token would land on a machine an
+                // org's people own (review w15-2).
                 crate::service::operator_login::pinned(&s)
                     .map(|p| p.host_alias)
                     .filter(|p| {
                         Some(p.as_str()) != stranded.as_deref()
-                            && home_usable(hosts.iter().find(|h| h.alias == *p), p, local_enabled)
+                            && crate::service::operator_login::may_home(&hosts, p, local_enabled)
                     })
             })
             .unwrap_or_else(|| read_operator_host(&s));
-        let Some(home) = pick_operator_home(&hosts, &preferred, local_enabled, stranded.as_deref())
-        else {
-            return Err(if let Some(down) = &stranded {
+        let picked = pick_operator_home(&hosts, &preferred, local_enabled, stranded.as_deref());
+        // A strict plan names its host: anything else, no home at all
+        // included, is this one refusal. `E_INVALID_STATE`, as
+        // `operator_login::set_with`'s own checks of the same rule: both
+        // clients then show this sentence, not a fixed "the host is
+        // offline" (review w48-3).
+        if let Some(want) = plan
+            .prefer
+            .as_deref()
+            .filter(|w| plan.strict && picked.as_deref() != Some(*w))
+        {
+            return Err(IpcError::new(
+                codes::E_INVALID_STATE,
+                format!(
+                    "Control cannot be started on {want} now: the host must be reachable, \
+                     in no org, with claude installed. Nothing was changed"
+                ),
+            ));
+        }
+        let Some(home) = picked else {
+            return Err(if let (Some(on), Some(org)) = (&stranded, &in_org) {
+                IpcError::new(
+                    codes::E_HOST_OFFLINE,
+                    format!(
+                        "Control's host {on} is now in org {org}, and no other host can \
+                         run it (one needs to be reachable, in no org, with claude \
+                         installed); its token was not moved"
+                    ),
+                )
+            } else if let Some(down) = &stranded {
                 IpcError::new(
                     codes::E_HOST_OFFLINE,
                     format!(
@@ -2274,11 +2372,64 @@ mod tests {
         s.upsert_host("gamma").unwrap(); // never probed: no claude seen
         assert_eq!(pick(&s, false, None), None, "nothing qualifies");
 
-        // The configured home itself is not held to the fallback rules: it
-        // was chosen. Back up (in an org, even), it is the home again.
-        s.set_host_org("mefistos", Some(org.id)).unwrap();
+        // The configured home is not held to the claude rule (it was
+        // chosen): back up, it is the home again. But not in an org: the
+        // token is fleet-wide whoever chose the home (review w47-1).
         probed(&s, "mefistos", true);
         assert_eq!(pick(&s, false, None).as_deref(), Some("mefistos"));
+        s.set_host_org("mefistos", Some(org.id)).unwrap();
+        assert_eq!(pick(&s, false, None), None, "the home is in an org now");
+        s.set_host_org(OPERATOR_HOST, Some(org.id)).unwrap();
+        assert_eq!(
+            pick(&s, true, None),
+            None,
+            "local in an org is no home either"
+        );
+    }
+
+    /// Review w47-1: a host filed under an org strands the Control live on
+    /// it. The next press starts it on an org-free host and revokes the old
+    /// token, and never gives it back to the org's host.
+    #[tokio::test]
+    async fn a_control_on_a_host_filed_under_an_org_is_moved_off_it() {
+        let store = store_with_an_operator_on("mefistos");
+        let host = FakeHost::new(&store);
+        {
+            let s = store.lock().unwrap();
+            let org = s.add_org("acme", None, false).unwrap();
+            s.set_host_org("mefistos", Some(org.id)).unwrap();
+        }
+        let row = ensure_operator_on(&store, &host).await.expect("moved");
+        assert_eq!(row.host_alias, OPERATOR_HOST);
+        assert_eq!(host.starts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        {
+            let s = store.lock().unwrap();
+            assert_eq!(operator_ref(&s).unwrap().host_alias, OPERATOR_HOST);
+            let live = tokens_named_ux_agent(&s)
+                .into_iter()
+                .filter(|t| t.revoked_at.is_none())
+                .collect::<Vec<_>>();
+            assert_eq!(live.len(), 1);
+            assert_ne!(
+                live[0].token_sha256, "the-old-sha",
+                "the org host's token is revoked"
+            );
+        }
+
+        // With no org-free host left, the refusal names the org.
+        let store = store_with_an_operator_on("mefistos");
+        let host = FakeHost::new(&store);
+        {
+            let s = store.lock().unwrap();
+            let org = s.add_org("acme", None, false).unwrap();
+            s.set_host_org("mefistos", Some(org.id)).unwrap();
+            s.set_host_hidden(OPERATOR_HOST, true).unwrap();
+        }
+        let err = ensure_operator_on(&store, &host)
+            .await
+            .expect_err("nowhere");
+        assert!(err.message.contains("org"), "{}", err.message);
+        assert_eq!(host.starts.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     /// The operator recorded on `mefistos`, alive, with a live token —
@@ -2600,6 +2751,7 @@ mod tests {
         let plan = BirthPlan {
             prefer: Some("htz".into()),
             leave: Some("mefistos".into()),
+            strict: false,
         };
         let err = ensure_operator_with(&store, &host, &plan)
             .await
@@ -2631,6 +2783,52 @@ mod tests {
         assert!(operator_status_with(&store, true).unwrap().ready);
     }
 
+    /// Reviews w24-2, w21-6, w26-1: a strict move (a person's choice, the
+    /// automatic switch) never falls back to another home under the login
+    /// named for the chosen one, and never answers with a Control another
+    /// birth placed meanwhile. Both refuse before anything changes.
+    #[tokio::test]
+    async fn a_strict_move_refuses_rather_than_falls_back() {
+        let store = store_with_an_operator_on("mefistos");
+        probed(&store.lock().unwrap(), "htz", false);
+        let host = FakeHost::new(&store);
+        let plan = BirthPlan {
+            prefer: Some("htz".into()),
+            leave: Some("mefistos".into()),
+            strict: true,
+        };
+        let err = ensure_operator_with(&store, &host, &plan)
+            .await
+            .expect_err("htz cannot take it");
+        assert_eq!(err.code, codes::E_INVALID_STATE, "{}", err.message);
+        assert!(
+            err.message.contains("Nothing was changed"),
+            "{}",
+            err.message
+        );
+        let count =
+            |n: &std::sync::atomic::AtomicUsize| n.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(count(&host.starts), 0);
+        {
+            let s = store.lock().unwrap();
+            assert_eq!(operator_ref(&s).unwrap().host_alias, "mefistos");
+            assert_eq!(tokens_named_ux_agent(&s)[0].token_sha256, "the-old-sha");
+        }
+
+        // Control is live on mefistos, but the move was planned from zeta.
+        probed(&store.lock().unwrap(), "htz", true);
+        let plan = BirthPlan {
+            prefer: Some("htz".into()),
+            leave: Some("zeta".into()),
+            strict: true,
+        };
+        let err = ensure_operator_with(&store, &host, &plan)
+            .await
+            .expect_err("moved meanwhile");
+        assert_eq!(err.code, codes::E_CONFLICT, "{}", err.message);
+        assert_eq!(count(&host.starts), 0);
+    }
+
     /// A LOST recorded session holds no token: no process runs it, so a
     /// start elsewhere that fails gives it none back (w06-8). Reinstated,
     /// the old full-scope token sat live in a `.mcp.json` nobody read.
@@ -2649,6 +2847,7 @@ mod tests {
         let plan = BirthPlan {
             prefer: Some("htz".into()),
             leave: None,
+            strict: false,
         };
         ensure_operator_with(&store, &host, &plan)
             .await
@@ -2678,6 +2877,7 @@ mod tests {
         let plan = BirthPlan {
             prefer: Some("htz".into()),
             leave: Some("mefistos".into()),
+            strict: false,
         };
         let row = ensure_operator_with(&store, &host, &plan).await.unwrap();
         assert_eq!(row.host_alias, "htz");
@@ -2728,6 +2928,70 @@ mod tests {
             live[0].token_sha256,
             crate::mcp::auth::sha256_hex(&bearer),
             "the live token is the one in the file on that host"
+        );
+    }
+
+    /// Reviews w01-4, w12-2: `restart_session` reads no login as "keep the
+    /// stored one", so a take-over told to use the host's own login over a
+    /// stored profile has to name it.
+    #[test]
+    fn a_take_over_names_the_hosts_own_login_only_when_told_to() {
+        let p = |x: &str| Some(x.to_string());
+        assert_eq!(takeover_login(true, None, p("work")), p(""));
+        assert_eq!(
+            takeover_login(false, None, p("work")),
+            None,
+            "fleet's own pick at a birth keeps the stored login"
+        );
+        assert_eq!(takeover_login(true, p("work"), p("work")), None);
+        assert_eq!(takeover_login(false, p("home"), p("work")), p("home"));
+        assert_eq!(takeover_login(true, p("home"), None), p("home"));
+        assert_eq!(takeover_login(true, None, None), None);
+    }
+
+    /// Reviews w15-2, w19-5: a birth lands on the host a person chose while
+    /// it can take Control, and the status names it as the home. Once that
+    /// host is filed under an org the pin no longer places Control there.
+    #[tokio::test]
+    async fn a_birth_lands_on_the_pinned_host_until_an_org_owns_it() {
+        let pin = |store: &Arc<Mutex<Store>>| {
+            let s = store.lock().unwrap();
+            probed(&s, "htz", true);
+            s.set_setting(
+                crate::service::operator_login::SETTING_OPERATOR_LOGIN,
+                r#"{"host_alias":"htz","profile":null}"#,
+            )
+            .unwrap();
+        };
+        let (store, _ssh, _reg) = fixture();
+        pin(&store);
+        assert_eq!(operator_status_with(&store, true).unwrap().host, "htz");
+        let row = ensure_operator_on(&store, &FakeHost::new(&store))
+            .await
+            .expect("born");
+        assert_eq!(row.host_alias, "htz");
+
+        let (store, _ssh, _reg) = fixture();
+        pin(&store);
+        {
+            let s = store.lock().unwrap();
+            let org = s.add_org("Acme", None, false).unwrap().id;
+            s.set_host_org("htz", Some(org)).unwrap();
+        }
+        assert_eq!(
+            operator_status_with(&store, true).unwrap().host,
+            OPERATOR_HOST
+        );
+        let host = FakeHost::new(&store);
+        let row = ensure_operator_on(&store, &host).await.expect("born");
+        assert_eq!(row.host_alias, OPERATOR_HOST);
+        assert!(
+            host.files
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(p, _)| p.starts_with("local:")),
+            "no token is written to the org's host"
         );
     }
 

@@ -1219,6 +1219,39 @@ mod tests {
         );
     }
 
+    /// Review w07-1: the controller record names its session by (host,
+    /// name). It goes when the reaper deletes the controller's ghost (the
+    /// path the controller's death takes; auto-restore skips it), and it
+    /// follows a rename: otherwise the next session of that name, anyone's,
+    /// is "the controller".
+    #[test]
+    fn the_controller_record_dies_with_a_reaped_ghost_and_follows_a_rename() {
+        let s = Store::open_in_memory().unwrap();
+        s.upsert_host("srv").unwrap();
+        s.upsert_session("dev-fleet", "srv", None, None, 1, 1, "running", None)
+            .unwrap();
+        s.upsert_session("other", "srv", None, None, 1, 1, "running", None)
+            .unwrap();
+        s.set_controller("srv", "dev-fleet").unwrap();
+        // A rename of another session leaves it alone.
+        s.rename_session_row("srv", "other", "other-2", 5).unwrap();
+        assert_eq!(
+            s.get_controller().unwrap(),
+            Some(("srv".to_string(), "dev-fleet".to_string()))
+        );
+        s.rename_session_row("srv", "dev-fleet", "ctl", 5).unwrap();
+        assert_eq!(
+            s.get_controller().unwrap(),
+            Some(("srv".to_string(), "ctl".to_string()))
+        );
+        // The host stops listing it: ghosted on one pass, reaped on the
+        // next.
+        s.reap_host_ghosts("srv", 10).unwrap();
+        s.reap_host_ghosts("srv", 20).unwrap();
+        assert!(s.get_session("ctl", "srv").unwrap().is_none());
+        assert_eq!(s.get_controller().unwrap(), None);
+    }
+
     #[test]
     fn with_transaction_commits_on_ok() {
         let mut store = Store::open_in_memory().expect("in-memory store");

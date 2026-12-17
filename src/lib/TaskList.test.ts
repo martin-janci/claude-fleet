@@ -9,6 +9,7 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 import { invoke } from '@tauri-apps/api/core';
 import TaskList from './TaskList.svelte';
 import { task } from './work_view_fixture';
+import { DONE_WINDOW_SECS } from './task_list';
 import { workViewFilters, type WorkTreePage } from './work_view';
 import { sessions } from './sessions';
 import { bumpWorkChanged } from './work';
@@ -104,6 +105,11 @@ describe('TaskList', () => {
     const args = (calls('work_tree')[0][1] as { args: { filters: Record<string, unknown> } }).args.filters;
     expect(args.tracker).toBe(1);
     expect(args.archived).toBe(true);
+    // Review w45-1: one flat page, and Done older than the window left out.
+    expect(args.flat).toBe(true);
+    const now = Math.floor(Date.now() / 1000);
+    expect(args.done_since).toBeGreaterThan(now - DONE_WINDOW_SECS - 60);
+    expect(args.done_since).toBeLessThanOrEqual(now - DONE_WINDOW_SECS);
   });
 
   // Review w17-8: filtered-empty has a way out; an empty fleet is a first run.
@@ -129,6 +135,24 @@ describe('TaskList', () => {
     );
     bumpWorkChanged();
     await waitFor(() => expect(screen.getByTestId('task-list-more')).toBeTruthy(), { timeout: 2000 });
+  });
+
+  it('a task created beyond a full page is still said (review w37-1)', async () => {
+    const { toasts, clearToasts } = await import('./toasts');
+    clearToasts();
+    const base = (invoke as ReturnType<typeof vi.fn>).getMockImplementation() as (cmd: string) => Promise<unknown>;
+    (invoke as ReturnType<typeof vi.fn>).mockImplementation(async (cmd: string) =>
+      cmd === 'work_tree' ? { ...page, next_cursor: 'c1' } : base(cmd),
+    );
+    render(TaskList);
+    await flush();
+    const input = screen.getByTestId('task-add-input') as HTMLInputElement;
+    await fireEvent.input(input, { target: { value: 'New' } });
+    await fireEvent.keyDown(input, { key: 'Enter' });
+    await flush();
+    await flush();
+    expect(get(toasts).map((t) => t.message)).toEqual(['Task created; not in the tasks shown here.']);
+    clearToasts();
   });
 
   it('a failed refresh keeps the list, with a Retry line', async () => {

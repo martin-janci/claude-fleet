@@ -8,6 +8,7 @@ use crate::service::move_session::carry::{
     home_guard, id_guard, keep_existing_extract, payload, payload_str, IgnoredEntry, LeftBehind,
     LeftReason, FAILED, OUT_MARKER,
 };
+use crate::service::transcript::ENC_SH;
 use crate::shell::quote;
 use std::collections::HashSet;
 
@@ -369,26 +370,39 @@ pub fn merge_index(
 /// (unlike an empty `top`), so an empty fallback encoding is never fatal: the
 /// fallback is simply skipped and the primary `m` is reported, exactly as
 /// when no fallback applies at all.
-pub fn memory_list_script(repo_dir: &str, fallback_dir: Option<&str>) -> String {
+///
+/// `projects_root` is the `projects` directory the session's login reads
+/// when it is not the host's `~/.claude/projects`: a login profile's own
+/// (`…/.claude-profiles/<name>/projects`), taken from where the transcript
+/// was found or will be written. Claude under that login keeps the
+/// project's memory there too (reviews w04-4, w11-5).
+pub fn memory_list_script(
+    repo_dir: &str,
+    fallback_dir: Option<&str>,
+    projects_root: Option<&str>,
+) -> String {
     format!(
         r#"# cf-carry:memory-list
 set +e
 r={r}
 fb={fb}
+pr={pr}
 {home_guard}
 fail() {{ printf '{FAILED} %s\n' "$1" >&2; exit 5; }}
-enc() {{ ( cd -- "$1" 2>/dev/null && pwd -P ) | sed 's/[^A-Za-z0-9]/-/g'; }}
+enc() {{ ( cd -- "$1" 2>/dev/null && pwd -P ) | {ENC_SH}; }}
 cd -- "$r" 2>/dev/null || fail cd
 g=$(git rev-parse --git-common-dir 2>/dev/null) || fail not-a-repo
 top=$( cd -- "$g" 2>/dev/null && cd .. && pwd -P ) || fail common-dir
 [ -n "$top" ] || fail common-dir
 enc_top=$(enc "$top")
 [ -n "$enc_top" ] || fail enc
-m="$HOME/.claude/projects/$enc_top/memory"
+root="$HOME/.claude/projects"
+[ -n "$pr" ] && root="$pr"
+m="$root/$enc_top/memory"
 if [ ! -d "$m" ] && [ -n "$fb" ]; then
   enc_fb=$(enc "$fb")
   if [ -n "$enc_fb" ]; then
-    alt="$HOME/.claude/projects/$enc_fb/memory"
+    alt="$root/$enc_fb/memory"
     [ -d "$alt" ] && m="$alt"
   fi
 fi
@@ -404,8 +418,29 @@ exit 0
 "#,
         r = quote(repo_dir),
         fb = quote(fallback_dir.unwrap_or("")),
+        pr = quote(projects_root.unwrap_or("")),
         home_guard = home_guard(),
     )
+}
+
+/// PURE: the `projects` directory a transcript path is filed under when it
+/// is a login profile's own (`…/.claude-profiles/<name>/projects/<enc>/
+/// <id>.jsonl` → `…/.claude-profiles/<name>/projects`), for
+/// [`memory_list_script`]. `None` for the host's `~/.claude/projects` and
+/// for anything else.
+pub fn profile_projects_root(transcript_path: &str) -> Option<String> {
+    let root = std::path::Path::new(transcript_path)
+        .parent()?
+        .parent()?
+        .to_str()?;
+    let name = root
+        .strip_suffix("/projects")?
+        .rsplit_once("/.claude-profiles/")?
+        .1;
+    (root.starts_with('/')
+        && !root.split('/').any(|c| c == ".." || c == ".")
+        && crate::validate::claude_profile(name).is_ok())
+    .then(|| root.to_string())
 }
 
 /// The target's or source's `MEMORY.md`: after the marker, `present` or
@@ -792,6 +827,42 @@ mod tests {
     #[cfg(unix)]
     const ID: &str = "550e8400-e29b-41d4-a716-446655440000";
 
+    /// Whether this machine's `tar` extracts a link pointing out of the
+    /// archive as a link. A sandbox's wrapper (`links-stay-inside`) saves it
+    /// as a plain file holding the target's path, which the merge then
+    /// carries like any file (review w50-8; CLAUDE.md, known notes).
+    #[cfg(unix)]
+    fn tar_keeps_outside_links() -> bool {
+        static KEEPS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *KEEPS.get_or_init(|| {
+            let d = tempfile::tempdir().unwrap();
+            let (a, b) = (d.path().join("a"), d.path().join("b"));
+            std::fs::create_dir_all(&a).unwrap();
+            std::fs::create_dir_all(&b).unwrap();
+            std::os::unix::fs::symlink("/etc/hosts", a.join("l")).unwrap();
+            bash(
+                &format!(
+                    "cd {} && tar cf - l | (cd {} && tar xf -)",
+                    quote(&a.to_string_lossy()),
+                    quote(&b.to_string_lossy())
+                ),
+                d.path(),
+            );
+            std::fs::symlink_metadata(b.join("l")).is_ok_and(|m| m.file_type().is_symlink())
+        })
+    }
+
+    /// A merge's report, less the fixture's `link-out` where this machine's
+    /// `tar` turned it into a plain file ([`tar_keeps_outside_links`]).
+    #[cfg(unix)]
+    fn merged_of(stdout: &[u8]) -> MergeResult {
+        let mut merged = parse_merge(&String::from_utf8_lossy(stdout)).unwrap();
+        if !tar_keeps_outside_links() {
+            merged.carried.retain(|e| e.path != "link-out");
+        }
+        merged
+    }
+
     /// A source project dir whose NAME begins with `-`, like every real one.
     #[cfg(unix)]
     fn source_project(root: &std::path::Path) -> std::path::PathBuf {
@@ -903,7 +974,7 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let merged = parse_merge(&String::from_utf8_lossy(&out.stdout)).unwrap();
+        let merged = merged_of(&out.stdout);
         assert_eq!(merged.carried.len(), 6, "{merged:?}");
         assert!(merged.kept.is_empty() && merged.failed.is_empty());
 
@@ -921,7 +992,8 @@ mod tests {
             assert_eq!(mode(&tgt.join(ID).join(d)), 0o700, "{d}");
         }
         assert!(
-            std::fs::symlink_metadata(tgt.join(ID).join("link-out")).is_err(),
+            !tar_keeps_outside_links()
+                || std::fs::symlink_metadata(tgt.join(ID).join("link-out")).is_err(),
             "the symlink never travels"
         );
         assert!(
@@ -983,7 +1055,7 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let merged = parse_merge(&String::from_utf8_lossy(&out.stdout)).unwrap();
+        let merged = merged_of(&out.stdout);
 
         // aa: smaller on target -> replaced by the source's copy.
         assert_eq!(
@@ -1763,7 +1835,7 @@ with tarfile.open(out, "w:gz") as tar:
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let merged = parse_merge(&String::from_utf8_lossy(&out.stdout)).unwrap();
+        let merged = merged_of(&out.stdout);
         assert_eq!(merged.carried.len(), 6);
     }
 
@@ -2235,7 +2307,7 @@ with tarfile.open(out, "w:gz") as tar:
         std::os::unix::fs::symlink(r_memory.join("note.md"), r_memory.join("linked.md")).unwrap();
 
         let out = bash(
-            &memory_list_script(wt.to_str().unwrap(), Some(wt.to_str().unwrap())),
+            &memory_list_script(wt.to_str().unwrap(), Some(wt.to_str().unwrap()), None),
             &home,
         );
         assert!(
@@ -2263,6 +2335,42 @@ with tarfile.open(out, "w:gz") as tar:
             assert_eq!(f.hash, expect_hash, "{}", f.name);
         }
 
+        // --- a login profile's own projects directory (reviews w04-4, w11-5):
+        // the memory of a session that ran under it is there, and the
+        // host's is not read for it ---
+        let own_root = home.join(".claude-profiles/work/projects");
+        let own_memory = own_root.join(&r_enc).join("memory");
+        std::fs::create_dir_all(&own_memory).unwrap();
+        std::fs::write(own_memory.join("profile.md"), "theirs\n").unwrap();
+        let transcript = own_root.join(&wt_enc).join("sid.jsonl");
+        let root = profile_projects_root(transcript.to_str().unwrap()).expect("a profile root");
+        assert_eq!(root, own_root.to_str().unwrap());
+        let out = bash(
+            &memory_list_script(
+                wt.to_str().unwrap(),
+                Some(wt.to_str().unwrap()),
+                Some(&root),
+            ),
+            &home,
+        );
+        let listing = parse_memory_list(&out.stdout).expect("listing");
+        assert_eq!(listing.dir, own_memory.to_str().unwrap());
+        assert_eq!(listing.files.len(), 1);
+        assert_eq!(listing.files[0].name, "profile.md");
+        for not_a_profile_root in [
+            "/h/.claude/projects/-p/sid.jsonl",
+            "/h/.claude-profiles/a b/projects/-p/sid.jsonl",
+            "/h/.claude-profiles/work/other/-p/sid.jsonl",
+            "/h/.claude-profiles/work/projects/sid.jsonl",
+            "relative/.claude-profiles/work/projects/-p/sid.jsonl",
+        ] {
+            assert_eq!(
+                profile_projects_root(not_a_profile_root),
+                None,
+                "{not_a_profile_root}"
+            );
+        }
+
         // --- the repo-root memory is gone; the worktree's own is used as a fallback ---
         std::fs::remove_dir_all(&r_memory).unwrap();
         let wt_memory = memory_dir_for(&home, &wt_enc);
@@ -2270,7 +2378,7 @@ with tarfile.open(out, "w:gz") as tar:
         std::fs::write(wt_memory.join("fallback.md"), "fb\n").unwrap();
 
         let out = bash(
-            &memory_list_script(wt.to_str().unwrap(), Some(wt.to_str().unwrap())),
+            &memory_list_script(wt.to_str().unwrap(), Some(wt.to_str().unwrap()), None),
             &home,
         );
         assert!(
@@ -2293,7 +2401,7 @@ with tarfile.open(out, "w:gz") as tar:
         // --- neither exists: exists=false, dir is still the repo-root one ---
         std::fs::remove_dir_all(&wt_memory).unwrap();
         let out = bash(
-            &memory_list_script(wt.to_str().unwrap(), Some(wt.to_str().unwrap())),
+            &memory_list_script(wt.to_str().unwrap(), Some(wt.to_str().unwrap()), None),
             &home,
         );
         assert!(
@@ -3009,7 +3117,11 @@ with tarfile.open(out, "w:gz") as tar:
         assert!(!missing_fb.exists());
 
         let out = bash(
-            &memory_list_script(r.to_str().unwrap(), Some(missing_fb.to_str().unwrap())),
+            &memory_list_script(
+                r.to_str().unwrap(),
+                Some(missing_fb.to_str().unwrap()),
+                None,
+            ),
             &home,
         );
         assert!(
@@ -3043,7 +3155,10 @@ with tarfile.open(out, "w:gz") as tar:
         // ever printing the marker.
         let plain = tmp.path().join("not-a-repo");
         std::fs::create_dir_all(&plain).unwrap();
-        let out = bash(&memory_list_script(plain.to_str().unwrap(), None), &home);
+        let out = bash(
+            &memory_list_script(plain.to_str().unwrap(), None, None),
+            &home,
+        );
         assert!(!out.status.success());
         assert!(String::from_utf8_lossy(&out.stderr).contains(FAILED));
         assert!(
@@ -3051,7 +3166,7 @@ with tarfile.open(out, "w:gz") as tar:
             "no marker on a real failure"
         );
         let out = bash(
-            &memory_list_script(plain.to_str().unwrap(), Some(plain.to_str().unwrap())),
+            &memory_list_script(plain.to_str().unwrap(), Some(plain.to_str().unwrap()), None),
             &home,
         );
         assert!(!out.status.success());
@@ -3061,7 +3176,7 @@ with tarfile.open(out, "w:gz") as tar:
         let evil = "a b'$(touch /tmp/pwn)\n;x";
         let q = quote(evil);
         for script in [
-            memory_list_script(evil, Some(evil)),
+            memory_list_script(evil, Some(evil), None),
             memory_read_index_script(evil),
             memory_append_index_script(evil, "safe text\n"),
         ] {

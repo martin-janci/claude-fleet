@@ -30,7 +30,7 @@ pub mod triage;
 pub mod waits;
 
 use self::planner::{Command, PlannerOutput};
-use self::steps::{plan_steps_holding, Step, StepInput, AUTO_LEVEL};
+use self::steps::{Step, StepInput, AUTO_LEVEL};
 use super::missions::{changeable, mission_id};
 use super::WorkLinkArgs;
 use crate::cancel::CancellationRegistry;
@@ -210,7 +210,43 @@ fn max_parallel(m: &MissionRow, a: &Autonomy) -> u32 {
 /// The mission's steps over every member (the loop's own view: no caller's
 /// scope narrows what it plans for).
 fn steps_for(s: &Store, m: &MissionRow, a: &Autonomy) -> Result<Vec<Step>, IpcError> {
-    Ok(plan_mission(s, m, a, false)?.0)
+    Ok(plan_mission(s, m, a, false, None)?.0)
+}
+
+/// Whether the loop may apply a planner's implement `run` / `retry` of
+/// `item` now (review w86-2): the item passes the gates the tick's own
+/// plan holds it to: its dependencies, its lane, what other running work
+/// touches, the limit hold. The slots and the attempt budget are
+/// `apply_step`'s to refuse, and the failure question (retries spent, the
+/// same failure twice) is the one the planner just answered: the tick plans
+/// an `ask` there, never a retry, so asking "would the tick retry it"
+/// refused every retry the planner is called for (review w08-1).
+fn loop_may_run(s: &Store, m: &MissionRow, item: i64) -> Result<(), IpcError> {
+    // The attempt budget first, in `apply_step`'s words: the plan below
+    // drops every run once it is spent, and the refusal then named causes
+    // that were not true (review w28-4).
+    if s.mission_task_counts(m.id)?.total >= m.policy.max_tasks as i64 {
+        return Err(IpcError::new(
+            codes::E_LIMIT,
+            format!("the mission used its {} attempts", m.policy.max_tasks),
+        ));
+    }
+    let a = autonomy(s, m, now_unix())?;
+    let planned = plan_mission(s, m, &a, false, Some(item))?
+        .0
+        .iter()
+        .any(|st| st.item_id == Some(item) && matches!(st.kind.as_str(), "run" | "retry"));
+    if planned {
+        return Ok(());
+    }
+    Err(IpcError::new(
+        codes::E_INVALID_STATE,
+        format!(
+            "item {item} cannot run now: it is not ready or failed (unfinished dependencies, \
+             already running or done), its lane is busy, other running work touches what it \
+             changes, or its account is over its limit"
+        ),
+    ))
 }
 
 /// [`steps_for`], and why ready work it leaves out waits (M3,
@@ -220,16 +256,19 @@ fn steps_and_waits(
     m: &MissionRow,
     a: &Autonomy,
 ) -> Result<(Vec<Step>, BTreeSet<&'static str>), IpcError> {
-    plan_mission(s, m, a, true)
+    plan_mission(s, m, a, true, None)
 }
 
 /// The mission's steps, and with `with_waits` their wait causes (only the
-/// tick books them).
+/// tick books them). With `decided`, the plan [`loop_may_run`] reads: that
+/// item's failure asks are lifted (`steps::plan_steps_deciding`) and no
+/// slot is counted.
 fn plan_mission(
     s: &Store,
     m: &MissionRow,
     a: &Autonomy,
     with_waits: bool,
+    decided: Option<i64>,
 ) -> Result<(Vec<Step>, BTreeSet<&'static str>), IpcError> {
     let items = s.mission_items(m.id)?;
     let graph = super::graph::build(s, &ViewScope::internal(), &items)?;
@@ -266,7 +305,7 @@ fn plan_mission(
         HashSet::new()
     };
     let plan = |max_parallel: u32| {
-        plan_steps_holding(
+        steps::plan_steps_deciding(
             &StepInput {
                 mission: m,
                 graph: &graph,
@@ -276,9 +315,14 @@ fn plan_mission(
                 max_parallel,
             },
             &held_tests,
+            decided,
         )
     };
-    let steps = plan(max_parallel(m, a));
+    let steps = plan(if decided.is_some() {
+        u32::MAX
+    } else {
+        max_parallel(m, a)
+    });
     let mut causes: BTreeSet<&'static str> = BTreeSet::new();
     // What a gate held back, for the causes: nothing to compare without them.
     let before = |steps: &[Step]| with_waits.then(|| waits::impl_items(steps));
@@ -603,7 +647,7 @@ pub async fn apply_step(
                     kind: "ask".into(),
                     item_id: step.item_id,
                     role: None,
-                    reason: format!("The loop cannot start {}: {why}", step.kind),
+                    reason: format!("{CANNOT_START}{}: {why}", step.kind),
                     context: None,
                     auto: false,
                 },
@@ -692,7 +736,10 @@ async fn apply_step_inner(
                     {
                         return Err(IpcError::new(
                             codes::E_INVALID_STATE,
-                            "a person holds this item",
+                            // Not always a person's hold: the planner's own
+                            // `cancel` or `hold` holds it too (w08-2).
+                            "this item is on hold (a person holds it, or an earlier cancel or \
+                             hold of the planner's did); only a person releases it",
                         ));
                     }
                 }
@@ -819,10 +866,21 @@ async fn apply_step_inner(
     }
 }
 
-/// The card an `ask` step raises: one per item and reason, however often
-/// the loop sees it.
+/// The card an `ask` step raises: one per item, reason and attempt, however
+/// often the loop sees it. Keyed by the item's newest attempt (review
+/// w28-1): the same words after a person's answer and a new attempt that
+/// failed the same way still need a person, as a brake does (w05-1). A card
+/// still open for the same item and words already asks it.
 fn ask_card(s: &Store, m: i64, step: &Step) -> Result<Option<CardRow>, IpcError> {
-    ask_card_as(s, m, step, &ask_decision(step))
+    let base = ask_decision(step);
+    let Some(item) = step.item_id else {
+        return ask_card_as(s, m, step, &base);
+    };
+    if s.open_card_with_decision_prefix(m, &base)? {
+        return Ok(None);
+    }
+    let attempt = s.tasks_for_item(item)?.first().map_or(0, |t| t.id);
+    ask_card_as(s, m, step, &format!("{base}:{attempt}"))
 }
 
 /// The decision id an ask carries: the same words on the same item make the
@@ -834,13 +892,95 @@ fn ask_decision(step: &Step) -> String {
     format!("loop:ask:{}:{:x}", step.item_id.unwrap_or(0), h.finish())
 }
 
+/// The words that start an ask the loop raises when it cannot apply a
+/// step (`apply_step`'s refusal): not one of the plan's, so never stale.
+const CANNOT_START: &str = "The loop cannot start ";
+
+/// The words of the plan's ask about the mission's spent attempts (an
+/// ask with no item, `steps::plan_steps`).
+const ATTEMPTS_SPENT: &str = "the mission used its ";
+
+/// Close as `stale` each open item ask of the loop the current plan no
+/// longer holds (review w28-2): a retry the loop applied for the planner,
+/// or a person's Retry or Hold, answered it, and left open it kept the
+/// mission "waiting on a question" for good. So is the plan's ask about
+/// spent attempts once the plan no longer asks it (a raised `max_tasks`),
+/// and a "cannot start" ask once its item started a newer attempt (review
+/// w43-6). Brake cards and the other asks with no item (a grant's, an
+/// access check's) are left alone. Best-effort.
+fn close_stale_asks(s: &Store, m: i64, steps: &[Step]) {
+    let asked: Vec<String> = steps
+        .iter()
+        .filter(|st| {
+            st.kind == "ask" && (st.item_id.is_some() || st.reason.starts_with(ATTEMPTS_SPENT))
+        })
+        .map(ask_decision)
+        .collect();
+    let cards = match s.mission_cards(m, 200) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::debug!(mission = m, error = %e.message, "[orchestrate] cards not read");
+            return;
+        }
+    };
+    let question = |c: &CardRow| -> String {
+        c.payload
+            .as_ref()
+            .and_then(|p| p.get("question"))
+            .and_then(|q| q.as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    for c in cards.iter().filter(|c| {
+        c.state == "open"
+            && c.source == "loop"
+            && c.kind == "ask"
+            && (c.work_item_id.is_some() || question(c).starts_with(ATTEMPTS_SPENT))
+            && c.decision_id.starts_with("loop:ask:")
+    }) {
+        if question(c).starts_with(CANNOT_START) {
+            // Stale once the item started an attempt after the one it was
+            // asked on (the id's `:attempt` suffix).
+            let asked_on = c
+                .decision_id
+                .rsplit(':')
+                .next()
+                .and_then(|a| a.parse::<i64>().ok());
+            let newest = c
+                .work_item_id
+                .and_then(|item| s.tasks_for_item(item).ok())
+                .and_then(|t| t.first().map(|t| t.id));
+            if let (Some(asked_on), Some(newest)) = (asked_on, newest) {
+                if newest > asked_on {
+                    if let Err(e) =
+                        s.decide_card(c.id, "stale", "loop", Some("the run has started since"))
+                    {
+                        tracing::debug!(card = c.id, error = %e.message, "[orchestrate] stale card not closed");
+                    }
+                }
+            }
+            continue;
+        }
+        let held = asked
+            .iter()
+            .any(|b| c.decision_id == *b || c.decision_id.starts_with(&format!("{b}:")));
+        if !held {
+            if let Err(e) =
+                s.decide_card(c.id, "stale", "loop", Some("its question no longer holds"))
+            {
+                tracing::debug!(card = c.id, error = %e.message, "[orchestrate] stale card not closed");
+            }
+        }
+    }
+}
+
 fn ask_card_as(
     s: &Store,
     m: i64,
     step: &Step,
     decision: &str,
 ) -> Result<Option<CardRow>, IpcError> {
-    s.add_card(
+    let added = s.add_card(
         m,
         &NewCard {
             decision_id: decision,
@@ -849,7 +989,13 @@ fn ask_card_as(
             work_item_id: step.item_id,
             payload: Some(serde_json::json!({ "question": step.reason, "context": step.context })),
         },
-    )
+    )?;
+    if added.is_some() {
+        return Ok(added);
+    }
+    // The same ask closed `stale` earlier (an item held, then released and
+    // failed the same way) asks again (review w43-5).
+    s.reopen_stale_card(m, decision)
 }
 
 /// What `mission_start` answers.
@@ -1055,22 +1201,7 @@ async fn apply_card(
             // gates: dependencies, touches, the lane rule, the limit hold.
             // A person applying the card decides for themselves.
             if matches!(actor, Actor::Loop) && role == "implement" {
-                let planned = {
-                    let s = lock(&deps.store)?;
-                    let a = autonomy(&s, m, now_unix())?;
-                    steps_for(&s, m, &a)?.iter().any(|st| {
-                        st.item_id == Some(it) && matches!(st.kind.as_str(), "run" | "retry")
-                    })
-                };
-                if !planned {
-                    return Err(IpcError::new(
-                        codes::E_INVALID_STATE,
-                        format!(
-                            "item {it} is not ready to run now: it waits on its dependencies, \
-                             a lane, what other running work touches, or an account limit"
-                        ),
-                    ));
-                }
+                loop_may_run(&*lock(&deps.store)?, m, it)?;
             }
             let step = Step {
                 kind: card.kind.clone(),
@@ -1093,7 +1224,9 @@ async fn apply_card(
                 let s = lock(&deps.store)?;
                 // Review w86-1: held first, as `cancel_task_by_person` does
                 // (w23-2). A cancelled run counts as a failed attempt, so an
-                // item left unheld was retried on the next tick.
+                // item left unheld was retried on the next tick. That holds
+                // for the loop's cancel too, and nothing but a person
+                // releases a hold: the planner's prompt says so (w08-2).
                 s.set_item_hold(it, true, &actor.name())?;
                 let mut n = 0;
                 let mut workers = Vec::new();
@@ -2705,8 +2838,13 @@ pub async fn tick_mission(deps: &Deps, id: i64, now: i64) -> Result<(), IpcError
         }
         let (mut steps, mut causes) = steps_and_waits(&s, &m, &a)?;
         for st in steps.iter().filter(|st| st.kind == "ask") {
-            ask_card(&s, id, st)?;
+            // Best-effort, as `grant` does (review w28-3): a card that
+            // cannot be written must not stop the runs and closes below.
+            if let Err(e) = ask_card(&s, id, st) {
+                tracing::warn!(mission = id, error = %e.message, "[orchestrate] ask card not raised");
+            }
         }
+        close_stale_asks(&s, id, &steps);
         if a.effective >= AUTO_LEVEL {
             let before = waits::impl_items(&steps);
             hold_runs_over_limit(&s, &m, a.grant.as_ref(), &mut steps, now)?;

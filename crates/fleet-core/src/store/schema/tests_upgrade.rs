@@ -149,13 +149,15 @@ fn the_chain_from_pre_work_graph_to_latest_is_fast_complete_and_sound() {
     // the chain's own, not pre-existing ones (identity sub-project 1):
     // migration 183 writes `auth.device_token_ttl_since`, the start of
     // every device token's idle clock, and migration 181's Rust half
-    // records that it ran (`realm.upgrade_backfilled`).
+    // records that it ran (`realm.upgrade_backfilled`). A third is the
+    // run-once marker of the dangling-reference release (review w07-5).
     for (table, n) in &m.counts {
         let sql = if *table == "settings" {
             format!(
                 "SELECT COUNT(*) FROM settings WHERE key NOT IN \
-                 ('auth.device_token_ttl_since', '{}')",
-                super::REALM_UPGRADE_FLAG
+                 ('auth.device_token_ttl_since', '{}', '{}')",
+                super::REALM_UPGRADE_FLAG,
+                super::SESSION_REFS_RELEASED_KEY
             )
         } else {
             format!("SELECT COUNT(*) FROM {table}")

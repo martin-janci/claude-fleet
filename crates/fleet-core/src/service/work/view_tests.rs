@@ -3489,8 +3489,8 @@ fn finished_local_work_is_suggested_for_closing() {
         needs_you: true,
         ..plain.clone()
     };
-    assert!(sort_key(t, &org_names, None) < sort_key(&plain, &org_names, None));
-    assert!(sort_key(&needs, &org_names, None) < sort_key(t, &org_names, None));
+    assert!(sort_key(t, &org_names, None, false) < sort_key(&plain, &org_names, None, false));
+    assert!(sort_key(&needs, &org_names, None, false) < sort_key(t, &org_names, None, false));
     // Off the wire unless set, so an older client's fixtures still hold.
     let wire = serde_json::to_value(&plain).unwrap();
     assert!(wire.get("close_suggested").is_none(), "{wire}");
@@ -3510,7 +3510,7 @@ fn sort_by_priority_puts_urgent_first_and_none_last() {
         last_activity_at: Some(at),
         ..t.clone()
     };
-    let key = |task: &WorkTask| sort_key(task, &org_names, Some("priority"));
+    let key = |task: &WorkTask| sort_key(task, &org_names, Some("priority"), false);
     let urgent = with(Some("urgent"), 10);
     let high_new = with(Some("high"), 30);
     let high_old = with(Some("high"), 20);
@@ -3607,4 +3607,123 @@ fn archived_only_lists_archived_tasks_alone() {
         assert_eq!(p.archived_hidden, 0);
         assert_eq!(p.groups.iter().map(|g| g.count).sum::<u32>(), 1);
     }
+}
+
+/// Review w37-1: `flat` cuts the page by its sort alone, not first by
+/// organisation, and `done_since` leaves old done tasks out of the page.
+#[test]
+fn a_flat_page_ignores_the_org_order_and_done_since_drops_old_done_tasks() {
+    let w = world();
+    {
+        let s = w.st.lock().unwrap();
+        s.create_local_work_item(Some("LOC-1"), "a local task")
+            .unwrap();
+    }
+    let by_title = |flat| WorkTreeFilters {
+        sort: Some("title".into()),
+        flat,
+        ..Default::default()
+    };
+    let first = |f| page(&w, &OrgScope::All, f).tasks[0].title.clone();
+    assert_ne!(first(by_title(None)), "a local task", "Acme's first");
+    assert_eq!(first(by_title(Some(true))), "a local task");
+
+    done_item(&w, "9", "TK-9");
+    let with = |done_since| WorkTreeFilters {
+        done_since,
+        ..Default::default()
+    };
+    assert!(keys(&page(&w, &OrgScope::All, with(None))).contains(&"TK-9".to_string()));
+    let p = page(
+        &w,
+        &OrgScope::All,
+        with(Some(crate::store::now_unix() + 3_600)),
+    );
+    assert!(!keys(&p).contains(&"TK-9".to_string()), "{:?}", keys(&p));
+    assert!(keys(&p).contains(&"TK-1".to_string()), "open tasks stay");
+    let p = page(
+        &w,
+        &OrgScope::All,
+        with(Some(crate::store::now_unix() - 7 * 86_400)),
+    );
+    assert!(
+        keys(&p).contains(&"TK-9".to_string()),
+        "a recent done task stays"
+    );
+}
+
+/// Review w44-7: `done_since` is the client's Done window. What it leaves
+/// out is counted in `done_hidden`, not in "Hidden by filters"; a done
+/// subtask of an open parent stays on its card, while one under an old
+/// done root goes with it; and a cursor stays valid when the next page
+/// sends another `done_since`.
+#[test]
+fn done_since_is_the_done_window_not_a_filter() {
+    let w = world();
+    done_item(&w, "9", "TK-9");
+    let (open_parent, done_kid, done_root, kid_of_done) = {
+        let s = w.st.lock().unwrap();
+        let mk = |key: &str, status: &str, parent: Option<i64>| {
+            let id = s.create_local_work_item(Some(key), key).unwrap().id;
+            s.set_item_status(id, status).unwrap();
+            if parent.is_some() {
+                s.set_local_parent(id, parent).unwrap();
+            }
+            id
+        };
+        let open_parent = mk("LOC-1", "todo", None);
+        let done_kid = mk("LOC-2", "done", Some(open_parent));
+        let done_root = mk("LOC-3", "done", None);
+        let kid_of_done = mk("LOC-4", "todo", Some(done_root));
+        (open_parent, done_kid, done_root, kid_of_done)
+    };
+    let since = crate::store::now_unix() + 3_600;
+    let filters = WorkTreeFilters {
+        done_since: Some(since),
+        ..Default::default()
+    };
+    let p = page(&w, &OrgScope::All, filters.clone());
+    let ids: Vec<&str> = p.tasks.iter().map(|t| t.task_id.as_str()).collect();
+    let id = |i: i64| format!("item:{i}");
+    assert!(ids.contains(&id(open_parent).as_str()), "{ids:?}");
+    assert!(
+        ids.contains(&id(done_kid).as_str()),
+        "a done subtask of an open parent stays"
+    );
+    assert!(!ids.contains(&id(done_root).as_str()), "{ids:?}");
+    assert!(
+        !ids.contains(&id(kid_of_done).as_str()),
+        "it goes with its root"
+    );
+    assert!(!keys(&p).contains(&"TK-9".to_string()));
+    assert_eq!(p.hidden_by_filters, 0, "no filter is set");
+    assert_eq!(p.done_hidden, 2, "TK-9 and LOC-3, not LOC-4");
+
+    // Paging: the first page's cursor serves a next read with another
+    // `done_since`.
+    let first = tree(
+        &w.st,
+        &vs(&OrgScope::All),
+        &TreeArgs {
+            filters: filters.clone(),
+            limit: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let cursor = first.next_cursor.expect("more than one task");
+    tree(
+        &w.st,
+        &vs(&OrgScope::All),
+        &TreeArgs {
+            filters: WorkTreeFilters {
+                done_since: Some(since + 60),
+                ..filters
+            },
+            cursor: Some(cursor),
+            limit: Some(1),
+            ..Default::default()
+        },
+    )
+    .expect("the cursor holds across done_since");
 }

@@ -23,7 +23,9 @@ pub const MUTE_KINDS: [&str; 2] = ["session", "mission"];
 /// KEY, no AUTOINCREMENT), and neither `control_handoffs.session_id` nor
 /// `control_mutes.target_id` is removed with the row, so one written before
 /// the session existed is an earlier session's. `created_at` is the remote
-/// host's tmux clock, hence the slack.
+/// host's tmux clock, hence the slack, and it is capped at the hub's now: a
+/// host whose clock runs ahead would otherwise hide every receipt and mute
+/// of its new sessions for that long (review w23-2).
 pub const SESSION_ID_REUSE_SLACK_SECS: i64 = 600;
 
 /// One journal row.
@@ -127,7 +129,7 @@ impl Store {
             self.conn
                 .prepare_cached(
                     "DELETE FROM control_mutes WHERE kind = 'session' AND kind = ?1 \
-                       AND target_id = ?2 AND at < (SELECT created_at - ?3 FROM sessions \
+                       AND target_id = ?2 AND at < (SELECT MIN(created_at, CAST(strftime('%s','now') AS INTEGER)) - ?3 FROM sessions \
                                                     WHERE id = ?2)",
                 )?
                 .execute(rusqlite::params![
@@ -157,7 +159,7 @@ impl Store {
                 "SELECT m.kind, m.target_id FROM control_mutes m \
                  WHERE NOT (m.kind = 'session' AND EXISTS \
                        (SELECT 1 FROM sessions s WHERE s.id = m.target_id \
-                          AND m.at < s.created_at - ?1)) \
+                          AND m.at < MIN(s.created_at, CAST(strftime('%s','now') AS INTEGER)) - ?1)) \
                  ORDER BY m.kind, m.target_id",
             )?
             .query_map([SESSION_ID_REUSE_SLACK_SECS], |r| {
@@ -179,7 +181,8 @@ impl Store {
             .prepare_cached(
                 "WITH b AS (SELECT h.session_id AS sid, MAX(h.at) AS at \
                             FROM control_handoffs h JOIN sessions s ON s.id = h.session_id \
-                            WHERE h.at >= s.created_at - ?2 GROUP BY h.session_id) \
+                            WHERE h.at >= MIN(s.created_at, CAST(strftime('%s','now') AS INTEGER)) - ?2 \
+                            GROUP BY h.session_id) \
                  SELECT s.id, COALESCE(b.at, 0) FROM sessions s LEFT JOIN b ON b.sid = s.id \
                  WHERE s.id IS NOT ?1 AND (s.origin = 'operator' OR b.sid IS NOT NULL)",
             )?
@@ -211,7 +214,7 @@ impl Store {
             .prepare_cached(
                 "SELECT h.at, h.preview FROM control_handoffs h \
                  WHERE h.session_id = ?1 AND h.at >= COALESCE( \
-                       (SELECT created_at - ?2 FROM sessions WHERE id = ?1), h.at) \
+                       (SELECT MIN(created_at, CAST(strftime('%s','now') AS INTEGER)) - ?2 FROM sessions WHERE id = ?1), h.at) \
                  ORDER BY h.id DESC LIMIT 1",
             )?
             .query_row(
@@ -357,5 +360,32 @@ mod tests {
         // Muting the new session takes, over the stale row.
         assert!(s.set_control_mute("session", new, true, later).unwrap());
         assert_eq!(s.control_mutes().unwrap(), vec![("session".into(), new)]);
+    }
+
+    /// Review w23-2: a host whose clock runs 25 min ahead stamps its new
+    /// session in the hub's future; Control's brief and mute of it at the
+    /// hub's now still count.
+    #[test]
+    fn a_session_on_a_host_ahead_of_the_hub_keeps_its_brief_and_mute() {
+        let s = Store::open_in_memory().unwrap();
+        s.upsert_host("vm1").unwrap();
+        let now = crate::store::now_unix();
+        let ahead = now + 1_500;
+        let id = s
+            .upsert_session("dev", "vm1", None, None, ahead, ahead, "running", None)
+            .unwrap();
+        s.insert_control_handoff(
+            &crate::store::NewHandoff {
+                tool: "send_prompt".into(),
+                session_id: Some(id),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        assert_eq!(s.control_follow_candidates(None).unwrap(), vec![(id, now)]);
+        assert!(s.latest_brief_of(id).unwrap().is_some());
+        assert!(s.set_control_mute("session", id, true, now).unwrap());
+        assert_eq!(s.control_mutes().unwrap(), vec![("session".into(), id)]);
     }
 }

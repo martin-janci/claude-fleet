@@ -11,6 +11,7 @@ import { openExternal } from './open_external';
 import WorkPrs from './WorkPrs.svelte';
 import { expectAccessible } from './a11y_check';
 import { sessions } from './sessions';
+import { noteWorkChanged } from './work_view';
 import { PRIMARY, _resetFleetsForTest, _setFleetRowsForTest, _setFleetsForTest, emptyRows, fleetFilter, type FleetInfo } from './fleets';
 import { session } from './hosts_fixture';
 import { prChecksLabel, prDiffstat, prRef, prStateLabel, type PullRequestRow } from './prs';
@@ -80,6 +81,39 @@ describe('WorkPrs', () => {
     expect(screen.getByTestId('work-pr').dataset.state).toBe('MERGED');
   });
 
+  // Review w30-6: an orphan PR moves no session row; the open page re-reads
+  // on a slow backstop for a hub without the `prs` frame.
+  it('re-reads every 30 minutes while open, and stops when it goes', async () => {
+    vi.useFakeTimers();
+    try {
+      const { unmount } = render(WorkPrs);
+      await flush();
+      const before = calls().length;
+      await vi.advanceTimersByTimeAsync(30 * 60_000);
+      expect(calls().length).toBe(before + 1);
+      unmount();
+      await vi.advanceTimersByTimeAsync(30 * 60_000);
+      expect(calls().length).toBe(before + 1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // Review w45-2: the hub's `work:changed {what:"prs"}` re-reads at once.
+  it('re-reads on the hub saying the PR list moved', async () => {
+    vi.useFakeTimers();
+    try {
+      render(WorkPrs);
+      await flush();
+      const before = calls().length;
+      noteWorkChanged([{ what: 'prs' }]);
+      await vi.advanceTimersByTimeAsync(600);
+      expect(calls().length).toBe(before + 1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   // Review w17-7: a failed background refresh keeps the list shown.
   it('a failed refresh keeps the list, with a Retry line', async () => {
     render(WorkPrs);
@@ -147,12 +181,13 @@ describe('WorkPrs', () => {
     expect(within(items[0]).queryByTestId('work-pr-checked')).toBeNull();
   });
 
-  it('an open PR whose session is gone says when it was last checked (review w06-17)', async () => {
+  it('an open PR whose session is gone says when it last changed (reviews w06-17, w07-4)', async () => {
     rows = [pr({ session_id: 99, session_name: 'gone-one' })];
     render(WorkPrs);
     await flush();
     const item = screen.getAllByTestId('work-pr')[0];
-    expect(within(item).getByTestId('work-pr-checked').textContent).toContain('checked');
+    expect(within(item).getByTestId('work-pr-checked').textContent).toContain('last changed');
+    expect(within(item).getByTestId('work-pr-checked').textContent).not.toContain('checked');
     rows = [pr()];
   });
 

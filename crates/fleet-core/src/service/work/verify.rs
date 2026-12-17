@@ -177,7 +177,44 @@ pub fn check_line(
 ) -> Result<CondCheck, IpcError> {
     let cond = parse_cond(line);
     let kind = cond.kind();
-    if let Some(r) = recorded.iter().find(|r| r.line == line) {
+    // A person's check of a review, test or CI line holds for the work it
+    // was made on (review w28-5, the `gate::run_evidence` rule): an
+    // implement run started after it redid that work, so the line is
+    // judged from its runs again.
+    // A person's `fail` of a line only a person checks holds until the
+    // work is redone (review w43-4): read on after a retry, it failed the
+    // new attempt unseen, and every retry asked again. Their `pass` holds.
+    let redone_after = |r: &VerificationRow| -> Result<bool, IpcError> {
+        let after = |at: i64| -> Result<bool, IpcError> {
+            Ok(s.latest_item_task(item.id, "implement")?
+                .is_some_and(|t| t.created_at > at))
+        };
+        match cond {
+            Cond::Review | Cond::Test(_) | Cond::Ci(_) => after(r.at),
+            Cond::Person => Ok(!r.ok && after(r.at)?),
+        }
+    };
+    let mut person_fail_redone = false;
+    let own = recorded
+        .iter()
+        .find(|r| r.line == line)
+        .map(|r| {
+            redone_after(r).map(|redone| {
+                person_fail_redone = redone && matches!(cond, Cond::Person);
+                (!redone).then_some(r)
+            })
+        })
+        .transpose()?
+        .flatten();
+    if person_fail_redone {
+        return Ok(check(
+            line,
+            kind,
+            "pending",
+            "the work changed since a person found it not met",
+        ));
+    }
+    if let Some(r) = own {
         let mut c = check(
             line,
             kind,

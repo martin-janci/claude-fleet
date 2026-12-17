@@ -723,3 +723,26 @@ async fn a_full_pending_map_refuses_a_new_start_and_keeps_the_oldest() {
     token_answer(&fake, &id_claims(&query_param(&url, "nonce")), &[]);
     oidc.finish(&redirect, "c", &first).await.unwrap();
 }
+
+/// Review w15-4: a start its own address's budget refuses takes no hub-wide
+/// slot, so one address asking in a loop cannot hold everyone else's
+/// sign-in off.
+#[test]
+fn a_start_refused_for_its_own_address_costs_the_hub_nothing() {
+    let rate = crate::mcp::guard::RateLimiter::new();
+    let interval = Duration::from_secs(3600);
+    // An explicit clock, no sleeps (review w50-2).
+    let t0 = std::time::Instant::now();
+    let later = |n: u32| t0 + (GLOBAL_START_INTERVAL + Duration::from_millis(50)) * n;
+    // The looping address: its first start takes both slots.
+    assert!(start_budget_at(&rate, "203.0.113.7", interval, t0).is_ok());
+    // Once the hub-wide spacing has passed, its next one is refused by its
+    // own budget...
+    assert!(start_budget_at(&rate, "203.0.113.7", interval, later(1)).is_err());
+    // ...and did not take the hub-wide slot: another person's start passes.
+    assert!(start_budget_at(&rate, "198.51.100.9", interval, later(1)).is_ok());
+    // Review w23-5: a third address refused by the hub-wide spacing is not
+    // charged for it, and starts once the slot frees.
+    assert!(start_budget_at(&rate, "192.0.2.44", interval, later(1)).is_err());
+    assert!(start_budget_at(&rate, "192.0.2.44", interval, later(2)).is_ok());
+}

@@ -159,6 +159,18 @@ pub fn plan_steps(input: &StepInput<'_>) -> Vec<Step> {
 /// whose tests wait for its end, `lanes::held_lane_tests`): a held test
 /// takes no slot and spends no attempt.
 pub fn plan_steps_holding(input: &StepInput<'_>, held_tests: &HashSet<i64>) -> Vec<Step> {
+    plan_steps_deciding(input, held_tests, None)
+}
+
+/// [`plan_steps_holding`], with the failure questions of `decided` taken as
+/// answered "retry": no `ask` for its spent retries or for the same failure
+/// twice. Those asks are what the planner is called about, so its retry of
+/// that item is judged by the remaining gates alone (review w08-1).
+pub fn plan_steps_deciding(
+    input: &StepInput<'_>,
+    held_tests: &HashSet<i64>,
+    decided: Option<i64>,
+) -> Vec<Step> {
     let m = input.mission;
     let p = &m.policy;
     let mut steps: Vec<Step> = Vec::new();
@@ -175,12 +187,19 @@ pub fn plan_steps_holding(input: &StepInput<'_>, held_tests: &HashSet<i64>) -> V
     let budget_left = (p.max_tasks as i64 - input.counts.total).max(0);
     let mut slots = (input.max_parallel as i64 - input.counts.open).max(0);
     let mut spent = 0i64;
+    // Whether any node's step was dropped for the attempt budget, in any
+    // arm (review w28-4): a failed item with retries left or a finished
+    // one waiting for its review or test gets no step either.
+    let over_budget = std::cell::Cell::new(false);
     let take = |slots: &mut i64, spent: &mut i64| -> bool {
         if *slots > 0 && *spent < budget_left {
             *slots -= 1;
             *spent += 1;
             true
         } else {
+            if *spent >= budget_left {
+                over_budget.set(true);
+            }
             false
         }
     };
@@ -228,7 +247,8 @@ pub fn plan_steps_holding(input: &StepInput<'_>, held_tests: &HashSet<i64>) -> V
                     .first()
                     .map(|t| failure_text(t))
                     .unwrap_or_default();
-                if same_twice {
+                let answered = decided == Some(n.item_id);
+                if same_twice && !answered {
                     steps.push(
                         Step::new(
                             "ask",
@@ -238,7 +258,7 @@ pub fn plan_steps_holding(input: &StepInput<'_>, held_tests: &HashSet<i64>) -> V
                         )
                         .with_context(last),
                     );
-                } else if impls.len() as u32 > p.max_retries {
+                } else if impls.len() as u32 > p.max_retries && !answered {
                     steps.push(
                         Step::new(
                             "ask",
@@ -274,13 +294,25 @@ pub fn plan_steps_holding(input: &StepInput<'_>, held_tests: &HashSet<i64>) -> V
                     p.require_review,
                     tries,
                     &open_role,
-                    p.max_retries,
+                    if decided == Some(n.item_id) {
+                        u32::MAX
+                    } else {
+                        p.max_retries
+                    },
                     held_tests.contains(&n.item_id),
                     &mut || take(&mut slots, &mut spent),
                 ));
             }
             _ => {}
         }
+    }
+    if over_budget.get() && !budget_asked {
+        steps.push(Step::new(
+            "ask",
+            None,
+            None,
+            format!("the mission used its {} attempts", p.max_tasks),
+        ));
     }
     // A finite mission whose members are all done completes, once its own
     // done_when (on the root) holds.
@@ -453,10 +485,14 @@ fn verify_steps(
             .filter(|c| c.state == "fail")
             .map(|c| format!("{}: {}", c.line, c.detail))
             .collect();
-        let by_run = v
-            .checks
-            .iter()
-            .any(|c| c.state == "fail" && matches!(c.kind.as_str(), "review" | "test" | "ci"));
+        // A retry the loop applies for the planner's answer to this ask
+        // (`decided`: the retry cap lifted to `u32::MAX`) takes a line a
+        // person failed too, with their reason as its context (review
+        // w22-3): only a fresh plan asks about it.
+        let by_run = max_retries == u32::MAX
+            || v.checks
+                .iter()
+                .any(|c| c.state == "fail" && matches!(c.kind.as_str(), "review" | "test" | "ci"));
         if by_run && (impls.len() as u32) <= max_retries {
             if take() {
                 out.push(

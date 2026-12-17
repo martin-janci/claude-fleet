@@ -1120,6 +1120,18 @@ pub(crate) fn claude_id_and_pane_cmd(args: &NewSessionArgs) -> (Option<String>, 
     }
 }
 
+/// The Claude conversation a new session resumes, which [`new_session`]
+/// carries to where `claude --resume` under the start's login looks for it
+/// (review w21-3). `None` for a fresh start, a shell, or another agent.
+pub(crate) fn conversation_to_carry(args: &NewSessionArgs) -> Option<&str> {
+    let claude = args.kind.as_deref() != Some("shell")
+        && matches!(
+            args.agent.as_deref(),
+            None | Some(crate::store::AGENT_CLAUDE)
+        );
+    args.resume_claude_session_id.as_deref().filter(|_| claude)
+}
+
 /// Mint a tmux name for a `new_session` call that left `name` empty.
 ///
 /// The deterministic `dev-<owner>-<repo>[--<worktree>][-term]` is used when no
@@ -1588,6 +1600,29 @@ pub(super) async fn new_session_inner(
         args.profile.as_deref(),
     )
     .await;
+    // A resume under a login other than the one the conversation ran under
+    // (work resume's `last` moving off a spent or forbidden login, a resume
+    // into another folder) reads another `projects` directory when either
+    // login keeps its own: the conversation goes along first, or the pane's
+    // fallback opens an empty one under the same id (review w21-3, as
+    // `restart_session` does). A failure refuses the start.
+    if let Some(id) = conversation_to_carry(&args) {
+        let carried = super::lost_found::carry_transcript(
+            ssh,
+            &args.host_alias,
+            &path.to_string_lossy(),
+            id,
+            args.profile.as_deref(),
+            None,
+        )
+        .await;
+        match carried {
+            Err(e) if e.message.contains(super::lost_found::NO_SUCH_DIR) => {
+                tracing::warn!(host = %args.host_alias, cwd = %path.display(), "[new_session] no directory to carry the conversation to")
+            }
+            other => other?,
+        }
+    }
     let tmux = exec_for(&args.host_alias, ssh);
     // An ended session of this name may have left terminals running unseen
     // (review w27-8): close them, or this session's strip shows them.
@@ -2129,8 +2164,11 @@ pub(super) async fn kill_session_with(
                 .list_claude_agents()
                 .await
                 .ok_or_else(|| {
+                    // Not `E_SSH`: the listing fails on a reached host (and
+                    // on `local`) too, and both clients word `E_SSH` as
+                    // "couldn't reach the host" (review w18-7).
                     IpcError::new(
-                        codes::E_SSH,
+                        codes::E_SHELL,
                         format!(
                             "could not list the background agents on {}; {} was not stopped",
                             args.host_alias, args.name
@@ -2232,13 +2270,27 @@ pub(super) async fn kill_session_with(
     // still ghosts the row, as before.
     if let Ok(s) = store.lock() {
         record_kill(&s, id, claude_sid.as_deref());
+        // Not a move's kill of its source: the turn goes on on the target
+        // (review w43-3), and the run settles from there.
+        if !crate::service::move_session::move_in_flight(store, id) {
+            crate::service::routines::tick::on_session_killed(&s, id, now_unix());
+        }
         match s.mark_session_killed(id, now_unix()) {
-            // Already a ghost before this kill, with no tmux left: a
-            // resumable loss (`host_reboot`, `tmux_server_gone`,
-            // `process_died`) is exempt
+            // Already a ghost before this kill: a resumable loss
+            // (`host_reboot`, `tmux_server_gone`, `process_died`) is exempt
             // from the reap for the lost-session TTL, so the person's Kill
-            // would leave it listed for days. They asked for it gone.
-            Ok(None) if tmux_gone => {
+            // would leave it listed for days. They asked for it gone,
+            // whether tmux had no session of its name left or still had one
+            // and the kill just ended it (a row that reads lost while its
+            // pane runs, a name tmux-resurrect brought back): left with its
+            // resumable reason, auto-restore brought the killed session
+            // back (review w13-2).
+            Ok(None) => {
+                tracing::info!(
+                    session_id = id,
+                    tmux_gone,
+                    "[kill] removing a row that was already lost"
+                );
                 if let Err(e) = s.delete_session(id) {
                     tracing::warn!(session_id = id, error = %e, "[kill] removing the ghost row failed");
                 }
@@ -2870,16 +2922,67 @@ pub async fn restart_session(
         // it, before the pane starts. A row with nothing to repair has no
         // directory fleet knows, and is relaunched where it ran.
         let runs_claude = agent == crate::store::AGENT_CLAUDE && kind != "shell";
-        // The repository was moved on the host and the pane followed it:
-        // the conversation goes along before `claude --resume` looks for it
-        // there. A failure refuses the relaunch; the pane keeps running.
+        // The repository was moved on the host and the pane followed it,
+        // or the session is relaunched under another login, which reads
+        // another `projects` directory when either login keeps its own
+        // (reviews w04-2, w11-1): the conversation goes along before
+        // `claude --resume` looks for it there, or the pane's fallback
+        // starts an empty one under the same id. A failure refuses the
+        // relaunch; the pane keeps running.
         if let (Some(rep), Some(id)) = (
-            repaired
-                .as_ref()
-                .filter(|r| runs_claude && r.moved_from.is_some()),
+            repaired.as_ref().filter(|r| {
+                runs_claude && (r.moved_from.is_some() || leaving != launch.profile)
+            }),
             claude_id.as_deref(),
         ) {
-            super::lost_found::carry_transcript(ssh, &args.host_alias, &rep.cwd, id).await?;
+            super::lost_found::carry_transcript(
+                ssh,
+                &args.host_alias,
+                &rep.cwd,
+                id,
+                launch.profile.as_deref(),
+                session_id.map(|sid| (store, sid)),
+            )
+            .await?;
+        }
+        // A row repair declines (Control's, on its system project) switches
+        // login too, and Control on a profile with its own `projects` is
+        // where this was first seen (2026-12-13): the same carry, into the
+        // directory the pane is about to be started in.
+        // A row with no directory of its own (an adopted or unclaimed
+        // session, `GonePaneCwd::Home`) is relaunched where it ran: the
+        // conversation goes to the project directory it is already filed
+        // under, on the new login's side (review w21-4).
+        if let (true, Some(id)) = (
+            repaired.is_none()
+                && runs_claude
+                && leaving != launch.profile
+                && !crate::store::has_no_pane(&kind),
+            claude_id.as_deref(),
+        ) {
+            let cwd = if gone_cwd.is_own_dir() {
+                resolve_gone_pane_cwd(gone_cwd.clone(), &args.host_alias, ssh.as_ref()).await?
+            } else {
+                String::new()
+            };
+            let carried = super::lost_found::carry_transcript(
+                ssh,
+                &args.host_alias,
+                &cwd,
+                id,
+                launch.profile.as_deref(),
+                session_id.map(|sid| (store, sid)),
+            )
+            .await;
+            match carried {
+                // Nothing verified this directory (repair declined the
+                // row): when it is not on the host there is no conversation
+                // filed under it to lose, and the relaunch decides the rest.
+                Err(e) if e.message.contains(super::lost_found::NO_SUCH_DIR) => {
+                    tracing::warn!(host = %args.host_alias, cwd = %cwd, "[restart] no directory to carry the conversation to")
+                }
+                other => other?,
+            }
         }
         if let Some(rep) = repaired.as_ref().filter(|_| runs_claude) {
             crate::service::folder_trust::carry_for_launch(
@@ -2984,6 +3087,26 @@ pub async fn restart_session(
     record_tmux_created(store, &args.host_alias, &args.name);
     reconcile_one_host(store, ssh, &args.host_alias).await?;
     let s = lock(store)?;
+    // A restart pressed before any pass saw the tmux server go (the
+    // terminal's "Restart session", shown the moment the attach ends) read
+    // the row as `running` above, so `mass_lost` was false. The pass just
+    // run was then the first to see the new server: its verdict marked the
+    // row lost, the session this call started included (its
+    // `session_created` is not the stored one, so `verdict_keep` drops it),
+    // and auto-restore would kill that pane to rebuild it (review w13-1).
+    // The pane this call started under `Relaunching` runs: say so.
+    if let Some(id) = session_id {
+        let lost_now = s.get_session_by_id(id)?.is_some_and(|r| {
+            r.lost_at.is_some()
+                && matches!(
+                    r.lost_reason.as_deref(),
+                    Some("host_reboot" | "tmux_server_gone")
+                )
+        });
+        if lost_now {
+            s.restore_session(id)?;
+        }
+    }
     s.get_session(&args.name, &args.host_alias)?.ok_or_else(|| {
         IpcError::new(
             codes::E_NOTFOUND,
@@ -3463,7 +3586,15 @@ pub async fn recreate_session(
                     && sess.kind != "shell",
                 sess.claude_session_id.as_deref(),
             ) {
-                super::lost_found::carry_transcript(ssh, &sess.host_alias, &rep.cwd, id).await?;
+                super::lost_found::carry_transcript(
+                    ssh,
+                    &sess.host_alias,
+                    &rep.cwd,
+                    id,
+                    login.as_deref(),
+                    Some((store, sess.id)),
+                )
+                .await?;
             }
             rep.cwd
         }

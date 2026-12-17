@@ -565,7 +565,7 @@ pub fn check(
         })?;
     }
     let cached = load_cached(&s, track(&s), keys, now);
-    decide_for(
+    let mut d = decide_for(
         &s,
         cached.as_ref(),
         req.component,
@@ -574,7 +574,26 @@ pub fn check(
         &req.installed.version,
         &req.speaks,
         now,
-    )
+    )?;
+    // A desktop keeps no bad list: an install there that did not take was
+    // run again at every launch under `automatic`, and the app closed
+    // itself each time (review w34-6). The version it failed is offered,
+    // not installed unasked; a different version is installed as usual.
+    if req.component == Component::Desktop && d.mode == Mode::Automatic {
+        if let Some(v) = d.target.as_ref().map(|t| t.version.to_string()) {
+            if desktop_failed_install(&s, &id.target, &v)? {
+                d.mode = Mode::Notify;
+            }
+        }
+    }
+    Ok(d)
+}
+
+/// Whether desktop `target` reported a failed install of `version`.
+fn desktop_failed_install(s: &Store, target: &str, version: &str) -> Result<bool, IpcError> {
+    Ok(s.update_events(target, 50)?.iter().any(|e| {
+        e.phase == UpdatePhase::Failed.as_str() && e.to_version.as_deref() == Some(version)
+    }))
 }
 
 /// Record what a paired client's `X-Fleet-Client` header says it runs
@@ -1493,6 +1512,79 @@ pub struct UpdateNow {
     pub note: String,
 }
 
+/// How long a target may go without checking in before a component-wide
+/// `update_now` stops counting it (review w44-6).
+const OBSERVED_STALE_SECS: i64 = 30 * 86_400;
+
+/// Refuse an `update_now` pin that installs nothing new: a pin below what a
+/// target runs is a rollback, which every updater carries out (review
+/// w34-1: "Update the agent" rolled an agent ahead of the channel back),
+/// and a pin at what every target already runs is never reported as a
+/// success, so it never lifted and held the target there (w34-2). For one
+/// target its observed version decides; component-wide (`target` empty),
+/// any target running past `v` refuses, and every one at `v` already does.
+///
+/// Component-wide, a target that has not checked in for
+/// [`OBSERVED_STALE_SECS`] is not counted (a desktop or a phone that
+/// stopped reporting keeps its row), and a pin some targets are past while
+/// others are below it is refused naming both, with no rollback advice: the
+/// person updates the others one by one (review w44-6).
+fn refuse_no_newer(
+    s: &Store,
+    component: &str,
+    target: &str,
+    v: &Version,
+    now: i64,
+) -> Result<(), IpcError> {
+    let observed: Vec<(String, Version)> = s
+        .update_observed_all()?
+        .into_iter()
+        .filter(|o| o.component == component && (target.is_empty() || o.target == target))
+        .filter(|o| {
+            !target.is_empty()
+                || o.last_checked_at.unwrap_or(0).max(o.reported_at) >= now - OBSERVED_STALE_SECS
+        })
+        .filter_map(|o| Version::parse(&o.version).ok().map(|ov| (o.target, ov)))
+        .collect();
+    let ahead: Vec<&(String, Version)> = observed.iter().filter(|(_, ov)| ov > v).collect();
+    let below: Vec<&str> = observed
+        .iter()
+        .filter(|(_, ov)| ov < v)
+        .map(|(t, _)| t.as_str())
+        .collect();
+    if target.is_empty() && !ahead.is_empty() && !below.is_empty() {
+        let past: Vec<String> = ahead.iter().map(|(t, ov)| format!("{t} ({ov})")).collect();
+        let each: Vec<String> = below.iter().map(|t| format!("target={t}")).collect();
+        return Err(IpcError::new(
+            codes::E_INVALID,
+            format!(
+                "{} already run past {v}, and update_now does not go back: update the others \
+                 one by one ({})",
+                past.join(", "),
+                each.join(", ")
+            ),
+        ));
+    }
+    if let Some((t, ov)) = ahead.first() {
+        return Err(IpcError::new(
+            codes::E_INVALID,
+            format!("{t} already runs {ov}, past {v}: update_now does not go back; pin {v} to roll back"),
+        ));
+    }
+    if !observed.is_empty() && observed.iter().all(|(_, ov)| ov == v) {
+        let who = if target.is_empty() {
+            format!("every {component}")
+        } else {
+            target.to_string()
+        };
+        return Err(IpcError::new(
+            codes::E_INVALID_STATE,
+            format!("{who} already runs {v}: nothing newer to install"),
+        ));
+    }
+    Ok(())
+}
+
 /// `update_admin { action: update_now, component, target?, version? }`: install
 /// now, whatever the mode. A mandatory pin to `version` (default: the
 /// channel's recommended release) for the component or one target — a person
@@ -1531,6 +1623,7 @@ pub fn update_now(
                 ),
             ));
         }
+        refuse_no_newer(&s, c.as_str(), target, &v, now)?;
         v
     };
     let pin = pin_checked(

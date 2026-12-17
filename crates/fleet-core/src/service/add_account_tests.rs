@@ -178,9 +178,21 @@ async fn an_api_key_goes_to_the_host_on_stdin_and_becomes_an_account() {
     assert_eq!(out["daily_limit_usd"], 25.0);
     assert!(!out.to_string().contains(KEY));
 
-    let calls = ssh.calls();
+    // The key's write, and after it the host's MCP servers shared into
+    // the new profile's `.claude.json` (review w11-7).
+    let all = ssh.calls();
+    let calls: Vec<_> = all
+        .iter()
+        .filter(|c| c.script().is_some_and(|s| s.contains(".fleet-api-key")))
+        .collect();
     assert_eq!(calls.len(), 1);
-    let call = &calls[0];
+    assert!(
+        all.iter().any(|c| c.command().contains(".claude.json")
+            || c.script()
+                .is_some_and(|s| s.contains(".claude.json") && !s.contains(".fleet-api-key"))),
+        "the profile's MCP servers are shared after the key is written"
+    );
+    let call = calls[0];
     assert!(!call.command().contains(KEY), "never in argv");
     let script = call.script().unwrap();
     assert!(script.contains("umask 077") && script.contains("chmod 600"));
@@ -1803,11 +1815,7 @@ async fn removing_a_login_deletes_its_files_and_sweeps_accounts_no_login_uses() 
         assert!(script.contains(f), "{script}");
     }
     assert!(script.contains("rm -rf"), "{script}");
-    assert!(
-        script.contains("claude-profiles/\"'\\''ci'\\''")
-            || script.contains("claude-profiles/\"'ci'"),
-        "the name is quoted: {script}"
-    );
+    assert!(script.contains("p='ci'"), "the name is quoted: {script}");
     assert!(
         !script.contains("/.claude\""),
         "never the host's own: {script}"
@@ -2077,6 +2085,38 @@ fn the_remove_scripts_touch_only_fleets_files() {
             .output()
             .unwrap()
     };
+    // Review w04-3: `work` keeps its own `projects` directory. What ran
+    // under it is kept under the host's, never over a file already there.
+    let theirs = profiles.join("work/projects/-src-app");
+    std::fs::create_dir_all(theirs.join("sid-1/subagents")).unwrap();
+    std::fs::create_dir_all(theirs.join("memory")).unwrap();
+    std::fs::write(theirs.join("sid-1.jsonl"), "under work\n").unwrap();
+    std::fs::write(theirs.join("sid-2.jsonl"), "work's copy\n").unwrap();
+    std::fs::write(theirs.join("sid-1/subagents/a.jsonl"), "sub\n").unwrap();
+    std::fs::write(theirs.join("memory/MEMORY.md"), "notes\n").unwrap();
+    let ours = own.join("projects/-src-app");
+    std::fs::create_dir_all(ours.join("memory")).unwrap();
+    std::fs::write(ours.join("sid-2.jsonl"), "the host's copy\n").unwrap();
+    // Review w21-2: the host has the memory dir and an older copy of a
+    // conversation carried to `work` and run on there.
+    std::fs::write(ours.join("memory/OTHER.md"), "host notes\n").unwrap();
+    std::fs::write(ours.join("sid-3.jsonl"), "one\n").unwrap();
+    std::fs::write(theirs.join("sid-3.jsonl"), "one\ntwo\n").unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+    std::fs::File::options()
+        .write(true)
+        .open(theirs.join("sid-3.jsonl"))
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
+    // Review w41-2: a `.from-work` an earlier removal kept is not
+    // overwritten; an equal one is enough.
+    std::fs::write(ours.join("sid-4.jsonl"), "host four\n").unwrap();
+    std::fs::write(theirs.join("sid-4.jsonl"), "work four, again\n").unwrap();
+    std::fs::write(ours.join("sid-4.jsonl.from-work"), "work four\n").unwrap();
+    std::fs::write(ours.join("sid-5.jsonl"), "host five\n").unwrap();
+    std::fs::write(theirs.join("sid-5.jsonl"), "work five\n").unwrap();
+    std::fs::write(ours.join("sid-5.jsonl.from-work"), "work five\n").unwrap();
     let out = run_sh(&remove_login_script("work"));
     assert!(
         out.status.success(),
@@ -2084,6 +2124,45 @@ fn the_remove_scripts_touch_only_fleets_files() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(!profiles.join("work").exists());
+    assert_eq!(
+        std::fs::read_to_string(ours.join("sid-4.jsonl.from-work")).unwrap(),
+        "work four\n",
+        "the earlier kept copy stays"
+    );
+    let kept: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.strip_prefix(KEPT_MARK).map(str::to_string))
+        .collect();
+    assert_eq!(kept.len(), 2, "sid-2 and sid-4 (review w41-3): {kept:?}");
+    let four = kept
+        .iter()
+        .find(|k| k.contains("sid-4.jsonl.from-work."))
+        .expect("a suffixed copy");
+    assert_eq!(std::fs::read_to_string(four).unwrap(), "work four, again\n");
+    assert!(kept.iter().any(|k| k.ends_with("sid-2.jsonl.from-work")));
+    let leftovers = std::fs::read_dir(&ours)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".cf-tmp."))
+        .count();
+    assert_eq!(leftovers, 0, "every copy was renamed into place");
+    let read = |f: &str| std::fs::read_to_string(ours.join(f)).unwrap();
+    assert_eq!(read("sid-1.jsonl"), "under work\n");
+    assert_eq!(read("sid-1/subagents/a.jsonl"), "sub\n");
+    assert_eq!(read("memory/MEMORY.md"), "notes\n");
+    assert_eq!(
+        read("sid-2.jsonl"),
+        "the host's copy\n",
+        "a diverged copy is never overwritten"
+    );
+    assert_eq!(read("sid-2.jsonl.from-work"), "work's copy\n", "nor lost");
+    assert_eq!(
+        read("sid-3.jsonl"),
+        "one\ntwo\n",
+        "the newer continuation wins"
+    );
+    assert!(!ours.join("sid-3.jsonl.from-work").exists());
+    assert_eq!(read("memory/OTHER.md"), "host notes\n");
     assert!(profiles.join("keep/.fleet-api-key").exists());
     assert!(own.join(".credentials.json").exists() && own.join("settings.json").exists());
 

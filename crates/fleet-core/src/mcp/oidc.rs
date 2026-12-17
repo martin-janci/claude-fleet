@@ -922,6 +922,39 @@ fn not_configured() -> Response {
     )
 }
 
+/// The budget of one `/auth/oidc/start`, shaped as `/pair`'s: the hub-wide
+/// spacing is peeked first, then the address's own is charged, then the
+/// hub-wide slot. A start its own address's budget refuses takes no
+/// hub-wide slot (charged the other way round, one address asking twice a
+/// second held it for good, review w15-4), and a start the hub-wide budget
+/// refuses costs its address nothing, so it can start as soon as the slot
+/// frees (review w23-5).
+fn start_budget(
+    rate: &crate::mcp::guard::RateLimiter,
+    key: &str,
+    attempt_interval: Duration,
+) -> Result<(), Duration> {
+    start_budget_at(rate, key, attempt_interval, std::time::Instant::now())
+}
+
+/// [`start_budget`] at `now`: the test drives the clock rather than
+/// sleeping (review w50-2).
+fn start_budget_at(
+    rate: &crate::mcp::guard::RateLimiter,
+    key: &str,
+    attempt_interval: Duration,
+    now: std::time::Instant,
+) -> Result<(), Duration> {
+    let global = attempt_interval.min(GLOBAL_START_INTERVAL);
+    rate.peek_at("oidc-start:*", now, global)?;
+    rate.check_at(
+        &format!("oidc-start:{key}"),
+        now,
+        attempt_interval.min(ATTEMPT_INTERVAL),
+    )?;
+    rate.check_at("oidc-start:*", now, global)
+}
+
 fn too_many(left: Duration) -> Response {
     (
         StatusCode::TOO_MANY_REQUESTS,
@@ -961,16 +994,7 @@ pub async fn handle_start(
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|c| c.0.ip());
     let key = peer_key(request.headers(), peer);
-    if let Err(left) = state.rate.check(
-        "oidc-start:*",
-        state.attempt_interval.min(GLOBAL_START_INTERVAL),
-    ) {
-        return too_many(left);
-    }
-    if let Err(left) = state.rate.check(
-        &format!("oidc-start:{key}"),
-        state.attempt_interval.min(ATTEMPT_INTERVAL),
-    ) {
+    if let Err(left) = start_budget(&state.rate, &key, state.attempt_interval) {
         return too_many(left);
     }
     let device_name = match q.get("name").map(|n| n.trim()).filter(|n| !n.is_empty()) {

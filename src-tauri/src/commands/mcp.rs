@@ -109,21 +109,29 @@ pub async fn mcp_configure(
     // 1. Persist the requested settings.
     {
         let s = lock(&store)?;
+        // Through `set_owned` (review w20-10): these are registered keys, so
+        // a change belongs in Settings › History like any other. The token
+        // is not registered and stays a bare write, out of the audit trail.
+        use fleet_core::service::settings::{set_owned, Actor};
         if let Some(p) = args.port {
-            s.set_setting(mcp::SETTING_PORT, &p.to_string())?;
+            set_owned(&s, mcp::SETTING_PORT, &p.to_string(), Actor::Person)?;
         }
         if args.regenerate_token {
             s.set_setting(mcp::SETTING_TOKEN, &mcp::generate_token())?;
         }
         if let Some(c) = args.confirm_destructive {
-            s.set_setting(
+            set_owned(
+                &s,
                 mcp::guard::SETTING_CONFIRM_DESTRUCTIVE,
                 if c { "true" } else { "false" },
+                Actor::Person,
             )?;
         }
-        s.set_setting(
+        set_owned(
+            &s,
             mcp::SETTING_ENABLED,
             if args.enabled { "true" } else { "false" },
+            Actor::Person,
         )?;
     }
 

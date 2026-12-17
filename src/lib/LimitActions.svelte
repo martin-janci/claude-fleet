@@ -19,6 +19,7 @@
     switchTarget,
     usedText,
     unwait,
+    waitOf,
     waitingOut,
     waitOut,
     type HostLogin,
@@ -80,7 +81,7 @@
   // or it is this limit's reset. A later limit (the row paused again after
   // the reset) asks afresh rather than "Waiting until <past time>".
   const waiting = $derived.by(() => {
-    const w = $waitingOut.get(sess.id);
+    const w = waitOf($waitingOut, sess);
     if (w == null) return undefined;
     void $nowTick;
     const now = hubNowSecs();
@@ -153,9 +154,15 @@
     signingIn = true;
   }
 
+  // Like every handler here: the click is not the row's (review w09-5).
+  function unwaitRow(e: MouseEvent) {
+    e.stopPropagation();
+    unwait(sess.id);
+  }
+
   function wait(e: MouseEvent) {
     e.stopPropagation();
-    if (resetsAt != null) waitOut(sess.id, resetsAt);
+    if (resetsAt != null) waitOut(sess.id, resetsAt, sess.account_uuid);
   }
 </script>
 
@@ -168,7 +175,7 @@
     <button class="btn btn--quiet" data-testid="limit-switch-cancel" disabled={busy} onclick={cancel}>Cancel</button>
   {:else if waiting != null}
     <span class="waiting" data-testid="limit-waiting">Waiting until {resetText(waiting)}</span>
-    <button class="btn btn--quiet" data-testid="limit-unwait" onclick={() => unwait(sess.id)}>Switch instead</button>
+    <button class="btn btn--quiet" data-testid="limit-unwait" onclick={unwaitRow}>Switch instead</button>
   {:else if auto && autoTarget === null}
     <span class="auto" data-testid="limit-auto-none">No other login on {sess.host_alias} has room</span>
     {#if resetsAt != null}

@@ -5,7 +5,7 @@ import { leftOfUsed } from './account_usage';
 import { derived, get, writable, type Readable, type Writable } from 'svelte/store';
 import { openControl } from './control';
 import { insertIntoComposer } from './conversation';
-import { invokeCmd } from './result';
+import { invokeCmd, type IpcError } from './result';
 import { killSession, restartSession, sessions, type SessionRow } from './sessions';
 import { sessionActionBlocked } from './share';
 import { pushError } from './toasts';
@@ -79,6 +79,9 @@ export interface OperatorLoginView {
   current: OperatorAccount | null;
   choices: LoginChoice[];
   unavailable: LoginUnavailable[];
+  /** Whether this caller may choose (`set` / `auto`). Absent from a hub
+   *  older than the field, which is read as true. */
+  can_choose?: boolean;
 }
 
 /** Control's own account, as `operator_status` reports it. */
@@ -302,7 +305,9 @@ export async function rereadOperator(): Promise<void> {
 export function operatorRowKey(anchor: SessionRow | null, rows: readonly SessionRow[]): string {
   if (!anchor) return 'none';
   const r = rows.find((x) => x.host_alias === anchor.host_alias && x.tmux_name === anchor.tmux_name);
-  return r ? `${r.id}:${r.status}:${r.lost_at ?? ''}` : 'gone';
+  // The login is part of it: a restart under another profile (the switch at
+  // the limit, a login chosen on the phone) changes nothing else (w17-3).
+  return r ? `${r.id}:${r.status}:${r.lost_at ?? ''}:${r.claude_profile ?? ''}:${r.account_uuid ?? ''}` : 'gone';
 }
 
 /**
@@ -465,6 +470,20 @@ export function listOperatorLogins() {
  * Pin Control to `login` (restarts it there; same conversation on its own
  * host), or `null` for Automatic (moves nothing). Reads status again after.
  */
+/** Why a login choice was refused, in the hub's own words when it wrote
+ *  them for people (review w48-3): a strict start Control cannot make comes
+ *  back `E_HOST_OFFLINE`, whose fixed sentence ("The host is offline")
+ *  hides that nothing was changed and that the cause may be an org or a
+ *  missing claude. Every other failure reads as `errorText` words it. */
+export function loginChoiceErrorText(e: IpcError): string {
+  const msg = (e.message ?? '').trim();
+  if (e.code === 'E_HOST_OFFLINE' && /^(Control cannot be started on |the operator's host )/.test(msg)) {
+    const said = msg.charAt(0).toUpperCase() + msg.slice(1);
+    return /[.!?]$/.test(said) ? said : `${said}.`;
+  }
+  return errorText(e);
+}
+
 export async function chooseOperatorLogin(login: PinnedLogin | null) {
   const r = login
     ? await invokeCmd<OperatorLoginView>('operator_login', {

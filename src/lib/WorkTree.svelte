@@ -254,18 +254,19 @@
     else next.add(itemId);
     picked = next;
   }
-  /** Each picked item's section bucket, when the view groups by one. */
+  /** Each picked item's section bucket, when the view groups by one. The
+   *  Archived section's rows are picked the same way (review w37-7). */
   function pickedByBucket(): Map<number, number[]> {
     const out = new Map<number, number[]>();
-    for (const st of states.values())
-      for (const t of st.tasks) {
-        if (t.item_id == null || !picked.has(t.item_id)) continue;
-        const b = bucketIdOfGroup(t.group?.id ?? '');
-        if (b == null) continue;
-        const ids = out.get(b) ?? [];
-        if (!ids.includes(t.item_id)) ids.push(t.item_id);
-        out.set(b, ids);
-      }
+    const loaded = [...[...states.values()].flatMap((st) => st.tasks), ...archivedTasks];
+    for (const t of loaded) {
+      if (t.item_id == null || !picked.has(t.item_id)) continue;
+      const b = bucketIdOfGroup(t.group?.id ?? '');
+      if (b == null) continue;
+      const ids = out.get(b) ?? [];
+      if (!ids.includes(t.item_id)) ids.push(t.item_id);
+      out.set(b, ids);
+    }
     return out;
   }
   function outcomeText(verb: string, b: string, o: BulkOutcome): string {
@@ -296,16 +297,23 @@
   async function unplanPicked() {
     bulkBusy = true;
     const total: BulkOutcome = { done: 0, failed: [] };
+    const sent = new Set<number>();
     for (const [bid, ids] of pickedByBucket()) {
       const b = bucketById.get(bid);
       if (!b) continue;
+      for (const id of ids) sent.add(id);
       const o = await unplanFrom(b, ids);
       total.done += o.done;
       total.failed.push(...o.failed);
     }
     bulkBusy = false;
-    bulkNotice = outcomeText('Took', `out of their ${$workViewFilters.group_by}`, total);
-    if (total.failed.length === 0) picked = new Set();
+    // A pick in no section shown here was not sent: say so and keep it
+    // picked, rather than clearing it as if it went (review w37-7).
+    const unsent = [...picked].filter((id) => !sent.has(id));
+    const word = $workViewFilters.group_by;
+    const missed = unsent.length > 0 ? ` ${unsent.length} not in a ${word} shown here.` : '';
+    bulkNotice = (outcomeText('Took', `out of their ${word}`, total) + missed).trim();
+    if (total.failed.length === 0) picked = new Set(unsent);
   }
   let root = $state<HTMLDivElement | null>(null);
   // The List layout's last read: the filter bar's orgs and trackers, and the

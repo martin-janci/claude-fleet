@@ -835,9 +835,13 @@ pub fn spawn_enforce_stop_limits(store: &Arc<Mutex<Store>>, ssh: &Arc<SshClient>
     });
     let due = match due {
         Ok(due) if !due.is_empty() => due,
-        Ok(_) => return,
+        Ok(_) => {
+            crate::service::loops::report("bg_stop_limits", Ok::<_, String>(()), None);
+            return;
+        }
         Err(e) => {
             tracing::debug!(error = %e.message, "[bg] stop limits not read");
+            crate::service::loops::report("bg_stop_limits", Err::<(), _>(e.message), None);
             return;
         }
     };
@@ -846,7 +850,7 @@ pub fn spawn_enforce_stop_limits(store: &Arc<Mutex<Store>>, ssh: &Arc<SshClient>
     }
     let store = Arc::clone(store);
     let ssh = Arc::clone(ssh);
-    crate::rt::spawn(async move {
+    crate::service::loops::kick("bg_stop_limits", None, async move {
         let _flight = crate::rt::ClearOnDrop::of_static(&RUNNING);
         for d in due {
             let (host, id, reason) = match d {
@@ -900,6 +904,7 @@ pub fn spawn_enforce_stop_limits(store: &Arc<Mutex<Store>>, ssh: &Arc<SshClient>
                 tracing::warn!(error = %e.message, "[bg] stop limit not closed");
             }
         }
+        crate::service::loops::report("bg_stop_limits", Ok::<_, String>(()), None);
     });
 }
 

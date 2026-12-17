@@ -888,6 +888,25 @@ export function carriedCount(conv: Conversation | null, text: string): number {
   return promptCount(conv?.turns ?? [], text);
 }
 
+/** When the newest turn carrying `text` began, of those shown now (`null`
+ *  for none, or none with a time). A send stores it, so a turn the outbox
+ *  later finds with the same words counts as its own only when it is newer
+ *  than every copy already on screen (review w45-5). */
+export function lastCarriedAt(conv: Conversation | null, text: string): string | null {
+  const want = normalizePrompt(text);
+  let best: string | null = null;
+  let bestMs = -Infinity;
+  for (const t of conv?.turns ?? []) {
+    if (t.prompt === null || t.at === null || normalizePrompt(t.prompt) !== want) continue;
+    const ms = Date.parse(t.at);
+    if (!Number.isNaN(ms) && ms > bestMs) {
+      bestMs = ms;
+      best = t.at;
+    }
+  }
+  return best;
+}
+
 /** The note under the composer's Send button, or null when the session is
  *  ready to take a prompt. A stuck session may never read what is typed; a
  *  working one queues it until the turn ends; a blocked one is showing a

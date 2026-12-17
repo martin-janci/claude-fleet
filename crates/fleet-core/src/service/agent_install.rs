@@ -548,6 +548,14 @@ async fn run(
     // 4. start, the token on stdin
     let token = {
         let s = lock(store).map_err(|e| e.message)?;
+        // Removed while the download ran: no token for a gone alias
+        // (review w33-5).
+        if s.get_host_row(&plan.alias)
+            .map_err(|e| e.to_string())?
+            .is_none()
+        {
+            return Err(format!("{} was removed during the install", plan.alias));
+        }
         match s.get_host_token(&plan.alias).map_err(|e| e.message)? {
             Some(t) if t.mode == "full" => t.token,
             _ => {

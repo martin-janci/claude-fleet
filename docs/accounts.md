@@ -69,6 +69,23 @@ compares the hosts' organisation with the tasks'. The mission's log gets one
 Sharing `projects/` is what lets a conversation move between logins: the
 transcript is in the same place under every profile, so `--resume` finds it.
 
+A profile that has its own `projects/` (one first signed in by hand:
+`CLAUDE_CONFIG_DIR=~/.claude-profiles/<name> claude /login` creates the
+directory before fleet's first launch can link it) keeps its transcripts,
+session directories and project memory there instead. Fleet reads both
+places: the Conversation tab, the hook's transcript path, usage, search,
+Lost & found, ticket resume and "Summarise past work". Where a session
+changes the directory its login reads, fleet copies the conversation (the
+newest copy, with its session directory) to where `--resume` will look
+before the pane starts: a login switch (`restart_session { profile }`, the
+automatic switch, Control's Login), a move to another host
+(`move_session`, which carries the project memory the same way) and a fork
+into a new worktree. A copy that fails refuses the switch rather than
+starting an empty conversation under the same id. Remove login copies what
+such a profile holds into `~/.claude/projects` (never over a file already
+there) before it deletes the profile, and Purge project runs once per
+login. Fleet does not detect or repair the layout itself.
+
 A profile name is letters, digits, `_` and `-`, starting with a letter or
 digit, at most 32 characters (`validate::claude_profile`).
 
@@ -637,7 +654,8 @@ usage, and "Paused · limit" or "signed out". A Control born on a host takes
 the login it had there, else the best signed-in login with headroom on it.
 With `control.switch_at_limit` on (the default), a Control at its limit or
 signed out, and not mid-turn, is resumed under another login with headroom
-on its own host (the same conversation: profiles share `projects/`), else
+on its own host (the same conversation: profiles share `projects/`, and
+one with its own gets the transcript copied, see *Login profiles*), else
 started on another host under the best login there (the host-down move: its
 conversation stays behind). It gets a `[fleet]` note either way, and the
 switch is on its timeline. Tried at most every 30 minutes.
@@ -646,12 +664,20 @@ A person can choose Control's login by hand instead (Martin, 2026-12-12):
 **Login** in Control's header (desktop and phone), `operator_login` on the
 wire (`list`, `set`, `auto`; `service::operator_login`). It lists the logins
 Control could take (signed in, with headroom, allowed for Control's project,
-on a reachable host in no org) and the ones it cannot, with why. Choosing one
-stores it (`operator.login`, internal) and restarts Control there at once:
-on its own host the same conversation, on another host a fresh start with a
-`[fleet]` note. A birth then lands on that host and login while they can take
-Control, else fleet's own choice stands in. A pinned Control is never
-switched at its limit. **Automatic** (the default) removes the choice and
+on a reachable host in no org, whether or not Control ever ran there) and
+the ones it cannot, with why; `can_choose` says whether this caller may
+`set` / `auto` (the master and the fleet admin's own device; Control itself
+and any other device read only). Choosing one restarts Control there at
+once: on its own host the same conversation, on another host a fresh start
+with a `[fleet]` note. The choice is stored (`operator.login`, internal)
+once that worked; a restart or move that fails leaves the previous choice,
+and the same login can be chosen again. The switch is on Control's timeline
+(`account_switched`, `by: person`). A birth then lands on that host and
+login while they can take Control (the host reachable and still in no org,
+the login signed in with headroom), else fleet's own choice stands in. A
+Control that runs on the chosen login is never switched at its limit; one
+fleet placed elsewhere because the choice could not take it is switched
+like an unpinned one. **Automatic** (the default) removes the choice and
 moves nothing.
 
 A start on another host mints a new token for Control, which revokes the one

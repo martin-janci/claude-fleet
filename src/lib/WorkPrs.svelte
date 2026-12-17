@@ -19,6 +19,7 @@
   import { openExternal } from './open_external';
   import { openMission } from './missions';
   import { readErrorText } from './work_view';
+  import { changedAny, onWorkChangedDebounced } from './work';
   import type { IpcError } from './result';
   import { listPullRequests, prChecksLabel, prDiffstat, prRef, prStateLabel, type PrFilter, type PullRequestRow } from './prs';
   import {
@@ -156,12 +157,29 @@
     reloadSoon();
   });
 
+  /** A PR with no live session is refreshed by the hub's orphan pass, which
+   *  moves no session row: the hub says so with `work:changed {what:"prs"}`
+   *  (review w45-2), and the page re-reads at once. The slow re-read stays
+   *  as a backstop for a hub from before that frame (review w30-6). */
+  const offPrs = onWorkChangedDebounced(
+    (k) => {
+      if (changedAny(k, 'prs', 'resync')) void load();
+    },
+    () => 500,
+    undefined,
+    { prs: true },
+  );
+  const ORPHAN_REREAD_MS = 30 * 60_000;
+  const orphanTimer = setInterval(() => void load(), ORPHAN_REREAD_MS);
+
   onMount(() => void load());
   onDestroy(() => {
+    offPrs();
     unsub();
     unsubFleets();
     unsubFleetRows();
     if (timer) clearTimeout(timer);
+    clearInterval(orphanTimer);
   });
 
   function sessionRow(pr: Item) {
@@ -265,8 +283,14 @@
               {:else}
                 <span data-testid="work-pr-session-gone">{pr.session_name}{#if pr.host_alias}&nbsp;· {pr.host_alias}{/if} (gone)</span>
                 <!-- Review w06-17: with its session gone the row is refreshed
-                     only by the hub's orphan pass, so say how fresh it is. -->
-                {#if pr.state === 'OPEN'}<span data-testid="work-pr-checked">· checked {timeAgo(pr.updated_at)}</span>{/if}
+                     only by the hub's orphan pass, so say how fresh it is.
+                     `updated_at` moves when the row CHANGED, not on every
+                     read, so that is what it says (review w07-4). -->
+                {#if pr.state === 'OPEN'}<span
+                    data-testid="work-pr-checked"
+                    title="When this pull request last changed on the hub. It is still re-read while it is open."
+                    >· last changed {timeAgo(pr.updated_at)}</span
+                  >{/if}
               {/if}
             </div>
           {/if}

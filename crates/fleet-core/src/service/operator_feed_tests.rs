@@ -287,6 +287,62 @@ fn a_down_host_reports_only_that_it_is_down() {
         .contains("autonomy grant"));
 }
 
+/// Review w28-6: a brake and a loop ask are not told as a planner question.
+#[test]
+fn a_missions_condition_names_a_brake_and_a_loop_ask() {
+    use crate::store::NewCard;
+    let s = Store::open_in_memory().unwrap();
+    let m = s
+        .create_mission(
+            &crate::store::NewMission {
+                name: "Ship",
+                goal: "g",
+                ..Default::default()
+            },
+            "person:1",
+        )
+        .unwrap();
+    let ask = |d: &str, source: &str, q: &str| {
+        s.add_card(
+            m.id,
+            &NewCard {
+                decision_id: d,
+                source,
+                kind: "ask",
+                work_item_id: None,
+                payload: Some(serde_json::json!({ "question": q })),
+            },
+        )
+        .unwrap()
+        .unwrap()
+    };
+    ask("loop:ask:7:1:3", "loop", "X failed twice the same way");
+    let row = s.get_mission(m.id).unwrap().unwrap();
+    let c = mission_condition_of(&row, "question", &s.mission_cards(m.id, 50).unwrap());
+    assert_eq!(c.key, format!("m{}:loop_ask", m.id));
+    assert!(!c.text.contains("planner"), "{}", c.text);
+    // Review w43-6: an ask about no task reads as its own question.
+    assert!(c.text.contains("X failed twice the same way"), "{}", c.text);
+    ask(
+        "loop:ask:0:2:9",
+        "loop",
+        &format!(
+            "{}the workers spent $10.00 of the grant's $10.00",
+            crate::service::attention::BRAKE_QUESTION_PREFIX
+        ),
+    );
+    s.set_mission_state(m.id, None, "active", "loop").unwrap();
+    s.set_mission_state(m.id, None, "paused", "loop").unwrap();
+    let row = s.get_mission(m.id).unwrap().unwrap();
+    let c = mission_condition_of(&row, "question", &s.mission_cards(m.id, 50).unwrap());
+    assert_eq!(c.key, format!("m{}:brake", m.id));
+    assert!(
+        c.text.contains("it paused: the workers spent $10.00"),
+        "{}",
+        c.text
+    );
+}
+
 // ------------------------------------------------------------ whole passes
 
 #[derive(Default)]

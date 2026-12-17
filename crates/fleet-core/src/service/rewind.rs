@@ -212,7 +212,8 @@ async fn run_shell(
     host_alias: &str,
     script: &str,
 ) -> Result<std::process::Output, IpcError> {
-    crate::ssh::run_shell(
+    // An unreached host is `E_SSH`, not "rewind failed" (review w18-4).
+    crate::ssh::run_shell_reached(
         ssh.as_ref(),
         host_alias,
         script,
@@ -713,7 +714,13 @@ async fn rewind_conversation_with(
                 projects_dir: String::new(),
             };
             match ops.claude_projects_dir(&sess.host_alias).await {
-                Ok(dir) => wt.projects_dir = dir,
+                Ok(dir) => {
+                    wt.projects_dir = fork_projects_dir(
+                        stored_transcript_path.as_deref(),
+                        launch.profile.as_deref(),
+                        dir,
+                    )
+                }
                 Err(e) => {
                     undo_new_worktree(ops, store, &sess.host_alias, &wt, None).await;
                     return Err(e);
@@ -941,6 +948,21 @@ struct NewWorktree {
     projects_dir: String,
 }
 
+/// PURE: the `projects` directory a fork into a new worktree is filed
+/// under. The fork starts under the source's login (`profile`), so when the
+/// source's transcript is in that login profile's own `projects` directory
+/// the copy goes there too: under `host_dir` (`~/.claude/projects`) the
+/// fork's `--resume` would find nothing and open an empty conversation
+/// (review w11-4).
+fn fork_projects_dir(stored_path: Option<&str>, profile: Option<&str>, host_dir: String) -> String {
+    let own = stored_path
+        .and_then(crate::service::move_session::claude_state::profile_projects_root)
+        .filter(|root| {
+            profile.is_some_and(|p| root.ends_with(&format!("/.claude-profiles/{p}/projects")))
+        });
+    own.unwrap_or(host_dir)
+}
+
 /// A string's JSON-escaped body, without the surrounding quotes: how a value
 /// is spelled inside a transcript line.
 fn json_string_body(v: &str) -> String {
@@ -1076,6 +1098,29 @@ async fn undo_new_worktree(
 mod tests {
     use super::*;
 
+    /// Review w11-4: a fork into a new worktree is filed where its login
+    /// reads, which for a profile with its own `projects` is not the host's.
+    #[test]
+    fn a_fork_is_filed_under_the_projects_dir_its_login_reads() {
+        let host = || "/home/u/.claude/projects".to_string();
+        let own = "/home/u/.claude-profiles/tech_chuck/projects/-src-app/sid.jsonl";
+        assert_eq!(
+            fork_projects_dir(Some(own), Some("tech_chuck"), host()),
+            "/home/u/.claude-profiles/tech_chuck/projects"
+        );
+        // Another login's directory, the host's own, or no stored path.
+        assert_eq!(fork_projects_dir(Some(own), Some("work"), host()), host());
+        assert_eq!(fork_projects_dir(Some(own), None, host()), host());
+        assert_eq!(
+            fork_projects_dir(
+                Some("/home/u/.claude/projects/-src-app/sid.jsonl"),
+                Some("tech_chuck"),
+                host()
+            ),
+            host()
+        );
+        assert_eq!(fork_projects_dir(None, Some("tech_chuck"), host()), host());
+    }
     #[test]
     fn a_login_banner_never_becomes_the_copy_s_path() {
         assert_eq!(

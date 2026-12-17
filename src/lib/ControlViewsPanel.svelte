@@ -144,6 +144,7 @@
     { key: 'doneToday', label: 'Done today' },
     { key: 'done', label: 'Done, unread' },
     { key: 'paused', label: 'Paused' },
+    { key: 'others', label: 'Waiting on someone else' },
   ] as const;
 
   /** ⤢: the view's own place. */

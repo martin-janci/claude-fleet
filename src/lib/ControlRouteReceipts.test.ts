@@ -176,6 +176,83 @@ describe('Control routing receipts', () => {
     expect(screen.getByTestId('control-route-target').textContent).toBe('For Control itself');
   });
 
+  describe('the All N list at the sizes the hub sends (review w25-7)', () => {
+    const SIX = [1, 2, 3, 4, 5, 6].map((id) => ({ kind: id < 3 ? 'mission' : 'session', id, name: `t-${id}` }));
+    async function openList() {
+      route = { outcome: 'ask', targets: SIX };
+      render(ControlRouteReceipts, { sessionId: 1 });
+      await send(msg('a', 'yes, that one'));
+      const more = screen.getByTestId('control-route-more');
+      await fireEvent.click(more);
+      await tick();
+      await tick();
+      return more;
+    }
+
+    it('opens with focus on the listbox, which names the highlighted row (w25-5)', async () => {
+      await openList();
+      const list = screen.getByRole('listbox');
+      expect(document.activeElement).toBe(list);
+      const active = list.getAttribute('aria-activedescendant');
+      expect(active).toBeTruthy();
+      expect(document.getElementById(active!)?.textContent?.trim()).toBe('t-1');
+    });
+
+    it('ArrowDown twice and Enter pick the third row, and focus lands on Change (w25-6)', async () => {
+      await openList();
+      const list = screen.getByRole('listbox');
+      await fireEvent.keyDown(list, { key: 'ArrowDown' });
+      await fireEvent.keyDown(list, { key: 'ArrowDown' });
+      await tick();
+      expect(document.getElementById(list.getAttribute('aria-activedescendant')!)?.textContent?.trim()).toBe('t-3');
+      await fireEvent.keyDown(list, { key: 'Enter' });
+      await tick();
+      await tick();
+      expect(screen.getByTestId('control-route-target').textContent).toBe('About t-3');
+      expect(document.activeElement).toBe(screen.getByTestId('control-route-change'));
+      // Change puts the picker back and focus on its first chip.
+      await fireEvent.click(screen.getByTestId('control-route-change'));
+      await tick();
+      await tick();
+      expect(document.activeElement).toBe(screen.getAllByTestId('control-route-choice')[0]);
+    });
+
+    it('End and Home move to the ends; Escape closes, focuses All N and stays inside', async () => {
+      const more = await openList();
+      const list = screen.getByRole('listbox');
+      await fireEvent.keyDown(list, { key: 'End' });
+      await tick();
+      expect(list.getAttribute('aria-activedescendant')).toContain('control');
+      await fireEvent.keyDown(list, { key: 'Home' });
+      await tick();
+      expect(document.getElementById(list.getAttribute('aria-activedescendant')!)?.textContent?.trim()).toBe('t-1');
+      const onWindow = vi.fn();
+      window.addEventListener('keydown', onWindow);
+      await fireEvent.keyDown(list, { key: 'Escape' });
+      window.removeEventListener('keydown', onWindow);
+      await tick();
+      expect(screen.queryByTestId('control-route-menu')).toBeNull();
+      expect(document.activeElement).toBe(more);
+      expect(onWindow).not.toHaveBeenCalled();
+    });
+
+    it('a pointerdown outside closes it', async () => {
+      await openList();
+      await fireEvent.pointerDown(document.body);
+      await tick();
+      expect(screen.queryByTestId('control-route-menu')).toBeNull();
+    });
+
+    it('Tab out of the list closes it (w25-4)', async () => {
+      await openList();
+      const list = screen.getByRole('listbox');
+      const dismiss = screen.getByTestId('control-route-dismiss');
+      await fireEvent.focusOut(list, { relatedTarget: dismiss });
+      await tick();
+      expect(screen.queryByTestId('control-route-menu')).toBeNull();
+    });
+  });
+
   it('a newer question replaces an unanswered older one, and quotes its message', async () => {
     route = { outcome: 'ask', targets: TARGETS };
     render(ControlRouteReceipts, { sessionId: 1 });

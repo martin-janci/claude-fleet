@@ -92,6 +92,9 @@ const WRITE_WALL_CLOCK: Duration = Duration::from_secs(30);
 /// Lines of the login pane `login_status` hands back.
 const PANE_LINES: usize = 24;
 const OK_MARK: &str = "__fleet_ok__";
+/// Marker [`remove_login_script`] prints before each `.from-<profile>`
+/// copy it kept beside the host's file (review w41-3).
+const KEPT_MARK: &str = "cf-kept:";
 const LOGIN_PROFILE_MARK: &str = "__fleet_login_profile__";
 const API_KEY_PROFILE_MARK: &str = "__fleet_api_key_profile__";
 
@@ -300,22 +303,9 @@ pub async fn run(
             let status = login_status(args, store, tmux, now).await?;
             if status.logged_in && !args.again {
                 // Review 2026-11-03 F3: a new login's first session must not
-                // miss the host's MCP servers (fleet's own among them). Best
-                // effort, and a no-op once the profile has them all.
-                if let Err(e) = crate::service::provision::share_mcp_servers_into(
-                    ssh,
-                    &args.host_alias,
-                    &args.profile,
-                )
-                .await
-                {
-                    tracing::warn!(
-                        "[add-account] sharing MCP servers into {} on {} failed: {}",
-                        args.profile,
-                        args.host_alias,
-                        e.message
-                    );
-                }
+                // miss the host's MCP servers, fleet's own among them
+                // ([`share_into_profile`]).
+                share_into_profile(store, ssh, &args.host_alias, &args.profile).await;
             }
             to_value(status)
         }
@@ -331,25 +321,19 @@ pub async fn run(
             end_login(args, tmux).await?;
             serde_json::json!({ "closed": true })
         }
-        "api_key" => to_value(add_api_key(args, store, ssh, http, now).await?),
+        "api_key" => {
+            let added = add_api_key(args, store, ssh, http, now).await?;
+            // As the two arms beside it (review w11-7): the profile's fresh
+            // `.claude.json` holds no MCP server, so its first session
+            // would start without fleet's own.
+            share_into_profile(store, ssh, &args.host_alias, &args.profile).await;
+            to_value(added)
+        }
         "setup_token" => {
             let added = add_setup_token(args, store, ssh, http, now).await?;
             // Like a fresh `/login` (review 2026-11-03 F3): the first
             // session under the token must not miss the host's MCP servers.
-            if let Err(e) = crate::service::provision::share_mcp_servers_into(
-                ssh,
-                &args.host_alias,
-                &args.profile,
-            )
-            .await
-            {
-                tracing::warn!(
-                    "[add-account] sharing MCP servers into {} on {} failed: {}",
-                    args.profile,
-                    args.host_alias,
-                    e.message
-                );
-            }
+            share_into_profile(store, ssh, &args.host_alias, &args.profile).await;
             to_value(added)
         }
         "daily_limit" => {
@@ -668,6 +652,38 @@ pub struct LoginRemoved {
     /// and now name the host's own login (review w06-4), by name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sessions_reset: Vec<String>,
+    /// Live sessions under the profile that started while it was being
+    /// removed (an automatic switch, another client's start): they lost
+    /// their login mid-turn and need a Switch account (review w26-4).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub started_meanwhile: Vec<String>,
+    /// The profile's files that differ from the host's copy and continue
+    /// neither, kept beside it as `<name>.from-<profile>` (or with a
+    /// `.<unix time>` suffix when such a copy was already there), by their
+    /// path on the host. Claude reads none of them (review w41-3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept_beside: Vec<String>,
+}
+
+/// A new login's `.claude.json` gets the host's MCP servers and fleet's own
+/// entry with the host's token (review w33-1: the share never copies
+/// fleet's, so without the second step its sessions had no fleet tools).
+/// Best effort, and a no-op once the profile has them all.
+async fn share_into_profile(store: &Mutex<Store>, ssh: &dyn SshExec, host: &str, profile: &str) {
+    if let Err(e) = crate::service::provision::share_mcp_servers_into(ssh, host, profile).await {
+        tracing::warn!(
+            "[add-account] sharing MCP servers into {profile} on {host} failed: {}",
+            e.message
+        );
+    }
+    if let Err(e) =
+        crate::service::provision::share_fleet_entry_into(store, ssh, host, profile).await
+    {
+        tracing::warn!(
+            "[add-account] fleet's MCP entry was not written into {profile} on {host}: {}",
+            e.message
+        );
+    }
 }
 
 /// The files fleet itself writes into a profile directory: the secrets and
@@ -681,6 +697,23 @@ pub const FLEET_CREDENTIAL_FILES: [&str; 3] = [SETUP_TOKEN_FILE, API_KEY_FILE, A
 /// link only (`rm` of the link, never what it points at), so neither the
 /// host's own `~/.claude` nor anything a profile links into is touched;
 /// `rm -rf` of a directory removes the links inside it, not their targets.
+///
+/// A profile whose `projects` is a directory of its own (one first signed
+/// in by hand) holds the transcripts, session directories and memory of
+/// every session that ran under it. Those are moved to safety first, file
+/// by file into `~/.claude/projects/<same project>`, where the ended
+/// sessions' rows (now naming the host's own login) resume them. A file
+/// the host lacks is copied; one the host holds too is replaced only when
+/// the profile's is newer and continues the host's (the host's is a prefix
+/// of it: a conversation carried over and then run on under the profile);
+/// any other pair is kept both ways, the profile's beside the host's as
+/// `<name>.from-<profile>` (an equal one already there is enough; a
+/// different one gets a `.<unix time>` suffix, review w41-2), each named on
+/// a `cf-kept:` line. So nothing written under the profile is lost,
+/// a `memory/` directory the host also has included (review w21-2). Every
+/// copy goes to a temporary name beside its target and is renamed over it,
+/// so one cut short never leaves a truncated target (review w41-1). A copy
+/// that fails stops the removal with the directory intact (review w04-3).
 fn remove_login_script(profile: &str) -> String {
     let exact = quote(&crate::tmux::exact_session(&login_session_name(profile)));
     let files = FLEET_CREDENTIAL_FILES
@@ -689,11 +722,40 @@ fn remove_login_script(profile: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     format!(
-        "tmux kill-session -t {exact} 2>/dev/null; \
-         d=\"$HOME/.claude-profiles/\"{p}; \
-         if [ -L \"$d\" ]; then rm -f -- \"$d\" || exit 1; \
-         elif [ -d \"$d\" ]; then rm -f -- {files} && rm -rf -- \"$d\" || exit 1; fi; \
-         [ -e \"$d\" ] || [ -L \"$d\" ] && exit 1; echo {OK_MARK}",
+        r#"tmux kill-session -t {exact} 2>/dev/null
+p={p}
+d="$HOME/.claude-profiles/$p"
+put() {{ cp -Pp -- "$1" "$2.cf-tmp.$$" && mv -f -- "$2.cf-tmp.$$" "$2" || {{ rm -f -- "$2.cf-tmp.$$"; exit 1; }}; }}
+if [ -L "$d" ]; then rm -f -- "$d" || exit 1
+elif [ -d "$d" ]; then
+  if [ -d "$d/projects" ] && [ ! -L "$d/projects" ]; then
+    (cd -- "$d/projects" && find . ! -type d) | while IFS= read -r x; do
+      x=${{x#./}}
+      f="$d/projects/$x"
+      t="$HOME/.claude/projects/$x"
+      mkdir -p -- "$(dirname -- "$t")" || exit 1
+      if [ ! -e "$t" ] && [ ! -L "$t" ]; then put "$f" "$t"; continue; fi
+      cmp -s -- "$f" "$t" && continue
+      n=$(wc -c < "$t" | tr -d ' ')
+      if [ "$f" -nt "$t" ] && head -c "$n" -- "$f" | cmp -s - "$t"; then
+        put "$f" "$t"; continue
+      fi
+      n=$(wc -c < "$f" | tr -d ' ')
+      if [ "$t" -nt "$f" ] && head -c "$n" -- "$t" | cmp -s - "$f"; then continue; fi
+      k="$t.from-$p"
+      if [ -e "$k" ] || [ -L "$k" ]; then
+        cmp -s -- "$f" "$k" && continue
+        k="$k.$(date +%s)"
+      fi
+      put "$f" "$k"
+      echo "{KEPT_MARK}$k"
+    done || exit 1
+  fi
+  rm -f -- {files} && rm -rf -- "$d" || exit 1
+fi
+[ -e "$d" ] || [ -L "$d" ] && exit 1
+echo {OK_MARK}
+"#,
         p = quote(profile),
     )
 }
@@ -762,13 +824,37 @@ async fn remove_login(
         )
         .with_details(serde_json::json!({ "uses": uses })));
     }
-    run_tmux(
+    let said = run_tmux(
         tmux,
         &remove_login_script(&args.profile),
         "remove the login profile",
     )
     .await?;
+    let kept_beside: Vec<String> = said
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix(KEPT_MARK))
+        .map(str::to_string)
+        .collect();
+    if !kept_beside.is_empty() {
+        tracing::warn!(
+            host = %args.host_alias,
+            profile = %args.profile,
+            kept = ?kept_beside,
+            "[add-account] files the host had too were kept beside its own as .from-<profile>"
+        );
+    }
     let s = lock(store)?;
+    // Nothing held off a start under the login between the check above and
+    // the removal: say so rather than claim a clean one (review w26-4).
+    let started_meanwhile = live_sessions_under(&s, &args.host_alias, &args.profile)?;
+    if !started_meanwhile.is_empty() {
+        tracing::warn!(
+            host = %args.host_alias,
+            profile = %args.profile,
+            sessions = ?started_meanwhile,
+            "[add-account] sessions started under a login while it was removed"
+        );
+    }
     if let Some(host) = s.get_host_row(&args.host_alias)? {
         let profiles = host.claude_profiles.clone().unwrap_or_default();
         if profiles.iter().any(|p| p.name == args.profile) {
@@ -791,6 +877,11 @@ async fn remove_login(
         }
     }
     s.forget_login_fingerprints(&args.host_alias, Some(&args.profile))?;
+    crate::service::operator_login::forget_pin_on(
+        &s,
+        &args.host_alias,
+        Some(Some(args.profile.as_str())),
+    );
     crate::service::login_health::forget(&s, &args.host_alias, Some(&args.profile));
     // The ended and lost rows that ran under it (the guard above counts
     // only live ones) let go of the name: a Resume or a Restore of one
@@ -818,6 +909,8 @@ async fn remove_login(
         profile: args.profile.clone(),
         accounts_removed,
         sessions_reset,
+        started_meanwhile,
+        kept_beside,
     })
 }
 

@@ -64,6 +64,15 @@ export function usedPct(w: UsageWindow): number {
   return 100 - leftPct(w);
 }
 
+/** `accounts.pause_at` (percent used), kept by `fleet_settings.ts`: the
+ *  hub refuses starts and holds automation on a login past it until the
+ *  window resets, whatever the reading's age (review w31-3). */
+let pauseLinePct = 90;
+
+export function setUsagePauseLine(pct: number): void {
+  if (Number.isFinite(pct) && pct > 0) pauseLinePct = Math.min(pct, 100);
+}
+
 /**
  * Whether a window's last-known value may still be shown. Fresh ≤ 6 min;
  * stale up to 30 min (5-hour) or 3 h (weekly); expired beyond, when never
@@ -73,7 +82,9 @@ export function usedPct(w: UsageWindow): number {
  * ahead cannot have changed, and the row classifier keeps a session paused
  * on it whatever the reading's age (`attention_facts.ts`): it never expires,
  * it only goes stale (review w07-2: the pill went blank exactly while the
- * limit lasted).
+ * limit lasted). The same holds from the pause line (`accounts.pause_at`)
+ * up: the hub keeps refusing starts and holding automation on that reading
+ * until its reset, so the meters keep showing why (review w31-3).
  */
 export function freshness(
   window: UsageWindowKind,
@@ -87,7 +98,7 @@ export function freshness(
   const age = now - fetchedAt;
   if (age <= FRESH_SECS) return 'fresh';
   if (age <= STALE_LIMIT_SECS[window]) return 'stale';
-  if (utilization !== undefined && utilization >= 100 && resetsAt !== null) return 'stale';
+  if (utilization !== undefined && utilization >= pauseLinePct && resetsAt !== null) return 'stale';
   return 'expired';
 }
 

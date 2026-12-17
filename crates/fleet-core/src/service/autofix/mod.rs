@@ -178,7 +178,8 @@ pub struct ScanCx {
     pub controller: Option<(String, String)>,
     /// Control's own operator session `(host, tmux_name)`
     /// (`operator::operator_ref`): never sent keys, restarted or switched
-    /// to another login by a fix either.
+    /// to another login by a fix either. Its sign-in is
+    /// `operator_account`'s: no login switch is offered for it.
     pub operator: Option<(String, String)>,
     pub playbooks: PlaybookConfig,
     /// Detector 3: the decision model's usable answers about sessions J2
@@ -203,6 +204,21 @@ pub struct ScanCx {
     /// the hub's ssh config (`apply::host_addresses`); a host it does not
     /// name is reached at its ssh alias.
     pub host_addresses: Vec<(String, String)>,
+    /// Detector 5: the hosts the hub's ssh config reaches through a
+    /// ProxyJump / ProxyCommand; no VPN hint for those.
+    pub proxied_hosts: Vec<String>,
+    /// Detector 5: `(host, when this process first saw it fail its probe in
+    /// the outage it is in)` (`reconcile::host_down_since`). A host absent
+    /// here has not been seen failing by this process yet.
+    pub host_down_since: Vec<(String, i64)>,
+    /// Detector 3, per session at the sign-in menu: `(session id, accounts
+    /// a login switch must not land on)`: the ones its project forbids on
+    /// its host and the ones whose daily limit is spent
+    /// (`restart_session` refuses both).
+    pub barred_accounts: Vec<(i64, Vec<String>)>,
+    /// Detector 3: `(account, percent used)` of every account with a
+    /// reading at or past `accounts.pause_at`.
+    pub over_line_accounts: Vec<(String, f64)>,
 }
 
 impl ScanCx {

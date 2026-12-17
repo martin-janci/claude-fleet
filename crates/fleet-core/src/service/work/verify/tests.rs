@@ -372,6 +372,77 @@ fn a_review_or_test_before_the_latest_implementation_is_pending() {
     assert_eq!(check_of(&v, "review").state, "pass");
 }
 
+/// Review w28-5: a person's Met on a test line holds for the work it was
+/// made on, not for a later reimplementation.
+#[test]
+fn a_persons_check_of_a_test_line_does_not_outlive_a_new_implementation() {
+    let (st, me, item) = fixture();
+    set(&st, &me, item, &["review", "test"]);
+    run(&st, item, "implement", "done", &[]);
+    let now = crate::store::now_unix();
+    {
+        let s = lock(&st).unwrap();
+        s.conn_ref()
+            .execute("UPDATE tasks SET created_at = ?1", [now - 100])
+            .unwrap();
+        s.record_verification(item, "test", true, "person:1", Some("ran them locally"))
+            .unwrap();
+    }
+    assert_eq!(check_of(&now_check(&st, item, 0), "test").state, "pass");
+    run(&st, item, "implement", "done", &[]);
+    {
+        let s = lock(&st).unwrap();
+        s.conn_ref()
+            .execute(
+                "UPDATE tasks SET created_at = ?1 WHERE created_at <> ?2",
+                [now + 100, now - 100],
+            )
+            .unwrap();
+    }
+    let v = now_check(&st, item, 0);
+    assert_eq!(check_of(&v, "test").state, "pending", "{v:?}");
+    assert_ne!(v.state, "verified");
+}
+
+/// Review w43-4: a person's `fail` of a line only a person checks does
+/// not fail the next attempt unseen: after a new implementation the line
+/// waits for them again. Their `pass` holds.
+#[test]
+fn a_persons_fail_of_a_free_line_waits_again_after_a_new_implementation() {
+    let (st, me, item) = fixture();
+    let fails = "the dialog looks right";
+    let passes = "the copy reads well";
+    set(&st, &me, item, &[fails, passes]);
+    run(&st, item, "implement", "done", &[]);
+    let now = crate::store::now_unix();
+    {
+        let s = lock(&st).unwrap();
+        s.conn_ref()
+            .execute("UPDATE tasks SET created_at = ?1", [now - 100])
+            .unwrap();
+        s.record_verification(item, fails, false, "person:1", Some("button misaligned"))
+            .unwrap();
+        s.record_verification(item, passes, true, "person:1", None)
+            .unwrap();
+    }
+    assert_eq!(check_of(&now_check(&st, item, 0), fails).state, "fail");
+    run(&st, item, "implement", "done", &[]);
+    {
+        let s = lock(&st).unwrap();
+        s.conn_ref()
+            .execute(
+                "UPDATE tasks SET created_at = ?1 WHERE created_at <> ?2",
+                [now + 100, now - 100],
+            )
+            .unwrap();
+    }
+    let v = now_check(&st, item, 0);
+    let c = check_of(&v, fails);
+    assert_eq!(c.state, "pending", "{v:?}");
+    assert!(c.detail.contains("work changed"), "{}", c.detail);
+    assert_eq!(check_of(&v, passes).state, "pass");
+}
+
 #[test]
 fn two_test_lines_answered_by_two_runs_both_pass() {
     let (st, me, item) = fixture();

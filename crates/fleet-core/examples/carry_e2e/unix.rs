@@ -439,7 +439,7 @@ fn check_session_state(
 /// `carry_memory` performs. Asserts the discovered dir is a `cf-e2e` temp
 /// dir under `~/.claude/projects/` before writing anything into it.
 fn setup_source_memory(c: &mut Ctx, wts: &str) -> String {
-    let o = c.local(&claude_state::memory_list_script(wts, Some(wts)));
+    let o = c.local(&claude_state::memory_list_script(wts, Some(wts), None));
     let listing = claude_state::parse_memory_list(&o.stdout)
         .unwrap_or_else(|| panic!("memory-list on the source did not parse: {}", err(&o)));
     let home = std::env::var("HOME").unwrap_or_default();
@@ -473,7 +473,7 @@ fn setup_source_memory(c: &mut Ctx, wts: &str) -> String {
 /// effort even when a later step fails, so a partial run never leaks a
 /// `cf-e2e` directory on the target.
 fn check_memory(c: &mut Ctx, root: &str, tgt_dir: &str, wts: &str, id: &str) -> Option<String> {
-    let o = c.remote(&claude_state::memory_list_script(root, None));
+    let o = c.remote(&claude_state::memory_list_script(root, None, None));
     let Some(discover) = claude_state::parse_memory_list(&o.stdout) else {
         c.check("memory: target listing parses", false, err(&o));
         return None;
@@ -506,9 +506,9 @@ fn check_memory(c: &mut Ctx, root: &str, tgt_dir: &str, wts: &str, id: &str) -> 
         err(&o),
     );
 
-    let o = c.local(&claude_state::memory_list_script(wts, Some(wts)));
+    let o = c.local(&claude_state::memory_list_script(wts, Some(wts), None));
     let source = claude_state::parse_memory_list(&o.stdout);
-    let o = c.remote(&claude_state::memory_list_script(root, None));
+    let o = c.remote(&claude_state::memory_list_script(root, None, None));
     let target = claude_state::parse_memory_list(&o.stdout);
     let (Some(source), Some(target)) = (source, target) else {
         c.check("memory: re-listing both sides parses", false, "");

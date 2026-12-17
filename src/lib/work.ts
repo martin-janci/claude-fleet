@@ -86,11 +86,12 @@ export function sessionWorkLinks(sessionId: number): Promise<Result<WorkLink[]>>
 export const workChanged = writable(0);
 
 /** What moved, per bump: a session event (`session`), a `work:changed`
- *  kind from the hub (`placement` / `org` / `rule` / `view`), the stream's
- *  own `resync` after a gap, or a write this window made (`local`, which
- *  may have moved anything). Readers that show only some of it (the saved
- *  views, the rules) skip the rest. */
-export type WorkChangeKind = 'session' | 'placement' | 'org' | 'rule' | 'view' | 'resync' | 'local';
+ *  kind from the hub (`placement` / `org` / `rule` / `view`, and `prs`: the
+ *  hub's orphan pass refreshed a PR no live session carries, review w45-2),
+ *  the stream's own `resync` after a gap, or a write this window made
+ *  (`local`, which may have moved anything). Readers that show only some
+ *  of it (the saved views, the rules) skip the rest. */
+export type WorkChangeKind = 'session' | 'placement' | 'org' | 'rule' | 'view' | 'prs' | 'resync' | 'local';
 
 const CHANGE_KINDS: ReadonlySet<string> = new Set<WorkChangeKind>([
   'session',
@@ -98,6 +99,7 @@ const CHANGE_KINDS: ReadonlySet<string> = new Set<WorkChangeKind>([
   'org',
   'rule',
   'view',
+  'prs',
   'resync',
   'local',
 ]);
@@ -134,6 +136,9 @@ export function onWorkChangedDebounced(
   fn: (kinds: ReadonlySet<WorkChangeKind>) => void,
   ms: () => number,
   maxWaitMs?: () => number,
+  /** Also run for a bump that is only `prs` (the Pull requests page). Every
+   *  other reader skips one: nothing it shows moved (review w45-2). */
+  opts: { prs?: boolean } = {},
 ): () => void {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let pendingSince: number | null = null;
@@ -144,6 +149,7 @@ export function onWorkChangedDebounced(
       first = false;
       return;
     }
+    if (!opts.prs && bumpKinds.every((k) => k === 'prs')) return;
     for (const k of bumpKinds) pending.add(k);
     clearTimeout(timer);
     let wait = ms();

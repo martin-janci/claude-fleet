@@ -1013,6 +1013,9 @@
   const paneOnScreen = $derived(
     !fleetPageShown && !fleetSessionShown && !boardShown && !missionsShown && !detailsMain && !$settingsOpen,
   );
+  // Another fleet's session is on screen: the Board, Missions and the task
+  // overlays draw over it without unmounting it (review w45-3).
+  const fleetPaneOnScreen = $derived(fleetSessionShown && !boardShown && !missionsShown && !detailsMain && !$settingsOpen);
   const inspectorShown = $derived(!$settingsOpen && (boardTask || (inspectorRoom && inspectorOpen)));
   // Step 5.3: the pane's shells, for the Terminals tab. It is current while
   // the pane shows one of them (alone or split beside the agent).
@@ -1270,20 +1273,25 @@
 <QuickSwitcher />
 <ShortcutSheet />
 {#if $newSessionRequest}
-  <NewSessionDialog
-    project={$newSessionRequest.project}
-    initialName={$newSessionRequest.initialName}
-    initialHost={$newSessionRequest.initialHost}
-    initialKind={$newSessionRequest.initialKind}
-    ticket={$newSessionRequest.ticket}
-    autostart={$newSessionRequest.autostart}
-    proposal={$newSessionRequest.proposal}
-    onCreate={(s) => {
-      clearNewSessionRequest();
-      selectSessionExplicitly(s);
-    }}
-    onCancel={clearNewSessionRequest}
-  />
+  <!-- A new request is a new dialog: it snapshots its project, kind and
+       names, so a request that lands on an open one remounts it rather than
+       mixing two projects (review w36-2). -->
+  {#key $newSessionRequest}
+    <NewSessionDialog
+      project={$newSessionRequest.project}
+      initialName={$newSessionRequest.initialName}
+      initialHost={$newSessionRequest.initialHost}
+      initialKind={$newSessionRequest.initialKind}
+      ticket={$newSessionRequest.ticket}
+      autostart={$newSessionRequest.autostart}
+      proposal={$newSessionRequest.proposal}
+      onCreate={(s) => {
+        clearNewSessionRequest();
+        selectSessionExplicitly(s);
+      }}
+      onCancel={clearNewSessionRequest}
+    />
+  {/key}
 {/if}
 
 {#if showWelcome}
@@ -1440,7 +1448,11 @@
              cover it. Its ids are that hub's, so it never becomes
              `selectedSession`. -->
         <div class="view-slot overlay" data-testid="fleet-session-overlay">
-          <FleetSessionView fleet={$selectedFleetSession.fleet} session={$selectedFleetSession.row} />
+          <FleetSessionView
+            fleet={$selectedFleetSession.fleet}
+            session={$selectedFleetSession.row}
+            visible={fleetPaneOnScreen}
+          />
         </div>
       {/if}
       {#if $destination === 'hosts'}

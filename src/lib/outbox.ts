@@ -86,6 +86,10 @@ export interface OutboxMessage {
    *  caught up once `carriedCount` is greater than this, so re-sending an
    *  earlier prompt ("continue") is not mistaken for it. */
   seen: number;
+  /** When the newest turn already carrying this text began, at send time
+   *  (`lastCarriedAt`): a lost send is settled only by a turn after it
+   *  (review w45-5). Absent: none was shown, or an older caller. */
+  seenAt?: string | null;
   /** The row's `turn_seq` when it went out. */
   turnSeqAtSend: number | null;
   /** Claude took it (a submit receipt landed), possibly before the send returned. */
@@ -137,6 +141,8 @@ export interface EnqueueInput {
    *  prompts still in line, and zeroes it with attachments (their uploaded
    *  paths make the body new). */
   seen?: number;
+  /** `lastCarriedAt` of the text at send time (review w45-5). */
+  seenAt?: string | null;
 }
 
 /** The text a message sends: the prefix in front of a prompt (a command
@@ -279,6 +285,7 @@ export function createOutbox(deps: OutboxDeps) {
       at: new Date().toISOString(),
       sendingSince: null,
       seen,
+      ...(input.seenAt && attachments.length === 0 ? { seenAt: input.seenAt } : {}),
       turnSeqAtSend: null,
       acked: false,
     };
@@ -438,7 +445,10 @@ export function createOutbox(deps: OutboxDeps) {
       // A send whose answer was lost, which the conversation now carries:
       // it went in, so it is no failure and holds nothing behind it
       // (review w92-1).
-      if (m.kind === 'prompt' && m.state === 'failed' && m.mayHaveRun) return !(carriedCount(conv, outboxBody(m)) > m.seen);
+      if (m.kind === 'prompt' && m.state === 'failed' && m.mayHaveRun) {
+        const body = outboxBody(m);
+        return !(carriedCount(conv, body) > m.seen && carriedSince(conv, body, m.at, m.seenAt) > 0);
+      }
       if (m.kind !== 'prompt' || !['sent', 'queued', 'received'].includes(m.state)) return true;
       if (carriedCount(conv, outboxBody(m)) > m.seen) return false;
       if (!at.quiet || m.turnSeqAtSend === null) return true;
@@ -446,6 +456,27 @@ export function createOutbox(deps: OutboxDeps) {
       return at.turnSeq < m.turnSeqAtSend + turns;
     });
     if (keep.length !== msgs.length) setList(sid, keep);
+  }
+
+  /** Turns carrying `text` that began after `at` (less a minute for the
+   *  host's clock). `seen` was counted over the window shown at send time;
+   *  Load older widens every later read, and a send before the first read
+   *  counted nothing, so an OLDER turn with the same words would otherwise
+   *  clear a failed "may have gone through" bubble and its Retry (review
+   *  w32-5). A turn with no time (an older hub) counts, as before. The
+   *  minute's slack would also take in the person's previous identical
+   *  prompt ("yes" twice within a minute), so a turn no newer than the
+   *  newest copy shown at send time (`seenAt`) never counts (review w45-5). */
+  function carriedSince(conv: Conversation, text: string, at: string, seenAt?: string | null): number {
+    let since = Date.parse(at) - 60_000;
+    if (Number.isNaN(since)) return carriedCount(conv, text);
+    const seenMs = seenAt ? Date.parse(seenAt) : NaN;
+    if (!Number.isNaN(seenMs)) since = Math.max(since, seenMs + 1);
+    const want = normalizePrompt(text);
+    return conv.turns.filter(
+      (t) =>
+        t.prompt !== null && (t.at === null || !(Date.parse(t.at) < since)) && normalizePrompt(t.prompt) === want,
+    ).length;
   }
 
   function retry(sid: number, id: string) {

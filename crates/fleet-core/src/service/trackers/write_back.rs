@@ -53,7 +53,8 @@
 //!
 //! No caller asks for a write directly (the toggle is `work_admin`, master
 //! only, and a per-host token can do neither). A write is queued at three
-//! moments: the PR probe sees the PR's signals change; a person links or
+//! moments (and a fourth, a task promoted to a ticket, for its sessions'
+//! PRs): the PR probe sees the PR's signals change; a person links or
 //! confirms work on a session that already has a PR ([`on_session_pr`],
 //! from `work_link`, and after the sync binds a bare key to its item); and
 //! the admin turns `write_back.pr_remote_link` on ([`on_enabled`], for every
@@ -166,6 +167,47 @@ pub fn on_pr(s: &Store, session_id: i64, pr_url: &str) -> Result<usize, IpcError
             link_id: Some(link.id),
             claude_session_id: claude_session_id.as_deref(),
             session_org_id: session_org,
+            body: None,
+            external_id: None,
+        })? {
+            queued += 1;
+        }
+    }
+    Ok(queued)
+}
+
+/// [`on_pr`] for the PRs of `item_id`'s ended links (their session is
+/// gone; the snapshot keeps its PR and org), onto the ticket of `t` the
+/// item just became (review w44-3). The same checks: a person's confirmed
+/// link, the setting, the org. Returns how many writes were newly queued.
+pub fn on_ended_prs(s: &Store, t: &TrackerRow, item_id: i64) -> Result<usize, IpcError> {
+    if !writes_pr_links(t) {
+        return Ok(0);
+    }
+    let Some(key) = s
+        .get_work_item(item_id)?
+        .filter(|i| i.tracker_id == Some(t.id))
+        .and_then(|i| i.key)
+    else {
+        return Ok(0);
+    };
+    let mut queued = 0;
+    for (link_id, url, org, source) in s.ended_pr_links_of_item(item_id)? {
+        if !PERSON_SOURCES.contains(&source.as_str()) || crosses(org, t.org_id) {
+            continue;
+        }
+        let Some(title) = pr_title(&url) else {
+            continue;
+        };
+        if s.enqueue_tracker_write(&NewTrackerWrite {
+            tracker_id: t.id,
+            item_key: &key,
+            op: WRITE_OP_PR_REMOTE_LINK,
+            url: &url,
+            title: &title,
+            link_id: Some(link_id),
+            claude_session_id: None,
+            session_org_id: org,
             body: None,
             external_id: None,
         })? {
@@ -540,6 +582,28 @@ async fn created(
             }
             _ => false,
         };
+        // The task's sessions' PRs go onto the new ticket (review w29-7):
+        // none of the three moments that queue a PR link is a promotion,
+        // and a merged PR's signals never change again. Best-effort; the
+        // usual checks (the setting, the org, the link's source) apply.
+        if done {
+            for (session_id, url) in item_id
+                .map(|i| s.pr_sessions_linked_to_item(i))
+                .transpose()?
+                .unwrap_or_default()
+            {
+                if let Err(e) = on_pr(&s, session_id, &url) {
+                    tracing::debug!(session = session_id, error = %e.message, "[write-back] PR link not queued on promotion");
+                }
+            }
+            // And the PRs of its sessions that have ended, from the ended
+            // links' snapshots (review w44-3): the usual case after a merge.
+            if let Some(item) = item_id {
+                if let Err(e) = on_ended_prs(&s, t, item) {
+                    tracing::debug!(item, error = %e.message, "[write-back] ended PR links not queued on promotion");
+                }
+            }
+        }
         s.emit_comment_write(&w.url)?;
         Ok(done)
     });

@@ -358,7 +358,7 @@ const ONE_FN: &str = r#"one() {
   if [ -z "$f" ] || [ ! -f "$f" ]; then
     f=''
     if [ -n "$cid" ]; then
-      for c in "$HOME"/.claude/projects/*/"$cid".jsonl; do
+      for c in "$HOME"/.claude/projects/*/"$cid".jsonl "$HOME"/.claude-profiles/*/projects/*/"$cid".jsonl; do
         if [ -f "$c" ]; then f=$c; break; fi
       done
     fi
@@ -956,18 +956,25 @@ pub async fn maybe_collect(store: &Arc<Mutex<Store>>, ssh: &Arc<SshClient>) -> O
 /// once more while the row still names the old account, so what was spent
 /// since the last pass is booked to the account that spent it, not to the
 /// one switched to (w22-9). Best effort and bounded: skipped when usage is
-/// off or a pass is already in flight (two readers of one cursor would
-/// count a slice twice), and a failure only leaves the old behaviour.
+/// off, and a failure only leaves the old behaviour. A pass already in
+/// flight is waited for, within the same budget (two readers of one cursor
+/// would count a slice twice): returning at once let the 300 s pass reach
+/// this host after the relaunch and book the old account's last turn to
+/// the new one (review w20-4).
 pub async fn collect_before_switch(store: &Mutex<Store>, exec: &dyn SshExec, host: &str) {
-    let Some(_flight) = begin_flight() else {
-        return;
-    };
     let overrides = match store.lock() {
         Ok(s) if settings::get_bool(&s, settings::USAGE_ENABLED) => price_overrides(&s),
         _ => return,
     };
+    // One deadline for the wait and the read: the restart waits at most
+    // SWITCH_READ_BUDGET in all (review w50-5).
+    let deadline = tokio::time::Instant::now() + SWITCH_READ_BUDGET;
+    let Some(_flight) = wait_for(begin_flight, deadline, FLIGHT_POLL).await else {
+        tracing::debug!(host = %host, "usage read before a switch skipped: a pass is still running");
+        return;
+    };
     let read = collect_host(store, exec, host, &overrides, now_unix());
-    match tokio::time::timeout(SWITCH_READ_BUDGET, read).await {
+    match tokio::time::timeout_at(deadline, read).await {
         Ok(Ok(_)) => {}
         Ok(Err(e)) => {
             tracing::debug!(host = %host, code = %e.code, "usage read before a switch failed")
@@ -976,7 +983,29 @@ pub async fn collect_before_switch(store: &Mutex<Store>, exec: &dyn SshExec, hos
     }
 }
 
-/// How long a restart waits for [`collect_before_switch`].
+/// How often [`collect_before_switch`] looks whether the pass in flight is
+/// done.
+const FLIGHT_POLL: Duration = Duration::from_millis(250);
+
+/// `take()` as soon as it answers, asked every `poll` until `deadline`.
+async fn wait_for<T>(
+    take: impl Fn() -> Option<T>,
+    deadline: tokio::time::Instant,
+    poll: Duration,
+) -> Option<T> {
+    loop {
+        if let Some(t) = take() {
+            return Some(t);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(poll).await;
+    }
+}
+
+/// How long a restart waits for [`collect_before_switch`] in all: for a
+/// pass in flight to end and its own read, under one deadline.
 const SWITCH_READ_BUDGET: Duration = Duration::from_secs(15);
 
 use crate::store::now_unix;
@@ -2069,8 +2098,76 @@ mod tests {
         assert!(due(true, 300, Some(Duration::from_secs(300))));
     }
 
+    /// Review w20-4: a switch waits for the usage pass in flight instead
+    /// of skipping its read, and gives up once the budget is spent.
+    #[tokio::test(start_paused = true)]
+    async fn a_switch_waits_for_the_pass_in_flight_within_its_budget() {
+        let busy = Arc::new(AtomicBool::new(true));
+        let take = {
+            let busy = Arc::clone(&busy);
+            move || (!busy.load(Ordering::SeqCst)).then_some(())
+        };
+        let poll = Duration::from_millis(250);
+        let release = {
+            let busy = Arc::clone(&busy);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                busy.store(false, Ordering::SeqCst);
+            })
+        };
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            wait_for(&take, started + Duration::from_secs(15), poll).await,
+            Some(())
+        );
+        assert!(started.elapsed() >= Duration::from_secs(2));
+        release.await.unwrap();
+        busy.store(true, Ordering::SeqCst);
+        let now = tokio::time::Instant::now();
+        assert_eq!(
+            wait_for(&take, now + Duration::from_secs(1), poll).await,
+            None
+        );
+    }
+
+    /// The tests that take the process-wide [`RUNNING`] flag, one at a time.
+    static FLIGHT_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Review w50-5: `collect_before_switch` itself waits for a pass in
+    /// flight and then reads, rather than skipping; and with the pass never
+    /// ending it gives up within one budget in all.
+    #[tokio::test(start_paused = true)]
+    async fn a_switch_reads_once_the_pass_in_flight_ends() {
+        let _serial = FLIGHT_TESTS.lock().await;
+        // A session with a transcript: a cursor to read.
+        let (store, _, _) = store_with_session("mac");
+        store
+            .lock()
+            .unwrap()
+            .set_setting(settings::USAGE_ENABLED, "true")
+            .unwrap();
+        let fake = crate::ssh_fake::FakeSsh::new();
+        let flight = begin_flight().expect("no pass running");
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            drop(flight);
+        });
+        collect_before_switch(&store, &fake, "mac").await;
+        release.await.unwrap();
+        assert!(!fake.calls().is_empty(), "the switch read the host");
+
+        let fake = crate::ssh_fake::FakeSsh::new();
+        let held = begin_flight().expect("released");
+        let started = tokio::time::Instant::now();
+        collect_before_switch(&store, &fake, "mac").await;
+        assert!(started.elapsed() <= SWITCH_READ_BUDGET + FLIGHT_POLL);
+        assert!(fake.calls().is_empty(), "nothing read while the pass runs");
+        drop(held);
+    }
+
     #[test]
     fn only_one_collection_pass_is_in_flight() {
+        let _serial = FLIGHT_TESTS.blocking_lock();
         let first = begin_flight().expect("no pass running");
         assert!(begin_flight().is_none(), "a second pass is refused");
         drop(first);

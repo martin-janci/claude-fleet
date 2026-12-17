@@ -617,6 +617,71 @@ pub fn mission_condition(id: i64, name: &str, reason: &str) -> Condition {
     }
 }
 
+/// PURE: [`mission_condition`] told apart by the card it waits on (review
+/// w28-6): a paused mission waits on its brake ("it paused: <why>", fleet's
+/// own words), a `question` whose oldest open ask is the loop's on fleet's
+/// question about a task, and only a planner's ask on its planner. Each
+/// cause has its own key, so a planner question that turns into a brake is
+/// told again.
+pub fn mission_condition_of(
+    m: &crate::store::MissionRow,
+    reason: &str,
+    cards: &[crate::store::CardRow],
+) -> Condition {
+    use crate::service::attention::{is_brake_card, BRAKE_QUESTION_PREFIX};
+    let (id, name) = (m.id, m.name.as_str());
+    let open = || cards.iter().filter(|c| c.state == "open");
+    if reason == "question" && m.state == "paused" {
+        let why = open()
+            .filter(|c| is_brake_card(c))
+            .min_by_key(|c| c.created_at)
+            .and_then(|c| {
+                c.payload
+                    .as_ref()?
+                    .get("question")?
+                    .as_str()
+                    .map(str::to_string)
+            })
+            .and_then(|q| q.strip_prefix(BRAKE_QUESTION_PREFIX).map(str::to_string))
+            .unwrap_or_else(|| "a brake fired".into());
+        return Condition {
+            key: format!("m{id}:brake"),
+            text: format!(
+                "mission #{id} \"{name}\" waits on a person: it paused: {why}; a person resumes it \
+                 or raises its budget"
+            ),
+        };
+    }
+    if reason == "question" {
+        let first = open()
+            .filter(|c| c.kind == "ask")
+            .min_by_key(|c| c.created_at)
+            .filter(|c| c.source == "loop");
+        if let Some(c) = first {
+            // An ask about no task (the spent attempts, a grant's host) is
+            // worded by its own question (review w43-6).
+            let question = c
+                .payload
+                .as_ref()
+                .and_then(|p| p.get("question"))
+                .and_then(|q| q.as_str())
+                .filter(|_| c.work_item_id.is_none());
+            let text = match question {
+                Some(q) => format!("mission #{id} \"{name}\" waits on a person: {q}"),
+                None => format!(
+                    "mission #{id} \"{name}\" waits on a person: fleet asks what to do about \
+                     one of its tasks (a failure, a check, or a run it cannot start)"
+                ),
+            };
+            return Condition {
+                key: format!("m{id}:loop_ask"),
+                text,
+            };
+        }
+    }
+    mission_condition(id, name, reason)
+}
+
 /// PURE: a failed fix's reason for the feed: the first line of its error,
 /// at most 120 characters.
 fn failure_reason(error: &str) -> Option<String> {
@@ -965,8 +1030,9 @@ fn conditions(
         if crate::service::work::orchestrate::fill_spend(s, &mut m, now).is_err() {
             continue;
         }
-        if let Some(w) = m.waiting_on {
-            out.push(mission_condition(m.id, &m.name, w.reason.as_str()));
+        if let Some(w) = m.waiting_on.as_ref() {
+            let cards = s.mission_cards(m.id, 200).unwrap_or_default();
+            out.push(mission_condition_of(&m, w.reason.as_str(), &cards));
         }
     }
     // F15: what Control handed out that went wrong on its own.

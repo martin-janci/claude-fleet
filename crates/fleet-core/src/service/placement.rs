@@ -133,6 +133,11 @@ pub struct Want {
     /// (`account_limits::used_pct_on`, review w10-5). `None`: the host's
     /// default model.
     pub model: Option<String>,
+    /// The work needs no checkout on the host, so "has run the project" is
+    /// not asked: Control, whose birth writes its own directory and whose
+    /// project has a session row on its current host only (review w12-1).
+    /// The project is still passed, for its account forbids.
+    pub any_repo: bool,
 }
 
 /// A place the work can run, best first.
@@ -254,8 +259,11 @@ pub fn rank(hosts: &[HostFacts], want: &Want, pause_at: f64) -> Placement {
     // "Has run the project" is judged among the hosts this pick may use: a
     // project that ran only on a host outside the grant (or a hidden one)
     // must not rule out every host inside it (review w08-1).
-    let repo_filter = hosts.iter().any(|h| wanted(h) && h.has_repo == Some(true));
-    if !repo_filter && hosts.iter().any(|h| wanted(h) && h.has_repo == Some(false)) {
+    let repo_filter = !want.any_repo && hosts.iter().any(|h| wanted(h) && h.has_repo == Some(true));
+    if !want.any_repo
+        && !repo_filter
+        && hosts.iter().any(|h| wanted(h) && h.has_repo == Some(false))
+    {
         out.note =
             Some("none of these hosts has run this project yet; any of them can take it".into());
     }
@@ -459,7 +467,7 @@ pub fn facts_on(
                 .iter()
                 .find(|r| r.account_uuid == l.account_uuid)
                 .and_then(|r| {
-                    account_limits::used_pct_on(&r.usage, Some(r.fetched_at), now, launch_model)
+                    account_limits::login_used_on(&r.usage, Some(r.fetched_at), now, launch_model)
                 });
             // A failed read counts as spent, as everywhere else (review
             // w08-8): the hard cap fails closed.
@@ -531,7 +539,7 @@ pub fn suggest_with(
 ) -> Result<Placement, IpcError> {
     let (hosts, unseen) = facts_on(s, project_id, local_enabled, want.model.as_deref(), now)?;
     let mut p = rank(&hosts, want, account_limits::pause_at_pct(s));
-    if unseen {
+    if unseen && !want.any_repo {
         p.note = Some("no host has run this project yet; any host can take it".into());
     }
     Ok(p)

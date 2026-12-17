@@ -10,13 +10,16 @@
 //! * **Choosing** one ([`set`]) restarts Control under it at once: on its
 //!   own host by `restart_session { profile }`, which resumes the same
 //!   conversation; on another host by the operator move. Control gets a
-//!   `[fleet]` note saying where it now runs.
+//!   `[fleet]` note saying where it now runs. The choice is stored once
+//!   that worked: a restart or move that fails leaves the previous one.
 //! * **Births** (a press of the panel, `auto_restore`) land on the pinned
 //!   host under the pinned login while that host can take Control; when it
 //!   cannot, fleet's own choice stands in, so a pin never leaves the fleet
 //!   without Control.
-//! * **At its limit** a pinned Control stays where it is: the automatic
-//!   switch (`control.switch_at_limit`) only moves a Control fleet placed.
+//! * **At its limit** a Control that runs on the pinned login stays where
+//!   it is: the automatic switch (`control.switch_at_limit`) only moves a
+//!   Control fleet placed, which includes one born elsewhere because the
+//!   pinned host or login could not take it.
 //!   The panel says "Paused · limit" as before; choosing another login, or
 //!   Automatic, is the way on.
 //! * **Automatic** ([`clear`]) removes the pin and moves nothing: fleet's
@@ -58,6 +61,49 @@ pub fn pinned(s: &Store) -> Option<PinnedLogin> {
         .filter(|p| !p.host_alias.trim().is_empty())
 }
 
+/// Drop the pin when it names `host` and, with `profile` given, that login
+/// on it (`Some(None)` = the host's own): a removed host or login, or a
+/// host given to an org, is no choice to keep (reviews w12-3, w21, w26
+/// leftovers). Births already step past such a pin; this keeps the clients
+/// from showing it as the person's choice. Best effort.
+pub(crate) fn forget_pin_on(s: &Store, host: &str, profile: Option<Option<&str>>) {
+    let Some(pin) = pinned(s) else { return };
+    let named = pin.host_alias == host && profile.is_none_or(|p| pin.profile.as_deref() == p);
+    if named {
+        if let Err(e) = s.delete_setting(SETTING_OPERATOR_LOGIN) {
+            tracing::warn!(host, error = %e, "[operator-login] the pin was not cleared");
+        }
+    }
+}
+
+/// A merge folded `from` into `into` (the same machine, the same login
+/// profiles): a pin on `from` names `into` now, unless `into` is in an org
+/// after the merge, where Control does not run and the pin goes (review
+/// w41-4). Best effort.
+pub(crate) fn rehome_pin(s: &Store, from: &str, into: &str) {
+    let Some(mut pin) = pinned(s) else { return };
+    if pin.host_alias == from {
+        pin.host_alias = into.to_string();
+        let stored = serde_json::to_string(&pin)
+            .map_err(|e| e.to_string())
+            .and_then(|v| {
+                s.set_setting(SETTING_OPERATOR_LOGIN, &v)
+                    .map_err(|e| e.to_string())
+            });
+        if let Err(e) = stored {
+            tracing::warn!(from, into, error = %e, "[operator-login] the pin did not follow the merge");
+        }
+    }
+    let in_org = s
+        .get_host_row(into)
+        .ok()
+        .flatten()
+        .is_some_and(|h| h.org_id.is_some());
+    if in_org {
+        forget_pin_on(s, into, None);
+    }
+}
+
 /// What the clients show: the choice, where Control runs now, and the
 /// logins it could run under.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -72,6 +118,15 @@ pub struct OperatorLoginView {
     /// Logins it cannot take now, and why (at the limit, signed out,
     /// forbidden for Control's project, host down).
     pub unavailable: Vec<Excluded>,
+    /// Whether this caller may `set` / `auto`. The MCP tool fills it in per
+    /// caller (Control itself and a device that is not the fleet admin's
+    /// read only); a hub that predates the field means yes.
+    #[serde(default = "yes")]
+    pub can_choose: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// The clients' tool's arguments.
@@ -92,7 +147,7 @@ pub struct OperatorLoginArgs {
 /// PURE: whether Control may be homed on `alias` by a person's choice: a
 /// host it could be born on (`operator::home_usable`) that belongs to no
 /// org (its token is fleet-wide), or `local`.
-fn may_home(hosts: &[crate::store::HostRow], alias: &str, local_enabled: bool) -> bool {
+pub(crate) fn may_home(hosts: &[crate::store::HostRow], alias: &str, local_enabled: bool) -> bool {
     let row = hosts.iter().find(|h| h.alias == alias);
     crate::service::operator::home_usable(row, alias, local_enabled)
         && row.is_none_or(|h| h.org_id.is_none())
@@ -114,6 +169,9 @@ pub(crate) fn list_with(
             .as_ref()
             .and_then(|r| s.session_launch(r.id).ok())
             .and_then(|(m, _, _)| m),
+        // Control needs no checkout: a host it never ran on is a choice
+        // too (reviews w12-1, w16-1).
+        any_repo: true,
         ..Default::default()
     };
     let placement = crate::service::placement::suggest_with(
@@ -142,6 +200,7 @@ pub(crate) fn list_with(
         current,
         choices,
         unavailable,
+        can_choose: true,
     })
 }
 
@@ -156,7 +215,11 @@ pub fn list(store: &Mutex<Store>) -> Result<OperatorLoginView, IpcError> {
 }
 
 /// `operator_login auto`: fleet chooses again. Nothing is restarted.
-pub fn clear(store: &Mutex<Store>) -> Result<OperatorLoginView, IpcError> {
+/// Under [`serial`], so an Automatic pressed while a chosen login is being
+/// applied is the last word, not overwritten when that one stores its pin
+/// (reviews w21-5, w26-3).
+pub async fn clear(store: &Mutex<Store>) -> Result<OperatorLoginView, IpcError> {
+    let _serial = serial().lock().await;
     {
         let s = lock(store)?;
         s.delete_setting(SETTING_OPERATOR_LOGIN)
@@ -197,8 +260,21 @@ pub enum Applied {
     Moved,
 }
 
+/// Serialises a person's choice with the automatic switch
+/// (`operator_account::run_with`) and with a second choice: both restart
+/// Control across awaits, and interleaved the pin would name one login
+/// while Control ran under another (review w01-5). Its own lock, not the
+/// birth lock: the move re-enters `ensure_operator_with`, which takes that.
+pub(crate) fn serial() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    &LOCK
+}
+
 /// `operator_login set` with the side effects injected: validate the
-/// choice, store it, and restart or move a live Control onto it.
+/// choice, restart or move a live Control onto it, and store it once
+/// Control is there. A restart or move that fails leaves the previous
+/// choice in place (reviews w01-3, w12-3): the restart and the move name
+/// the login themselves, so nothing needs the pin before they are done.
 pub async fn set_with(
     store: &Mutex<Store>,
     exec: &dyn SwitchExec,
@@ -216,6 +292,21 @@ pub async fn set_with(
     let pin = PinnedLogin {
         host_alias: host_alias.to_string(),
         profile: profile.map(str::to_string),
+    };
+    let _serial = serial().lock().await;
+    // A birth in flight (a person pressed Start on a killed Control) has
+    // chosen its host already: wait for it, so `live` below is that
+    // Control and not the killed row (review w26-1).
+    crate::service::operator::wait_for_birth(store).await?;
+    let keep = || -> Result<(), IpcError> {
+        lock(store)?
+            .set_setting(
+                SETTING_OPERATOR_LOGIN,
+                &serde_json::to_string(&pin).map_err(|e| {
+                    IpcError::new(codes::E_INTERNAL, format!("Control's login: {e}"))
+                })?,
+            )
+            .map_err(|e| IpcError::new(codes::E_SQLITE, format!("store Control's login: {e}")))
     };
     // Where Control runs now: its row's host, tmux name and login.
     let live = {
@@ -252,25 +343,25 @@ pub async fn set_with(
                 format!("Control cannot run on {host_alias} under {login}: {why}"),
             ));
         }
-        s.set_setting(
-            SETTING_OPERATOR_LOGIN,
-            &serde_json::to_string(&pin)
-                .map_err(|e| IpcError::new(codes::E_INTERNAL, format!("Control's login: {e}")))?,
-        )
-        .map_err(|e| IpcError::new(codes::E_SQLITE, format!("store Control's login: {e}")))?;
         crate::service::operator::operator_ref(&s)
             .and_then(|r| s.get_session(&r.tmux_name, &r.host_alias).ok().flatten())
-            .filter(|row| row.status != "killed")
+            // A Control a person killed is not restarted on another login
+            // (`restart_session` refuses): the choice is stored and its
+            // next birth lands there. A kill is a ghost row with the
+            // reason, never a status (review w01-7).
+            .filter(|row| !(row.status == "ghost" && row.lost_reason.as_deref() == Some("killed")))
             .map(|row| {
                 let current = s.session_launch(row.id).ok().and_then(|(_, _, p)| p);
                 (row, current)
             })
     };
     let Some((row, current)) = live else {
+        keep()?;
         return Ok(Applied::Stored);
     };
     let same_host = row.host_alias == pin.host_alias;
     if same_host && current == pin.profile && row.lost_at.is_none() {
+        keep()?;
         return Ok(Applied::Stored);
     }
     let (id, applied) = if same_host {
@@ -286,8 +377,46 @@ pub async fn set_with(
         let moved = exec
             .move_to(&pin.host_alias, pin.profile.as_deref(), &row.host_alias)
             .await?;
+        // The birth falls back to another home when the chosen one stopped
+        // being usable between the check above and the start: say where
+        // Control went rather than that it is on the chosen host, and keep
+        // the previous choice (review w01-7).
+        if moved.host_alias != pin.host_alias {
+            return Err(IpcError::new(
+                codes::E_INVALID_STATE,
+                format!(
+                    "Control could not be started on {}: it runs on {} now. Choose again once {} answers",
+                    pin.host_alias, moved.host_alias, pin.host_alias
+                ),
+            ));
+        }
         (moved.id, Applied::Moved)
     };
+    keep()?;
+    // On the timeline as a switch that went through, which is also what
+    // starts the automatic switch's backoff over (review w01-6).
+    {
+        let detail = serde_json::json!({
+            "operator": true,
+            "by": "person",
+            "to_host": pin.host_alias,
+            "profile": pin.profile,
+            "moved": applied == Applied::Moved,
+        })
+        .to_string();
+        // The row Control runs in now: its own after a restart, the new
+        // one after a move.
+        let sid = if applied == Applied::Moved {
+            id
+        } else {
+            row.id
+        };
+        let _ = lock(store)?.insert_session_event(
+            sid,
+            crate::service::account_switch::EVENT_SWITCHED,
+            Some(&detail),
+        );
+    }
     let note = moved_note(
         &pin.host_alias,
         pin.profile.as_deref(),
@@ -308,7 +437,7 @@ pub async fn act(
 ) -> Result<OperatorLoginView, IpcError> {
     match args.action.as_str() {
         "list" => list(store),
-        "auto" => clear(store),
+        "auto" => clear(store).await,
         "set" => {
             let Some(host) = args.host_alias.as_deref() else {
                 return Err(IpcError::new(codes::E_VALIDATE, "set needs host_alias"));

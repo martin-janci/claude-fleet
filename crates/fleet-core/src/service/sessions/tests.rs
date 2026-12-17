@@ -1730,12 +1730,26 @@ struct IdentityTmux {
     /// tests set this so a live tmux session picks up a `claude_session_id`
     /// via `claude_agents::find_for_session`'s by-name match.
     agents: Vec<crate::claude_agents::ClaudeAgentRow>,
+    /// Names killed so far, shared by every executor the deps hand out:
+    /// when set, a killed name is gone from later listings, as on real
+    /// tmux. `None` keeps listing it.
+    killed: Option<Arc<Mutex<Vec<String>>>>,
 }
 
 #[async_trait::async_trait]
 impl TmuxExec for IdentityTmux {
     async fn list_sessions(&self) -> Result<Vec<crate::tmux::TmuxSession>, IpcError> {
-        Ok(self.sessions.clone())
+        let gone = self
+            .killed
+            .as_ref()
+            .map(|k| k.lock().unwrap().clone())
+            .unwrap_or_default();
+        Ok(self
+            .sessions
+            .iter()
+            .filter(|t| !gone.contains(&t.name))
+            .cloned()
+            .collect())
     }
     async fn new_session(&self, _n: &str, _c: &std::path::Path, _p: &str) -> Result<(), IpcError> {
         Ok(())
@@ -1743,6 +1757,9 @@ impl TmuxExec for IdentityTmux {
     async fn kill_session(&self, n: &str) -> Result<(), IpcError> {
         // As real tmux answers a kill of a session it does not have.
         if self.sessions.iter().any(|t| t.name == n) {
+            if let Some(k) = &self.killed {
+                k.lock().unwrap().push(n.to_string());
+            }
             Ok(())
         } else {
             Err(IpcError::new(
@@ -2439,6 +2456,26 @@ fn send_script_run_again_after_its_paste_types_nothing() {
 }
 
 /// Reviews w09-4 / r5-03-2: ssh's own exit 255 may have typed only when
+/// Review w48-2: a typing run whose ssh exited 255 without the typing mark
+/// typed nothing, whatever ssh's words: `E_SSH`, which callers retry, never
+/// the "may have run" code.
+#[tokio::test]
+async fn a_typing_run_without_its_mark_is_never_may_have_run() {
+    for stderr in [
+        "Connection timed out during banner exchange",
+        "Bad owner or permissions on /home/u/.ssh/config",
+        "Connection to mac closed by remote host.",
+    ] {
+        let ssh = crate::ssh_fake::FakeSsh::new();
+        ssh.set_default(crate::ssh_fake::Reply::fail(255, stderr));
+        let e = prompt::run_tmux_script("mac", &ssh, "true")
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, codes::E_SSH, "{stderr}: {}", e.message);
+        assert!(!codes::may_have_run(&e.code), "{stderr}");
+    }
+}
+
 /// the script's first output came back; a connection that never ran it
 /// (refused, reset before auth, a failed login, a bad config) did not.
 #[cfg(unix)]
@@ -6824,6 +6861,7 @@ fn identity_deps(
                     sessions: sessions.clone(),
                     identity: identity.clone(),
                     agents: agents.clone(),
+                    killed: None,
                 })
             } else {
                 Box::new(IdentityTmux::default())
@@ -8955,6 +8993,45 @@ fn a_new_shell_session_refuses_a_profile() {
     assert_eq!(args.profile, None);
 }
 
+/// Review w21-3: a Claude resume carries its conversation to the login it
+/// starts under; a fresh start, a shell and another agent carry nothing.
+#[test]
+fn a_resumed_claude_start_carries_its_conversation() {
+    let mut args = NewSessionArgs {
+        host_alias: "local".into(),
+        project_id: 1,
+        worktree_id: None,
+        name: "x".into(),
+        call_id: None,
+        new_worktree: None,
+        base_branch: None,
+        kind: None,
+        start_command: None,
+        friendly_name: None,
+        resume_claude_session_id: None,
+        model: None,
+        effort: None,
+        profile: Some("work".into()),
+        agent: None,
+        origin: None,
+        over_limit_ok: false,
+        owner_person_id: None,
+        start_token: None,
+        env: None,
+    };
+    assert_eq!(conversation_to_carry(&args), None);
+    let id = "0192f3a4-0000-7000-8000-000000000001";
+    args.resume_claude_session_id = Some(id.into());
+    assert_eq!(conversation_to_carry(&args), Some(id));
+    args.agent = Some(crate::store::AGENT_CLAUDE.into());
+    assert_eq!(conversation_to_carry(&args), Some(id));
+    args.agent = Some(crate::store::AGENT_CODEX.into());
+    assert_eq!(conversation_to_carry(&args), None);
+    args.agent = None;
+    args.kind = Some("shell".into());
+    assert_eq!(conversation_to_carry(&args), None);
+}
+
 /// Review r05 F8: a launch read that fails fails the start (E_INTERNAL)
 /// instead of falling back to the host's login.
 #[test]
@@ -9239,6 +9316,70 @@ async fn killing_a_ghost_whose_tmux_is_gone_removes_it() {
         .get_session_by_id(id)
         .unwrap()
         .is_none());
+}
+
+/// Review w13-2: the same ghost while tmux still has a session of its name
+/// (the row read lost while its pane ran, or tmux-resurrect brought the
+/// name back). The kill ends that session; the row must not stay a
+/// resumable loss that auto-restore then brings back.
+#[tokio::test]
+async fn killing_a_ghost_whose_tmux_name_is_alive_removes_it_too() {
+    let store = Mutex::new(Store::open_in_memory().expect("store"));
+    store.lock().unwrap().upsert_host("mefistos").unwrap();
+    // Review w50-1: a kill removes `x` from later listings, so the kill's
+    // trailing reconcile cannot revive the row and hide a kept ghost.
+    let gone = Arc::new(Mutex::new(Vec::<String>::new()));
+    let deps = {
+        let gone = gone.clone();
+        ReconcileDeps::fake(
+            move |_| {
+                Box::new(IdentityTmux {
+                    sessions: vec![tmux_session("x")],
+                    identity: Some(boot_a_pid(Some(1))),
+                    killed: Some(gone.clone()),
+                    ..Default::default()
+                })
+            },
+            std::time::Duration::from_secs(5),
+        )
+    };
+    reconcile_sessions_with(&store, &deps).await.unwrap();
+    let id = store
+        .lock()
+        .unwrap()
+        .get_session("x", "mefistos")
+        .unwrap()
+        .expect("row")
+        .id;
+    store
+        .lock()
+        .unwrap()
+        .conn_ref()
+        .execute(
+            "UPDATE sessions SET status = 'ghost', lost_at = 1, lost_reason = 'tmux_server_gone' WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+    // The same deps: tmux still lists `x`, and its kill succeeds.
+    let ssh = Arc::new(SshClient::new());
+    let killed = kill_session_with(
+        KillSessionArgs {
+            host_alias: "mefistos".into(),
+            name: "x".into(),
+            force: false,
+        },
+        &store,
+        &ssh,
+        &deps,
+    )
+    .await;
+    assert!(killed.is_ok(), "{killed:?}");
+    assert!(
+        gone.lock().unwrap().iter().any(|n| n == "x"),
+        "the kill reached tmux"
+    );
+    let row = store.lock().unwrap().get_session_by_id(id).unwrap();
+    assert!(row.is_none(), "{row:?}");
 }
 
 /// A host whose `tmux kill-session` times out after it was sent: the kill
@@ -9732,6 +9873,52 @@ mod env_launch {
             assert_eq!(back.lost_at, None, "{reason}");
             assert_eq!(back.lost_reason, None, "{reason}");
         }
+    }
+
+    /// Review w13-1: the terminal's "Restart session" pressed before any
+    /// pass saw the tmux server go. The row still reads `running`, so the
+    /// restart's own trailing pass is the first to see the new server and
+    /// marks the row lost, the session just started included. The restart
+    /// must return it running, and the next pass must keep it.
+    #[tokio::test]
+    async fn a_restart_before_the_pass_that_sees_the_server_gone_stays_running() {
+        let h = Harness::new();
+        let name = "dev-env-oom";
+        let row = new_session(h.args(name, None), &h.store, &h.ssh, &h.reg)
+            .await
+            .expect("create");
+        {
+            let s = h.store.lock().unwrap();
+            // The stored identity names a server that is no more, and the
+            // row tracks a tmux session created at another time.
+            s.set_host_identity("h", Some("boot-before"), Some(1))
+                .unwrap();
+            s.conn_ref()
+                .execute(
+                    "UPDATE sessions SET created_at = 777 WHERE id = ?1",
+                    [row.id],
+                )
+                .unwrap();
+        }
+        let restart = serde_json::from_value(serde_json::json!({
+            "host_alias": "h", "name": name
+        }))
+        .unwrap();
+        let back = restart_session(restart, &h.store, &h.ssh)
+            .await
+            .expect("restart");
+        assert_eq!(back.status, "running");
+        assert_eq!((back.lost_at, back.lost_reason), (None, None));
+        reconcile_one_host(&h.store, &h.ssh, "h").await.unwrap();
+        let after = h
+            .store
+            .lock()
+            .unwrap()
+            .get_session_by_id(row.id)
+            .unwrap()
+            .expect("row");
+        assert_eq!(after.status, "running", "the next pass keeps it");
+        assert_eq!(after.lost_at, None);
     }
 
     #[tokio::test]
@@ -10284,4 +10471,87 @@ fn a_connection_lost_mid_probe_gets_the_redial_grace() {
         !host(&s).reachable,
         "a protocol error with no connection_lost flag is a real failure"
     );
+}
+
+/// Reviews w27-1, w43-3, w50-3, through the real kill path: a person's
+/// Kill of a run's session closes its open run as killed; a run whose turn
+/// had finished (it only waited for its cost read) closes done.
+#[tokio::test]
+async fn killing_a_routine_runs_session_closes_its_run() {
+    use crate::service::routines::fix::E_RUN_KILLED;
+    async fn killed_run(turn_done: bool) -> crate::store::RoutineRunRow {
+        let store = Mutex::new(Store::open_in_memory().expect("store"));
+        store.lock().unwrap().upsert_host("mefistos").unwrap();
+        let deps = identity_deps(
+            "mefistos",
+            vec![tmux_session("x")],
+            Some(boot_a_pid(Some(1))),
+            vec![],
+        );
+        reconcile_sessions_with(&store, &deps).await.unwrap();
+        let run = {
+            let s = store.lock().unwrap();
+            let id = s.get_session("x", "mefistos").unwrap().expect("row").id;
+            let routine = s
+                .insert_routine(
+                    None,
+                    None,
+                    &crate::store::RoutineFields {
+                        name: "sweep".into(),
+                        trigger: "cron".into(),
+                        host_alias: "mefistos".into(),
+                        prompt: "go".into(),
+                        overlap: "skip".into(),
+                        ..Default::default()
+                    },
+                    None,
+                    0,
+                )
+                .unwrap();
+            s.set_session_origin(id, &crate::store::SessionOrigin::routine(routine.id))
+                .unwrap();
+            if turn_done {
+                s.insert_session_event(id, "turn_done", None).unwrap();
+            }
+            s.insert_routine_run(&crate::store::NewRoutineRun {
+                routine_id: routine.id,
+                trigger: "run_now",
+                trigger_ref: None,
+                state: "running",
+                reason: None,
+                session_id: Some(id),
+                scheduled_for: None,
+                at: 1,
+                error_code: None,
+                host_alias: Some("mefistos"),
+            })
+            .unwrap()
+        };
+        let deps = identity_deps("mefistos", vec![], Some(boot_a_pid(Some(1))), vec![]);
+        let ssh = Arc::new(SshClient::new());
+        kill_session_with(
+            KillSessionArgs {
+                host_alias: "mefistos".into(),
+                name: "x".into(),
+                force: false,
+            },
+            &store,
+            &ssh,
+            &deps,
+        )
+        .await
+        .expect("killed");
+        let after = store
+            .lock()
+            .unwrap()
+            .get_routine_run(run.id)
+            .unwrap()
+            .unwrap();
+        after
+    }
+    let run = killed_run(false).await;
+    assert_eq!(run.state, "failed", "{run:?}");
+    assert_eq!(run.error_code.as_deref(), Some(E_RUN_KILLED));
+    let run = killed_run(true).await;
+    assert_eq!(run.state, "done", "{run:?}");
 }

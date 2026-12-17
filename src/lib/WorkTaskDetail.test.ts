@@ -261,6 +261,22 @@ describe('WorkTaskDetail', () => {
     expect(calls('set_work_status')).toEqual([{ item_id: 77, status: 'done' }]);
   });
 
+  it("a status move answered after another task opened does not show on it (review w37-6)", async () => {
+    const done = { ...localTask, task: { ...localTask.task, close_suggested: true, sessions: [] } };
+    handlers.work_task = (a) => (a.task_id === 'item:77' ? done : trackerTask);
+    let refuse: (e: unknown) => void = () => {};
+    handlers.set_work_status = () => new Promise((_, rej) => (refuse = rej));
+    const { rerender } = render(WorkTaskDetail, { taskId: 'item:77' });
+    await flush();
+    await fireEvent.click(screen.getByTestId('work-task-mark-done'));
+    await flush();
+    await rerender({ taskId: 'ABC-12' });
+    await flush();
+    refuse({ code: 'E_INVALID_STATE', message: 'item 77 has no transition to done' });
+    await flush();
+    expect(screen.queryByTestId('work-task-status-error')).toBeNull();
+  });
+
   it('Archive archives the ticket on the hub; an archived one says so and offers Unarchive', async () => {
     let archivedAt: number | null = null;
     handlers.work_task = () => ({ ...trackerTask, task: { ...trackerTask.task, archived_at: archivedAt } });

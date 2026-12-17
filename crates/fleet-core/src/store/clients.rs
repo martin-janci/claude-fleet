@@ -983,11 +983,23 @@ pub(super) fn revoke_client_token_row(
     // Every live named token this device minted goes with it (migration
     // 232, review w06-23): a stolen laptop's token must not outlive the
     // laptop's revoke.
-    conn.execute(
-        "UPDATE control_tokens SET revoked_at = ?2 \
-         WHERE created_by_device = ?1 AND revoked_at IS NULL",
-        rusqlite::params![id, at],
-    )?;
+    // Named, so the log says which tokens died with the device (review
+    // w07-2): an idle device the gc sweep revokes takes a never-expiring
+    // `ci` token with it, and `list_control_tokens` shows live rows only.
+    let revoked: Vec<String> = conn
+        .prepare(
+            "UPDATE control_tokens SET revoked_at = ?2 \
+             WHERE created_by_device = ?1 AND revoked_at IS NULL RETURNING name",
+        )?
+        .query_map(rusqlite::params![id, at], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if !revoked.is_empty() {
+        tracing::warn!(
+            device_id = id,
+            tokens = %revoked.join(", "),
+            "[auth] revoking a device also revoked the named tokens it minted"
+        );
+    }
     // The client's update state (migration 079, target `client:<id>`) goes
     // with it: a revoked id never reports again, so its observed row would
     // count in `update_status` forever and its pin would steer nothing. The

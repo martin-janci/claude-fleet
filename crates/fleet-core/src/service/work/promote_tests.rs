@@ -409,6 +409,24 @@ async fn a_subtask_of_a_jira_ticket_becomes_its_sub_task_and_keeps_everything() 
         code(promote(&args(f.subtask), &f.store, &OrgScope::All, None)),
         codes::E_INVALID_STATE
     );
+    // Review w29-2: so is a rename, whose words the create would not send.
+    let rename = WorkLinkArgs {
+        action: "rename".into(),
+        item_id: Some(f.subtask),
+        title: Some("A new title".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        crate::service::work::local::rename_local_item(&rename, &f.store, &OrgScope::All)
+            .unwrap_err()
+            .code,
+        codes::E_INVALID_STATE
+    );
+    // Review w44-2: and a status set, which the read-back would overwrite.
+    let e = crate::service::work::status::set_status(&f.store, &OrgScope::All, f.subtask, "done")
+        .unwrap_err();
+    assert_eq!(e.code, codes::E_INVALID_STATE);
+    assert!(e.message.contains("at the tracker"), "{}", e.message);
     {
         let s = f.store.lock().unwrap();
         let w = s.promotion_of(f.subtask).unwrap().unwrap();
@@ -1017,4 +1035,30 @@ async fn a_github_repository_outside_the_trackers_scope_is_never_written_to() {
         "{e:?}"
     );
     assert!(fake.requests().is_empty());
+}
+
+/// Review w29-1: the task's own fields the create does not send go into
+/// the ticket's description, not lost without a word.
+#[test]
+fn a_promoted_tasks_own_fields_are_written_into_its_description() {
+    let f = jira_fx(true);
+    let mut item = lock(&f.store)
+        .unwrap()
+        .get_work_item(f.top)
+        .unwrap()
+        .unwrap();
+    assert_eq!(fleet_fields(&item), None);
+    item.due_at = Some("2026-12-20".into());
+    item.priority = Some("high".into());
+    item.labels = vec!["api".into(), "db".into()];
+    item.estimate = crate::store::Estimate::new(3.0);
+    item.estimate_unit = Some("points".into());
+    item.assignees = vec!["Martin".into()];
+    assert_eq!(
+        fleet_fields(&item).as_deref(),
+        Some(
+            "From fleet:\nDue: 2026-12-20\nPriority: high\nLabels: api, db\n\
+             Estimate: 3 points\nAssignees: Martin"
+        )
+    );
 }

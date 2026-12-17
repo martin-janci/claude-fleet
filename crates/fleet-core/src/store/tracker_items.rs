@@ -561,11 +561,17 @@ impl Store {
                     ItemMeta::parse(old.meta.as_deref()),
                     ItemMeta::parse(after.meta.as_deref()),
                 );
+                // A sprint counts only when the ticket gains one (put into
+                // a sprint, or into another): a sprint or cycle that merely
+                // closes changes every ticket in it, done ones nobody
+                // touched included, and brought all of them back (review
+                // w29-3).
+                let sprint_gained = (after.iteration.is_some() && old.iteration != after.iteration)
+                    || (meta_now.iteration_active && !meta_was.iteration_active);
                 let work_moved = status_moved
                     || old.assignees != after.assignees
-                    || old.iteration != after.iteration
-                    || meta_was.assignee_id != meta_now.assignee_id
-                    || meta_was.iteration_active != meta_now.iteration_active;
+                    || sprint_gained
+                    || meta_was.assignee_id != meta_now.assignee_id;
                 if changed {
                     self.conn.execute(
                         "UPDATE work_items SET key = ?1, aliases = ?2, title = ?3, url = ?4, \
