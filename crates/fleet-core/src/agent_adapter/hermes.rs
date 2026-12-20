@@ -5,9 +5,8 @@
 //! prompt_toolkit REPL a pane shows, `hermes_state.py` for where sessions
 //! live. The pane fixtures in the tests are laid out from that render code
 //! (`_get_approval_display_fragments`, `_get_clarify_display`,
-//! `_build_status_bar_text`, `_get_tui_prompt_fragments`), not captured from
-//! a running Hermes; replace them with `tmux capture-pane -p` output once a
-//! fleet host runs one.
+//! `_build_status_bar_text`, `_get_tui_prompt_fragments`). The 1.0 fixtures
+//! are `tmux capture-pane -p` output of a running hermes-agent 1.0.8.
 //!
 //! * **Launch.** `hermes chat --cli --yolo`: `--cli` pins the classic REPL
 //!   (a config's `display.interface: tui` would otherwise open the
@@ -23,7 +22,17 @@
 //! * **Ids.** Hermes picks its own: `YYYYMMDD_HHMMSS_<6 hex>`, shown in the
 //!   banner as `Session: <id>`. It cannot be told one up front, so a new
 //!   session starts bare ([`AgentAdapter::start_command`]).
-//! * **Pane.** The bottom of the screen is, top to bottom: an approval or
+//! * **Pane, 1.0** (`display.cli_layout: modern`, its default). Top to
+//!   bottom: the open panel and its key hint, a `─` rule, the input line,
+//!   another rule, the completions menu when open, and last the status line
+//!   (`☤ model · 12.4K/65.5K · [██░░] 19% · …`). The top rule carries the
+//!   running tool on the left (`── ⠴ 💻 cargo test · 3s ──`) and the
+//!   session's title on the right. `☤ ❯` is working; the other prefixes are
+//!   0.19's, except that a password prompt draws no `❯` at all. A sent
+//!   message is echoed as `❯ text` between two rules, so the last `❯` on
+//!   the screen may be scrollback: the status line is what is looked for.
+//! * **Pane, 0.19** (and 1.0's `cli_layout: classic`, with `☤` for `⚕`).
+//!   The bottom of the screen is, top to bottom: an approval or
 //!   question panel when one is open, the spinner line, the status bar
 //!   (`⚕ model │ 12.4K/200K │ 6% │ …`), a `─` rule, the input line and
 //!   another rule. The input line's prefix carries the state: `❯` idle,
@@ -258,12 +267,13 @@ enum State {
 /// The bottom of a Hermes screen, read off its input line.
 struct Screen<'a> {
     state: State,
-    /// Index of the input line in the lines read.
-    input: usize,
     /// Index of the status bar (`⚕ model │ …`), when shown.
     status: Option<usize>,
-    /// The spinner line's text, trimmed, when one is drawn above the
-    /// status bar.
+    /// Index of the line an open panel sits above: the status bar, or the
+    /// input line's top rule.
+    below_panel: usize,
+    /// What the agent is doing, trimmed: the spinner line above the status
+    /// bar, or the text in a 1.0 top rule.
     spinner: Option<&'a str>,
 }
 
@@ -271,6 +281,24 @@ struct Screen<'a> {
 fn is_rule(line: &str) -> bool {
     let l = line.trim();
     !l.is_empty() && l.chars().all(|c| c == '─')
+}
+
+/// The rule above a 1.0 input line: plain, or with the running tool and the
+/// session's title set into it. It starts and ends with `─`, which the
+/// footer under each reply (`─ 15.2s · ran 1 command · 5:18 PM`) does not.
+fn is_top_rule(line: &str) -> bool {
+    line.starts_with('─') && line.trim_end().ends_with('─')
+}
+
+/// `── ⠴ 💻 cargo test · 3s ───── title ─` → `💻 cargo test · 3s`.
+fn rule_activity(line: &str) -> Option<&str> {
+    let rest = line.trim_start_matches('─').strip_prefix(' ')?;
+    let mut chars = rest.chars();
+    if !matches!(chars.next()?, '\u{2801}'..='\u{28ff}') {
+        return None;
+    }
+    let text = chars.as_str().split(" ─").next()?.trim();
+    (!text.is_empty()).then_some(text)
 }
 
 /// A panel's own line: its border or a boxed row.
@@ -296,7 +324,7 @@ fn input_state(line: &str) -> Option<State> {
     let first = chars.next()?;
     let one_glyph = chars.as_str().trim_start_matches('\u{fe0f}').is_empty();
     let state = match first {
-        '⚕' if one_glyph => State::Working,
+        '⚕' | '☤' if one_glyph => State::Working,
         '\u{2801}'..='\u{28ff}' if one_glyph => State::Working,
         '⚠' if one_glyph => State::Approval,
         '?' | '✎' if one_glyph => State::Question,
@@ -313,22 +341,71 @@ fn input_state(line: &str) -> Option<State> {
     Some(state)
 }
 
-/// The status bar: `⚕ <model>` then ` │ ` / ` · ` separated fields.
+/// The status bar: `⚕ <model>` (`☤` since 1.0) then ` │ ` / ` · ` separated
+/// fields.
 fn is_status_bar(line: &str) -> bool {
     let l = line.trim();
-    l.starts_with("⚕ ") && (l.contains(" │ ") || l.contains(" · ") || l.len() < 60)
+    l.starts_with(['⚕', '☤'])
+        && input_state(l).is_none()
+        && (l.contains(" │ ") || l.contains(" · ") || l.len() < 60)
 }
 
 impl<'a> Screen<'a> {
-    /// The input line is the last line read as one, and Hermes draws a `─`
-    /// rule right above it; `None` when the bottom of the pane is not
-    /// Hermes' REPL (it exited and a shell prompt took over, or a setup
-    /// screen is up).
+    /// `None` when the bottom of the pane is not Hermes' REPL (it exited and
+    /// a shell prompt took over, or a setup screen is up).
     fn read(lines: &[&'a str]) -> Option<Self> {
+        Self::read_modern(lines).or_else(|| Self::read_classic(lines))
+    }
+
+    /// 1.0's layout, read up from the status line that ends it.
+    fn read_modern(lines: &[&'a str]) -> Option<Self> {
+        let status = lines.iter().rposition(|l| !l.trim().is_empty())?;
+        if !is_status_bar(lines[status]) {
+            return None;
+        }
+        // Only the completions menu sits between the two.
+        let bottom = lines[..status].iter().rposition(|l| is_rule(l))?;
+        let top = lines[..bottom].iter().rposition(|l| is_top_rule(l))?;
+        // The first line is the input line, or an attached image's row.
+        let typed = lines[top + 1..bottom].iter().find_map(|l| input_state(l));
+        let state = match typed {
+            Some(state) => state,
+            // The password prompt masks the whole line, `❯` included; its
+            // panel's title says what it is.
+            None => {
+                let title = *panel(lines, top)?.first()?;
+                if !title.contains(['🔐', '🔑']) {
+                    return None;
+                }
+                State::Password
+            }
+        };
+        Some(Screen {
+            state,
+            status: Some(status),
+            below_panel: top,
+            spinner: rule_activity(lines[top]),
+        })
+    }
+
+    /// 0.19's layout: the input line is the last line read as one, and
+    /// Hermes draws a `─` rule right above it.
+    fn read_classic(lines: &[&'a str]) -> Option<Self> {
         let input = lines.iter().rposition(|l| input_state(l).is_some())?;
         let above = lines[..input].iter().rposition(|l| !l.trim().is_empty())?;
         if !is_rule(lines[above]) || lines[input + 1..].iter().any(|l| is_status_bar(l)) {
             return None;
+        }
+        // Below the input's second rule Hermes draws its indented menu or
+        // nothing. Anything else is what came after it: an exit summary, a
+        // shell, or the reply to a message 1.0 echoed as `❯ text`.
+        if let Some(rule) = lines[input + 1..].iter().position(|l| is_rule(l)) {
+            if lines[input + 1 + rule + 1..]
+                .iter()
+                .any(|l| !l.is_empty() && !l.starts_with(' '))
+            {
+                return None;
+            }
         }
         let state = input_state(lines[input])?;
         // Above the rule: (when shown) the status bar.
@@ -357,8 +434,8 @@ impl<'a> Screen<'a> {
         });
         Some(Screen {
             state,
-            input,
             status,
+            below_panel: status.unwrap_or(input),
             spinner,
         })
     }
@@ -422,7 +499,7 @@ fn dialog(lines: &[&str], screen: &Screen) -> Option<Dialog> {
         State::Question => WaitingFor::Input,
         _ => return None,
     };
-    let rows = panel(lines, screen.status.unwrap_or(screen.input))?;
+    let rows = panel(lines, screen.below_panel)?;
     // `╭─ Hermes needs your input ─╮` carries the question panel's title in
     // its border; the approval panel's title is its first boxed row.
     let body: Vec<&str> = rows[1..rows.len().saturating_sub(1)]
@@ -481,8 +558,12 @@ fn dialog(lines: &[&str], screen: &Screen) -> Option<Dialog> {
             _ => (title.filter(|t| !t.is_empty()).map(str::to_string), above),
         }
     } else {
+        // 1.0 heads the panel with `2 questions` and lists every question,
+        // the one being asked marked `▸`.
+        let above = body.get(..first_choice).unwrap_or_default();
+        let asked = above.iter().rposition(|r| r.starts_with('▸')).unwrap_or(0);
         (
-            text_rows(body.get(..first_choice).unwrap_or_default()),
+            text_rows(&above[asked..]).map(|q| q.trim_start_matches("▸ ").to_string()),
             None,
         )
     };
@@ -494,11 +575,19 @@ fn dialog(lines: &[&str], screen: &Screen) -> Option<Dialog> {
     })
 }
 
-/// `6%` (or `~6%`, an estimate) in the status bar → 6.
+/// `6%`, `~6%` (an estimate) or `[█░░░] 6%` in the status bar → 6. Other
+/// percentages carry a glyph (`◎ 50.0%`, the cache hit rate).
 fn context_pct(status: &str) -> Option<f64> {
     status
         .split(['│', '·'])
-        .map(|f| f.trim().trim_start_matches('~'))
+        .map(|f| {
+            let f = f.trim();
+            let f = match f.strip_prefix('[') {
+                Some(gauge) => gauge.split_once(']').map_or(f, |(_, pct)| pct.trim()),
+                None => f,
+            };
+            f.trim_start_matches('~')
+        })
         .find_map(|f| f.strip_suffix('%')?.parse::<f64>().ok())
         .filter(|p| (0.0..=100.0).contains(p))
 }
