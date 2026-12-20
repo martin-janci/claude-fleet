@@ -159,9 +159,17 @@ fn hermes_resumes_by_id_falls_back_fresh_and_starts_bare() {
 /// What the relaunch lookup finds from `cwd` in a `state.db` made by `sql`,
 /// run by a shell as the pane runs it.
 fn newest(sql: &str, cwd: &std::path::Path) -> String {
+    // Hermes records the cwd as Python sees it, links resolved: macOS's temp
+    // dir is under `/var`, a link to `/private/var`. Windows keeps the path
+    // as given, as canonicalizing there adds a `\\?\` prefix.
+    let recorded = if cfg!(windows) {
+        cwd.to_path_buf()
+    } else {
+        cwd.canonicalize().unwrap()
+    };
     let home = tempfile::tempdir().unwrap();
     let db = rusqlite::Connection::open(home.path().join("state.db")).unwrap();
-    db.execute_batch(&sql.replace("CWD", cwd.to_str().unwrap()))
+    db.execute_batch(&sql.replace("CWD", recorded.to_str().unwrap()))
         .unwrap();
     drop(db);
     let out = std::process::Command::new("sh")
