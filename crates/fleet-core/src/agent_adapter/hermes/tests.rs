@@ -12,6 +12,9 @@ fn hermes() -> &'static dyn AgentAdapter {
 
 const ID: &str = "20261103_152210_a1b2c3";
 
+/// A 1.0 id, as `hermes --resume` takes it.
+const V1_ID: &str = "local-078b7113ee4fb47017779c51d8e20611d81570534ba319b961e6db9675f7851f";
+
 /// The REPL between turns: the last reply above, then the status bar, the
 /// rules and an empty input line.
 const IDLE: &str = "\
@@ -153,10 +156,122 @@ fn hermes_resumes_by_id_falls_back_fresh_and_starts_bare() {
     );
 }
 
+/// What the relaunch lookup finds from `cwd` in a `state.db` made by `sql`,
+/// run by a shell as the pane runs it.
+fn newest(sql: &str, cwd: &std::path::Path) -> String {
+    // Hermes records the cwd as Python sees it, links resolved: macOS's temp
+    // dir is under `/var`, a link to `/private/var`. Windows keeps the path
+    // as given, as canonicalizing there adds a `\\?\` prefix.
+    let recorded = if cfg!(windows) {
+        cwd.to_path_buf()
+    } else {
+        cwd.canonicalize().unwrap()
+    };
+    let home = tempfile::tempdir().unwrap();
+    let db = rusqlite::Connection::open(home.path().join("state.db")).unwrap();
+    db.execute_batch(&sql.replace("CWD", recorded.to_str().unwrap()))
+        .unwrap();
+    drop(db);
+    let out = std::process::Command::new("sh")
+        .args(["-c", &format!("{}; printf %s \"$id\"", newest_in_cwd())])
+        .current_dir(cwd)
+        .env("HERMES_HOME", home.path())
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// The columns of 0.19's `sessions` the lookup reads.
+const V0_19_TABLE: &str = "CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT NOT NULL,
+    cwd TEXT, started_at REAL NOT NULL, message_count INTEGER DEFAULT 0);";
+
+/// The same for 1.0.8, with its queue of prompts not yet in a transcript.
+const V1_TABLES: &str = "CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT NOT NULL,
+    cwd TEXT, started_at REAL NOT NULL, message_count INTEGER DEFAULT 0, created_source TEXT);
+    CREATE TABLE session_admissions (target_session_id TEXT);";
+
 #[test]
-fn hermes_ids_are_its_own_timestamp_shape() {
+fn a_relaunch_finds_the_cwds_newest_0_19_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let rows = "INSERT INTO sessions VALUES
+        ('older', 'cli', 'CWD', 1, 4),
+        ('newest', 'cli', 'CWD', 2, 4),
+        ('telegram', 'telegram', 'CWD', 3, 4),
+        ('elsewhere', 'cli', '/elsewhere', 4, 4);";
+    assert_eq!(
+        newest(&format!("{V0_19_TABLE}{rows}"), dir.path()),
+        "newest"
+    );
+    assert_eq!(newest(V0_19_TABLE, dir.path()), "", "none: start fresh");
+}
+
+#[test]
+fn a_relaunch_finds_the_cwds_newest_interactive_1_0_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let find = |rows: &str| {
+        let sql = format!("{V1_TABLES}INSERT INTO sessions VALUES {rows};");
+        newest(&sql, dir.path())
+    };
+    // One 0.19 left behind, then one 1.0 relabelled, then everything a
+    // relaunch must not land in.
+    let old = "('old', 'cli', 'CWD', 1, 4, NULL)";
+    let relabelled = "('relabelled', 'local', 'CWD', 2, 4, 'cli')";
+    let others = "('oneshot', 'oneshot', 'CWD', 3, 4, 'oneshot'),
+        ('tool', 'tool', 'CWD', 4, 4, 'tool'),
+        ('desktop', 'local', 'CWD', 5, 4, 'desktop'),
+        ('editor', 'local', 'CWD', 6, 4, 'acp'),
+        ('subagent', 'cli', 'CWD', 7, 4, 'subagent'),
+        ('unlabelled', 'local', 'CWD', 8, 4, NULL),
+        ('empty', 'cli', 'CWD', 9, 0, 'cli'),
+        ('elsewhere', 'local', '/elsewhere', 10, 4, 'cli')";
+    assert_eq!(find(&format!("{old},{relabelled},{others}")), "relabelled");
+    assert_eq!(find(&format!("{old},{others}")), "old");
+    assert_eq!(find(others), "", "none: start fresh");
+    // Not relabelled yet.
+    assert_eq!(
+        find(&format!(
+            "{relabelled},('created', 'cli', 'CWD', 3, 1, 'cli')"
+        )),
+        "created"
+    );
+    // Its first prompt was admitted, but is not in the transcript yet.
+    assert_eq!(
+        find(&format!(
+            "{old},('admitted', 'cli', 'CWD', 2, 0, 'cli');
+             INSERT INTO session_admissions VALUES ('admitted')"
+        )),
+        "admitted"
+    );
+}
+
+#[test]
+fn hermes_ids_are_its_own_two_shapes() {
     let a = hermes();
     assert!(a.valid_conversation_id(ID));
+    assert!(a.valid_conversation_id(V1_ID));
+    assert!(a
+        .launch_command(Some(V1_ID), "dev-x", &ClaudeLaunch::default())
+        .contains(&format!(" --resume '{V1_ID}' ")));
+    let digest = V1_ID.strip_prefix("local-").unwrap();
+    for bad in [
+        digest.to_string(),
+        "local-".into(),
+        "078b7113".into(),
+        // The exit summary's short form.
+        V1_ID[..22].into(),
+        V1_ID[..69].into(),
+        format!("{V1_ID}0"),
+        format!("{V1_ID}\n"),
+        format!(" {V1_ID}"),
+        format!("local-{}", digest.to_uppercase()),
+        format!("LOCAL-{digest}"),
+        format!("local_{digest}"),
+        format!("local-{}", "g".repeat(64)),
+        format!("local-{}", "\u{e9}".repeat(32)),
+        format!("local-{:<64}", "'; rm -rf ~ #"),
+    ] {
+        assert!(!a.valid_conversation_id(&bad), "{bad:?}");
+    }
     for bad in [
         "",
         "20261103_152210_a1b2c",
