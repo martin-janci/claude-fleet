@@ -1,6 +1,6 @@
-//! The Hermes adapter against screens laid out from hermes-agent 0.19.0's
-//! render code (`cli.py`), not captured from a running Hermes: see the
-//! module docs. Box widths and spacing follow `_append_panel_line`
+//! The Hermes adapter against hermes-agent 1.0.8's screens (`V1_*`, captured
+//! from a running one) and 0.19.0's, laid out from its render code
+//! (`cli.py`): see the module docs. Box widths and spacing follow `_append_panel_line`
 //! (`│ ` + text padded to the box + ` │`) and `_build_status_bar_text`.
 
 use super::*;
@@ -293,4 +293,246 @@ fn a_profile_prompt_reads_idle_and_a_password_blocked() {
 #[test]
 fn hermes_has_no_transcript_reader_yet() {
     assert!(hermes().parse_transcript("{}").is_empty());
+}
+
+// ---- hermes-agent 1.0.8, captured with `tmux capture-pane -p` at 100 columns.
+
+/// A fresh session: plain rules, a rotating hint in the empty input line.
+const V1_FRESH: &str = "\
+Welcome to Hermes Agent! Type your message or /help for commands.
+✦ Tip: /rollback diff 2 previews what changed since checkpoint 2 without restoring anything.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ What changed in this repo recently?
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ☤ Swift-Qwen4-35B-A3B NVFP4 · ctx -- · [░░░░░░░░░░] -- · 1s · ⏲ 0s  / commands · @ files · ! shell
+";
+
+/// After a turn: its footer, then the session's title in the top rule.
+const V1_IDLE: &str = "\
+────────────────────────────────────────
+❯ Run exactly this command in the terminal tool: sleep 12 && echo done
+────────────────────────────────────────
+
+done
+────────────────────────────────────────
+
+─ 15.2s · ran 1 command · 5:18 PM
+─────────────────────────────────────────────────── Run exactly this command in the terminal tool… ─
+❯ What changed in this repo recently?
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ☤ Swift-Qwen4-35B-A3B NVFP4 · ~12.6K/65.5K pinned · [██░░░░░░░░] ~19% · ◎ 50.0% · ◷ 1.0s · ↑ 39...
+";
+
+/// Mid-turn: the running tool is in the top rule.
+const V1_WORKING: &str = "\
+❯ Run exactly this command in the terminal tool: sleep 12 && echo done
+────────────────────────────────────────
+
+────────────────────────────────────────
+The user is asking me to execute a specific command in the terminal tool.
+∴ Thought for 0s
+────────────────────────────────────────
+── ⠏ 💻 sleep 12 + 1 command · 3s · ↓ 48 tok ────── Run exactly this command in the terminal tool… ─
+☤ ❯ type to redirect this turn · Tab queues it for after
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ☤ Swift-Qwen4-35B-A3B NVFP4 · 12.4K/65.5K pinned · [██░░░░░░░░] 19% · ◷ 1.6s · ↑ 29 t/s · 8s · ⏱ 2s
+";
+
+const V1_APPROVAL: &str = "\
+I'll go ahead and run it.
+∴ Thought for 1s
+────────────────────────────────────────
+╭─────────────────────────────────────────────────────╮
+│ ⚠️   Dangerous Command                                │
+│                                                     │
+│ git reset --hard                                    │
+│                                                     │
+│ ❯ 1. Allow once                                     │
+│   2. Allow for this session                         │
+│   3. Add to permanent allowlist                     │
+│   4. Deny                                           │
+│                                                     │
+│ git reset --hard (destroys uncommitted changes)     │
+╰─────────────────────────────────────────────────────╯
+
+  ↑/↓ to select, Enter to confirm  (298s)
+── ⠴ 💻 git reset --hard · 4s · ↓ 342 tok ────────────────────── Run sleep 12 && echo done command ─
+⚠ ❯
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ☤ Swift-Qwen4-35B-A3B NVFP4 · 13.4K/65.5K pinned · [██░░░░░░░░] 20% · ◎ 85.9% · ◷ 1.1s · ↑ 140 t...
+";
+
+const V1_QUESTION: &str = "\
+∴ Thought for 0s
+────────────────────────────────────────
+╭─ Hermes Agent needs your input ────────────────╮
+│ 1 question                                     │
+│ ▸ Which database should we use?                │
+│   ❯ 1. Postgres (Recommended)                  │
+│     2. SQLite                                  │
+│     3. Other (type your answer)                │
+╰────────────────────────────────────────────────╯
+
+  ↑/↓ to select, Enter to lock, Tab next question  (88s)
+── ⠴ ❓ Which database should we use? · 2s · ↓ 79 tok ────────── Run sleep 12 && echo done command ─
+? ❯
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ☤ Swift-Qwen4-35B-A3B NVFP4 · 12.6K/65.5K pinned · [██░░░░░░░░] 19% · ◎ 66.7% · ◷ 0.9s · ↑ 59 t/...
+";
+
+/// The password prompt: the input line is masked and has no `❯`, and the
+/// message above is echoed with one.
+const V1_PASSWORD: &str = "\
+────────────────────────────────────────
+❯ Run exactly this command in the terminal tool: sudo -k true
+────────────────────────────────────────
+╭─ 🔐 Sudo Password Required ───────────────────────────────╮
+│                                                           │
+│ Enter password below (hidden), or press Enter to skip     │
+│                                                           │
+╰───────────────────────────────────────────────────────────╯
+
+  password hidden · Enter to skip  (43s)
+── ⠦ 💻 sudo -k true · 3s · ↓ 244 tok ────────────────────────── Run sleep 12 && echo done command ─
+****type password (hidden), Enter to submit · ESC to skip
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ☤ Swift-Qwen4-35B-A3B NVFP4 · 15.2K/65.5K pinned · [██░░░░░░░░] 23% · ◎ 91.2% · ◷ 1.4s · ↑ 173 t...
+";
+
+/// A two-line draft.
+const V1_DRAFT: &str = "\
+─ 5.3s · 5:20 PM
+──────────────────────────────────────────────────────────────── Run sleep 12 && echo done command ─
+❯ first line
+second line
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ☤ Swift-Qwen4-35B-A3B NVFP4 · ~15.8K/65.5K pinned · [██░░░░░░░░] ~24% · ◎ 92.0% · ◷ 1.5s · ↑ 174...
+";
+
+/// The completions menu, between the composer and the status line.
+const V1_MENU: &str = "\
+─ 5.3s · 5:20 PM
+──────────────────────────────────────────────────────────────── Run sleep 12 && echo done command ─
+❯ /moa
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ /moa    Run one prompt through the default Mixture of Agents preset, then restore your model (...
+ /model  Switch model (session-scoped; --global to persist) (usage: /model [model|reset] [--pro...
+ ☤ Swift-Qwen4-35B-A3B NVFP4 · ~15.8K/65.5K pinned · [██░░░░░░░░] ~24% · ◎ 92.0% · ◷ 1.5s · ↑ 174...
+";
+
+/// Hermes 1.0 exited to bash (the message echo is laid out from V1_IDLE's).
+const V1_EXITED: &str = "\
+────────────────────────────────────────
+❯ Say hi.
+────────────────────────────────────────
+
+Resume this session with:
+  hermes --resume local-713600f18c257267671896b0aec191a648585e8c9faa9cfabf209a248045c52d
+  hermes -c \"Say hi.\"
+Session:        local-713600f18c257267671896b0aec191a648585e8c9faa9cfabf209a248045c52d
+Title:          Say hi.
+Duration:       17s
+Messages:       2 (1 user, 0 tool calls)
+bash-5.2$
+";
+
+#[test]
+fn a_1_0_repl_between_turns_reads_idle_with_its_context() {
+    let fresh = hermes().analyze_pane(V1_FRESH);
+    assert_eq!(fresh.derived_status, Some(ClaudeStatus::Idle));
+    assert_eq!(fresh.context_pct, None, "not counted yet");
+    for (pane, pct) in [(V1_IDLE, 19.0), (V1_DRAFT, 24.0), (V1_MENU, 24.0)] {
+        let intel = hermes().analyze_pane(pane);
+        assert_eq!(intel.derived_status, Some(ClaudeStatus::Idle), "{pane}");
+        assert_eq!(intel.context_pct, Some(pct), "{pane}");
+        assert_eq!(intel.activity, None, "{pane}");
+        assert!(intel.pending_input.is_none(), "{pane}");
+        assert_eq!(hermes().spinner_line(pane), None, "{pane}");
+    }
+}
+
+#[test]
+fn a_1_0_turn_reads_working_with_the_tool_in_its_rule() {
+    let intel = hermes().analyze_pane(V1_WORKING);
+    assert_eq!(intel.derived_status, Some(ClaudeStatus::Working));
+    assert_eq!(intel.context_pct, Some(19.0));
+    let tool = "💻 sleep 12 + 1 command · 3s · ↓ 48 tok";
+    assert_eq!(intel.activity.as_deref(), Some(tool));
+    assert_eq!(hermes().spinner_line(V1_WORKING).as_deref(), Some(tool));
+}
+
+#[test]
+fn a_1_0_approval_becomes_a_permission_card() {
+    let intel = hermes().analyze_pane(V1_APPROVAL);
+    assert_eq!(intel.derived_status, Some(ClaudeStatus::Blocked));
+    assert_eq!(intel.waiting_for, Some(WaitingFor::Permission));
+    assert_eq!(intel.context_pct, Some(20.0));
+    let p = intel.pending_input.expect("a card");
+    assert_eq!(p.detail.as_deref(), Some("git reset --hard"));
+    assert_eq!(
+        p.question.as_deref(),
+        Some("git reset --hard (destroys uncommitted changes)")
+    );
+    let labels: Vec<_> = p.options.iter().map(|o| (o.n, o.selected)).collect();
+    assert_eq!(labels, [(1, true), (2, false), (3, false), (4, false)]);
+}
+
+#[test]
+fn a_1_0_question_becomes_an_input_card() {
+    let intel = hermes().analyze_pane(V1_QUESTION);
+    assert_eq!(intel.derived_status, Some(ClaudeStatus::Blocked));
+    assert_eq!(intel.waiting_for, Some(WaitingFor::Input));
+    let p = intel.pending_input.expect("a card");
+    assert_eq!(
+        p.question.as_deref(),
+        Some("Which database should we use?"),
+        "without the panel's count and marker"
+    );
+    let labels: Vec<_> = p.options.iter().map(|o| o.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        [
+            "Postgres (Recommended)",
+            "SQLite",
+            "Other (type your answer)"
+        ]
+    );
+}
+
+#[test]
+fn a_1_0_password_prompt_is_blocked_not_the_echoed_message() {
+    let intel = hermes().analyze_pane(V1_PASSWORD);
+    assert_eq!(intel.derived_status, Some(ClaudeStatus::Blocked));
+    assert_eq!(intel.activity.as_deref(), Some("waiting for a password"));
+    assert!(intel.pending_input.is_none());
+}
+
+#[test]
+fn a_1_0_message_echo_is_not_an_input_line_once_hermes_exits() {
+    let intel = hermes().analyze_pane(V1_EXITED);
+    assert_eq!(intel.derived_status, None);
+}
+
+#[test]
+fn the_1_0_classic_layout_reads_like_0_19() {
+    for (pane, status) in [
+        (IDLE, ClaudeStatus::Idle),
+        (WORKING, ClaudeStatus::Working),
+        (APPROVAL, ClaudeStatus::Blocked),
+    ] {
+        let intel = hermes().analyze_pane(&pane.replace('⚕', "☤"));
+        assert_eq!(intel.derived_status, Some(status), "{pane}");
+        assert!(intel.context_pct.is_some(), "{pane}");
+    }
+}
+
+#[test]
+fn a_context_gauge_is_read_past_its_bar() {
+    assert_eq!(
+        context_pct("⚕ m │ 36.6K/65.5K │ [█░] 56% │ 54s"),
+        Some(56.0)
+    );
+    assert_eq!(context_pct("☤ m · [█░] ~41% · ◎ 40.0%"), Some(41.0));
+    assert_eq!(context_pct("☤ m · [░░] -- · ◎ 50.0%"), None);
 }
