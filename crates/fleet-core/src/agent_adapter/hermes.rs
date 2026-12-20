@@ -17,11 +17,22 @@
 //!   stored effort is not passed. `--resume <id>` resumes a session. Its
 //!   own `-c` continues the newest CLI session ANYWHERE and then changes
 //!   into that session's directory, so a relaunch without an id looks the
-//!   newest session for the pane's cwd up in `~/.hermes/state.db` instead
-//!   ([`newest_in_cwd`]), and starts fresh when there is none.
-//! * **Ids.** Hermes picks its own: `YYYYMMDD_HHMMSS_<6 hex>`, shown in the
-//!   banner as `Session: <id>`. It cannot be told one up front, so a new
-//!   session starts bare ([`AgentAdapter::start_command`]).
+//!   newest interactive session for the pane's cwd up in
+//!   `~/.hermes/state.db` instead ([`newest_in_cwd`]), and starts fresh when
+//!   there is none.
+//! * **Ids.** Hermes picks its own: `YYYYMMDD_HHMMSS_<6 hex>` in 0.19,
+//!   `local-<64 hex>` (a SHA-256) in 1.0, which still resumes the old ones.
+//!   It cannot be told one up front, so a new session starts bare
+//!   ([`AgentAdapter::start_command`]). Nothing reads an id off the pane:
+//!   1.0's banner shows only the first 8 hex digits (`Session: 078b7113`),
+//!   and its exit summary may shorten the id to `local-<16 hex>`. Neither is
+//!   accepted as an id, as a prefix names a session only while it is unique.
+//! * **Session source.** `sessions.source` says what made a session. 0.19
+//!   stores `cli` for the REPL. 1.0 creates that row as `cli` too, then
+//!   relabels it `local` once its gateway serves a turn, as it does for the
+//!   TUI, desktop and editor ones; `created_source` (new in 1.0) keeps the
+//!   first label. One-shot runs (`chat -q`, `-z`) stay `oneshot`. 1.0 can
+//!   leave a row without messages behind for a REPL nobody typed in.
 //! * **Pane, 1.0** (`display.cli_layout: modern`, its default). Top to
 //!   bottom: the open panel and its key hint, a `─` rule, the input line,
 //!   another rule, the completions menu when open, and last the status line
@@ -108,15 +119,20 @@ const TAIL: &str = super::AGENT_EXIT_TAIL;
 /// The interactive REPL every launch runs; see the module docs.
 const BASE: &str = "hermes chat --cli --yolo";
 
-/// Prints the id of the newest CLI session whose cwd is the shell's, from
-/// Hermes' own database, read-only; prints nothing when there is none or the
-/// database cannot be read. Python's standard library only: Hermes is a
-/// Python program, so `python3` is there wherever it is.
+/// Prints the id of the newest interactive CLI session whose cwd is the
+/// shell's, from Hermes' own database, read-only; prints nothing when there
+/// is none or the database cannot be read. It reads 0.19's and 1.0's tables
+/// (the module docs say what `source` holds in each) and skips a session
+/// nothing was ever sent to: no messages, and no prompt 1.0 has admitted but
+/// not yet written down. Python's standard library only: Hermes is a Python
+/// program, so `python3` is there wherever it is.
 const NEWEST_IN_CWD_PY: &str = "import os,sqlite3; \
 h=os.environ.get(\"HERMES_HOME\") or os.path.expanduser(\"~/.hermes\"); \
 c=sqlite3.connect(\"file:\"+os.path.join(h,\"state.db\")+\"?mode=ro\",uri=True); \
 d=os.getcwd(); \
-r=c.execute(\"SELECT id FROM sessions WHERE source=? AND cwd IN (?,?) ORDER BY started_at DESC LIMIT 1\",(\"cli\",d,os.path.realpath(d))).fetchone(); \
+made=\"COALESCE(created_source,source)\" if any(r[1]==\"created_source\" for r in c.execute(\"PRAGMA table_info(sessions)\")) else \"source\"; \
+sent=\" OR EXISTS (SELECT 1 FROM session_admissions a WHERE a.target_session_id=sessions.id)\" if c.execute(\"SELECT 1 FROM sqlite_master WHERE name=?\",(\"session_admissions\",)).fetchone() else \"\"; \
+r=c.execute(\"SELECT id FROM sessions WHERE source IN (?,?) AND \"+made+\"=? AND cwd IN (?,?) AND (message_count>0\"+sent+\") ORDER BY started_at DESC LIMIT 1\",(\"cli\",\"local\",\"cli\",d,os.path.realpath(d))).fetchone(); \
 print(r[0] if r else \"\")";
 
 /// `id=$(python3 -c '…' 2>/dev/null)`: the cwd's newest Hermes session into
@@ -126,6 +142,11 @@ fn newest_in_cwd() -> String {
         "id=$(python3 -c {} 2>/dev/null)",
         crate::shell::quote(NEWEST_IN_CWD_PY)
     )
+}
+
+fn is_lower_hex(b: &[u8]) -> bool {
+    b.iter()
+        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
 }
 
 /// ` -m 'm'` when a model is set (`default` means Hermes' configured one).
@@ -146,8 +167,8 @@ impl AgentAdapter for Hermes {
     }
 
     /// With an id: `--resume` it, or a fresh session when Hermes no longer
-    /// has it. Without one: resume the cwd's newest CLI session when there
-    /// is one, else start fresh. `launch.profile` is a Claude credential
+    /// has it. Without one: resume the cwd's newest interactive session
+    /// when there is one, else start fresh. `launch.profile` is a Claude credential
     /// profile and does not apply (Hermes keeps its provider login in
     /// `~/.hermes`); `tmux_name` is unused, as Hermes takes no session name
     /// at launch.
@@ -172,18 +193,20 @@ impl AgentAdapter for Hermes {
         }
     }
 
-    /// `20260225_143052_a1b2c3`: the shape `cli.py` gives every new
-    /// session, and nothing a shell would read as more than a word.
+    /// `20260225_143052_a1b2c3` (0.19) or `local-` and 64 hex digits (1.0):
+    /// the shapes Hermes gives a new session, and nothing a shell would read
+    /// as more than a word.
     fn valid_conversation_id(&self, id: &str) -> bool {
+        if let Some(digest) = id.strip_prefix("local-") {
+            return digest.len() == 64 && is_lower_hex(digest.as_bytes());
+        }
         let b = id.as_bytes();
         b.len() == 22
             && b[8] == b'_'
             && b[15] == b'_'
             && b[..8].iter().all(u8::is_ascii_digit)
             && b[9..15].iter().all(u8::is_ascii_digit)
-            && b[16..]
-                .iter()
-                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
+            && is_lower_hex(&b[16..])
     }
 
     /// None: Hermes allocates its own ids and has no flag to start under
