@@ -1,9 +1,9 @@
 {
   "schema": 1,
   "track": "nightly",
-  "sequence": 184,
-  "generated_at": "2026-12-20T22:48:23Z",
-  "expires_at": "2027-01-03T22:48:23Z",
+  "sequence": 185,
+  "generated_at": "2026-12-21T06:33:20Z",
+  "expires_at": "2027-01-04T06:33:20Z",
   "current": "0.6.5-dev.800.desktop.gc7446fe",
   "recommended": "0.6.5-dev.800.desktop.gc7446fe",
   "minimum_supported": {},
